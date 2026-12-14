@@ -1,5 +1,7 @@
 import { isSystemScrollIndicatorLabel } from '@agent-device/kernel/scroll-indicator';
-import type { SnapshotNode } from '@agent-device/kernel/snapshot';
+import { isScrollIndicatorNode } from '@agent-device/contracts/snapshot';
+import { snapshotNodeKind, type SnapshotNode } from '@agent-device/kernel/snapshot';
+import type { ElementMatchCandidateDetails } from '@agent-device/kernel/errors';
 import {
   buildTextPreview,
   describeTextSurface,
@@ -17,51 +19,6 @@ type SnapshotLineFormatOptions = {
   summarizeTextSurfaces?: boolean;
 };
 
-const ROLE_LABELS: Record<string, string> = {
-  application: 'application',
-  navigationbar: 'navigation-bar',
-  tabbar: 'tab-bar',
-  button: 'button',
-  imagebutton: 'button',
-  link: 'link',
-  cell: 'cell',
-  statictext: 'text',
-  checkedtextview: 'text',
-  textbox: 'text-field',
-  textfield: 'text-field',
-  edittext: 'text-field',
-  textarea: 'text-view',
-  switch: 'switch',
-  slider: 'slider',
-  image: 'image',
-  imageview: 'image',
-  webview: 'webview',
-  framelayout: 'group',
-  linearlayout: 'group',
-  relativelayout: 'group',
-  constraintlayout: 'group',
-  viewgroup: 'group',
-  view: 'group',
-  listview: 'list',
-  recyclerview: 'list',
-  collectionview: 'collection',
-  searchfield: 'search',
-  heading: 'heading',
-  activityindicator: 'activity-indicator',
-  progressindicator: 'progress-indicator',
-  segmentedcontrol: 'segmented-control',
-  group: 'group',
-  window: 'window',
-  checkbox: 'checkbox',
-  radio: 'radio',
-  menuitem: 'menu-item',
-  toolbar: 'toolbar',
-  scrollarea: 'scroll-area',
-  scrollview: 'scroll-area',
-  nestedscrollview: 'scroll-area',
-  table: 'table',
-};
-
 export function buildSnapshotDisplayLines(
   nodes: SnapshotNode[],
   options: SnapshotLineFormatOptions = {},
@@ -71,7 +28,7 @@ export function buildSnapshotDisplayLines(
   for (const node of nodes) {
     const depth = node.depth ?? 0;
     const label = node.label?.trim() || node.value?.trim() || node.identifier?.trim() || '';
-    const type = formatRole(node.type ?? 'Element');
+    const type = snapshotNodeKind(node);
     const hasInheritedLabel = node.inheritsLabel === true || node.inheritsIdentifier === true;
     if (type === 'group' && !label && !hasInheritedLabel) {
       continue;
@@ -98,7 +55,7 @@ export function formatSnapshotLine(
   normalizedType?: string,
   options: SnapshotLineFormatOptions = {},
 ): string {
-  const type = normalizedType ?? formatRole(node.type ?? 'Element');
+  const type = normalizedType ?? snapshotNodeKind(node);
   const textSurface = describeTextSurface(node, type);
   const label = resolveDisplayLabel(node, type, options, textSurface);
   const indent = '  '.repeat(depth);
@@ -115,6 +72,36 @@ export function formatSnapshotLine(
   }
   return `${indent}${ref} [${type}]${textPart}${metadataText}${actionsText}`.trimEnd();
 }
+
+/**
+ * The `matches`/`candidates` pair every `AMBIGUOUS_MATCH` producer owes the
+ * surfaces: the true total, plus the first ELEMENT_MATCH_CANDIDATE_LIMIT nodes
+ * rendered as snapshot lines so a printed candidate reads exactly like its row
+ * in `snapshot -i` (#1597). Owned beside {@link formatSnapshotLine} because the
+ * cap, the renderer, and this pairing are one contract — the acting refusal,
+ * the find refusal, and the strict-read door all build their disclosure here
+ * instead of restating the slice-and-render. The cap is module-local by
+ * design: this entry surface stays implementation-lazy (ADR 0019), and the
+ * surfaces' "+N more" marker is computed from `matches - candidates.length`,
+ * never from the constant, so one declaration here is the whole single source.
+ */
+const ELEMENT_MATCH_CANDIDATE_LIMIT = 5;
+
+export function elementMatchCandidateDetails(
+  matchedNodes: readonly SnapshotNode[],
+): ElementMatchCandidateDetails {
+  return {
+    matches: matchedNodes.length,
+    candidates: matchedNodes
+      .slice(0, ELEMENT_MATCH_CANDIDATE_LIMIT)
+      .map((candidate) => formatSnapshotLine(candidate, 0, false)),
+  };
+}
+
+// Candidate lines leave this renderer bare; the surfaces that print them pin
+// them at render time from the issuing response's `refsGeneration`. That pin
+// grammar lives with its only consumer (the CLI error renderer), not beside
+// the renderer, so the command-output entry closure stays free of this module.
 
 /**
  * Accessibility custom actions render as a named list rather than bracketed
@@ -153,8 +140,9 @@ export function displayLabel(node: SnapshotNode, type: string): string {
     return '';
   }
   const value = node.value?.trim();
-  if (isEditableRole(type)) {
-    if (value) return value;
+  if (isEditableRole(node, type)) {
+    // A secure field's value is the secret, or its masked length: the label stands in for it.
+    if (value && node.password !== true) return value;
     if (label) return label;
   } else if (label) {
     return label;
@@ -171,38 +159,52 @@ export function displayLabel(node: SnapshotNode, type: string): string {
   return identifier;
 }
 
-export function formatRole(type: string): string {
-  const raw = type;
-  let normalized = type.replaceAll(/XCUIElementType/gi, '').toLowerCase();
-  const isAndroidClass =
-    raw.includes('.') &&
-    (raw.startsWith('android.') || raw.startsWith('androidx.') || raw.startsWith('com.'));
-  if (normalized.includes('.')) {
-    normalized = normalized
-      .replace(/^android\.widget\./, '')
-      .replace(/^android\.view\./, '')
-      .replace(/^android\.webkit\./, '')
-      .replace(/^androidx\./, '')
-      .replace(/^com\.google\.android\./, '')
-      .replace(/^com\.android\./, '');
-    if (isAndroidClass && normalized.includes('.')) {
-      normalized = normalized.slice(normalized.lastIndexOf('.') + 1);
-    }
-  }
-  if (normalized === 'textview') {
-    return isAndroidClass ? 'text' : 'text-view';
-  }
-  return lookupRoleLabel(normalized) || normalized || 'element';
+/**
+ * The state markers every rendering path prints, and the states a snapshot diff compares: the diff
+ * renders its lines without text-surface summarizing, and a fact it weighs has to be visible in the
+ * line it prints, or a flip reads as a changed pair whose two lines look identical. Both checked
+ * answers render, since a checkable control shown plain would hide that it toggles; a node that
+ * cannot be checked carries neither.
+ */
+export function stateMarkers(node: SnapshotNode): string[] {
+  const markers: string[] = [];
+  if (node.enabled === false) markers.push('disabled');
+  if (node.selected === true) markers.push('selected');
+  if (node.checked !== undefined) markers.push(node.checked ? 'checked' : 'unchecked');
+  return markers;
 }
 
-function lookupRoleLabel(normalized: string): string | undefined {
-  return Object.prototype.hasOwnProperty.call(ROLE_LABELS, normalized)
-    ? ROLE_LABELS[normalized]
-    : undefined;
+/**
+ * A labeled node prints its label, so a non-editable node's `value` (a slider's percentage, a picker
+ * wheel's selection) would otherwise never reach the text line. It rides along as metadata only when
+ * nothing else in the line carries it: editable nodes print the value as their label, an unlabeled
+ * node falls back to its value, a checkable control prints its state, and a secure field's value is
+ * never printed. Shared with the diff key so a value-only change reads as a changed pair, not as
+ * `+0 -0`.
+ */
+export function valueMarker(node: SnapshotNode, type: string): string | undefined {
+  if (isEditableRole(node, type) || node.checked !== undefined) return undefined;
+  const label = node.label?.trim();
+  if (!label || shouldSuppressScrollContainerLabel(type, label)) return undefined;
+  const value = collapseControlCharacters(node.value ?? '');
+  if (!value || value === collapseControlCharacters(label)) return undefined;
+  return `value:"${escapePreviewText(buildTextPreview(value))}"`;
 }
 
-function isEditableRole(type: string): boolean {
-  return type === 'text-field' || type === 'text-view' || type === 'search';
+/**
+ * The one predicate for "this node's value is its text": `displayLabel` prints the value first for
+ * these nodes and `valueMarker` skips them, so the two cannot drift. Secure fields count, by role
+ * or by the producer's `password` / `editable` facts, whatever display role their type maps to.
+ */
+function isEditableRole(node: SnapshotNode, type: string): boolean {
+  return (
+    type === 'text-field' ||
+    type === 'text-view' ||
+    type === 'search' ||
+    type === 'securetextfield' ||
+    node.editable === true ||
+    node.password === true
+  );
 }
 
 function shouldSuppressScrollContainerLabel(type: string, label: string): boolean {
@@ -238,15 +240,18 @@ function buildLineMetadata(
   options: SnapshotLineFormatOptions,
   textSurface: { text: string; isLargeSurface: boolean; shouldSummarize: boolean },
 ): string[] {
-  const metadata: string[] = [];
-  if (node.enabled === false) metadata.push('disabled');
-  metadata.push(...(node.presentationHints ?? []));
+  const metadata = [...stateMarkers(node), ...(node.presentationHints ?? [])];
+  const value = valueMarker(node, type);
+  if (value) metadata.push(value);
   if (!options.summarizeTextSurfaces) {
     return uniqueMetadata(metadata);
   }
-  if (node.selected === true) metadata.push('selected');
   if (node.focused === true) metadata.push('focused');
-  if (isEditableRole(type)) metadata.push('editable');
+  if (isEditableRole(node, type)) metadata.push('editable');
+  const placeholder = collapseControlCharacters(node.placeholder ?? '');
+  if (isEditableRole(node, type) && !trimText(node.label) && !trimText(node.value) && placeholder) {
+    metadata.push(`placeholder:"${escapePreviewText(placeholder)}"`);
+  }
   if (looksScrollable(node, type)) metadata.push('scrollable');
   if (!textSurface.shouldSummarize) {
     return uniqueMetadata(metadata);
@@ -281,6 +286,9 @@ function semanticSurfaceLabel(node: SnapshotNode, type: string, text: string): s
 function looksScrollable(node: SnapshotNode, type: string): boolean {
   if (type === 'scroll-area') {
     return true;
+  }
+  if (isScrollIndicatorNode(node)) {
+    return false;
   }
   const rawType = (node.type ?? '').toLowerCase();
   const rawRole = `${node.role ?? ''} ${node.subrole ?? ''}`.toLowerCase();

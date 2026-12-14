@@ -1,60 +1,14 @@
 import fs from 'node:fs';
+import type { HostEnvironment } from '@agent-device/kernel/source-value';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { runCmd } from '@agent-device/host-kit/command';
+import { Deadline } from '@agent-device/host-kit/retry';
 import { AppError } from '@agent-device/kernel/errors';
-import { buildSwiftToolEnv, compileSwiftSourceFile } from './swift-cache.ts';
-import { findProjectRoot } from '@agent-device/host-kit/version';
-import { waitForPlayableVideo, waitForStableFile } from './video.ts';
+import { runSwiftHelper, compileSwiftSources } from '@agent-device/host-swift/swift-cache';
+import { waitForPlayableVideo } from './video.ts';
 import {
   DEFAULT_RECORDING_EXPORT_QUALITY,
   type RecordingExportQuality,
 } from '@agent-device/contracts/recording';
-
-export function buildRecordingScriptPathCandidates(
-  scriptName: string,
-  moduleDir: string,
-  projectRoot: string,
-  cwd: string,
-): string[] {
-  const sourceScriptPath = `apple/runner/AgentDeviceRunner/RecordingScripts/${scriptName}`;
-  const packagedScriptPath = `dist/${sourceScriptPath}`;
-  return [
-    path.resolve(moduleDir, scriptName),
-    path.resolve(projectRoot, sourceScriptPath),
-    path.resolve(moduleDir, `../${sourceScriptPath}`),
-    path.resolve(moduleDir, `../../${sourceScriptPath}`),
-    path.resolve(moduleDir, `../../../${sourceScriptPath}`),
-    path.resolve(projectRoot, packagedScriptPath),
-    path.resolve(cwd, sourceScriptPath),
-  ];
-}
-
-function resolveRecordingScriptPath(scriptName: string): string {
-  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
-  const scriptCandidates = buildRecordingScriptPathCandidates(
-    scriptName,
-    moduleDir,
-    findProjectRoot(),
-    process.cwd(),
-  );
-
-  for (const candidate of scriptCandidates) {
-    if (fs.existsSync(candidate)) {
-      return candidate;
-    }
-  }
-
-  throw new AppError('COMMAND_FAILED', `Missing recording helper script: ${scriptName}`, {
-    hint: 'Ensure apple/runner/AgentDeviceRunner/RecordingScripts is present in this checkout or bundled under dist/apple/runner in the package.',
-    scriptName,
-    searchedPaths: scriptCandidates,
-  });
-}
-
-let overlayScriptPath: string | undefined;
-let trimScriptPath: string | undefined;
-let exportSupportScriptPath: string | undefined;
 
 export function getRecordingOverlaySupportWarning(
   hostPlatform: NodeJS.Platform = process.platform,
@@ -65,44 +19,84 @@ export function getRecordingOverlaySupportWarning(
   return 'touch overlay burn-in is only available on macOS hosts; returning raw video plus gesture telemetry';
 }
 
-function getOverlayScriptPath(): string {
-  overlayScriptPath ??= resolveRecordingScriptPath('recording-overlay.swift');
-  return overlayScriptPath;
+/**
+ * `record stop` is one daemon request, which the client abandons after `record`'s 90 s envelope:
+ * the caller gets "Daemon request timed out" while the daemon finishes the stop. So the overlay must
+ * end well inside it. The budget starts with the stop's finalization, so the playability checks
+ * before the overlay (on a cold host they compile their validator first) come out of it, as do
+ * compiling the helper, its export, its exit and verifying its output; past it the stop keeps the raw video and its
+ * gesture telemetry, with a warning.
+ */
+export const OVERLAY_BUDGET_MS = 70_000;
+
+/** Starts the overlay budget. Call it when the stop's finalization starts, not when the overlay does. */
+export function startRecordingOverlayBudget(): Deadline {
+  return Deadline.fromTimeoutMs(OVERLAY_BUDGET_MS);
 }
 
-function getTrimScriptPath(): string {
-  trimScriptPath ??= resolveRecordingScriptPath('recording-trim.swift');
-  return trimScriptPath;
-}
-
-function getExportSupportScriptPath(): string {
-  exportSupportScriptPath ??= resolveRecordingScriptPath('RecordingExportSupport.swift');
-  return exportSupportScriptPath;
-}
+/**
+ * The helper's time outside its export: starting up, then verifying the composited output or
+ * cancelling the export, and exiting.
+ */
+const HELPER_EXIT_GRACE_MS = 5_000;
 
 async function exportProcessedVideo(params: {
+  host: HostEnvironment;
   videoPath: string;
-  scriptPath: string;
   scriptArgs: string[];
   commandDescription: string;
+  deadline: Deadline;
 }): Promise<void> {
-  const { videoPath, scriptPath, scriptArgs, commandDescription } = params;
-  await waitForStableFile(videoPath);
-  await waitForPlayableVideo(videoPath);
-
+  const { host, videoPath, scriptArgs, commandDescription, deadline } = params;
   const outputPath = temporarySiblingVideoPath(videoPath);
+  let exportOverran = false;
   try {
-    const executablePath = await compileSwiftSourceFile({
-      sourcePath: scriptPath,
-      extraSourcePaths: [getExportSupportScriptPath()],
+    // The shipped sources, loaded only when a recording is composited.
+    const { RECORDING_OVERLAY_SOURCES } =
+      await import('@agent-device/host-swift/recording-swift-sources');
+    const executablePath = await compileSwiftSources({
+      host,
+      cacheName: 'recording-overlay',
+      sources: RECORDING_OVERLAY_SOURCES,
+      // `runCmd` reads a timeout of 0 as none.
+      timeoutMs: Math.max(1, deadline.remainingMs()),
     });
-    await runCmd(executablePath, ['--input', videoPath, '--output', outputPath, ...scriptArgs], {
-      timeoutMs: 120_000,
-      env: buildSwiftToolEnv(),
-    });
-    await waitForPlayableVideo(outputPath);
+    const helperMs = deadline.remainingMs();
+    const exportMs = helperMs - HELPER_EXIT_GRACE_MS;
+    if (exportMs <= 0) {
+      throw new AppError(
+        'COMMAND_FAILED',
+        `No time was left for the export within the ${OVERLAY_BUDGET_MS}ms budget`,
+      );
+    }
+    try {
+      await runSwiftHelper(
+        host,
+        executablePath,
+        [
+          '--input',
+          videoPath,
+          '--output',
+          outputPath,
+          ...scriptArgs,
+          '--timeout-ms',
+          String(Math.round(exportMs)),
+        ],
+        { timeoutMs: helperMs },
+      );
+    } catch (error) {
+      exportOverran = deadline.remainingMs() <= HELPER_EXIT_GRACE_MS;
+      throw error;
+    }
+    if (!(await waitForPlayableVideo(outputPath, { host, deadline }))) {
+      exportOverran = deadline.isExpired();
+      throw new AppError('COMMAND_FAILED', 'The composited video was not verified as playable');
+    }
     fs.renameSync(outputPath, videoPath);
   } catch (error) {
+    const description = exportOverran
+      ? `${commandDescription}: the export did not finish within its ${OVERLAY_BUDGET_MS}ms budget; a lower --fps renders faster`
+      : commandDescription;
     const cause =
       error instanceof AppError
         ? error
@@ -114,11 +108,11 @@ async function exportProcessedVideo(params: {
           );
     throw new AppError(
       'COMMAND_FAILED',
-      commandDescription,
+      description,
       {
         ...cause.details,
         videoPath,
-        script: scriptPath,
+        script: 'recording-overlay.swift',
       },
       cause,
     );
@@ -133,26 +127,16 @@ function temporarySiblingVideoPath(videoPath: string): string {
   return path.join(parsed.dir, `.${parsed.name}.agent-device-${suffix}${parsed.ext || '.mp4'}`);
 }
 
-export async function trimRecordingStart(params: {
-  videoPath: string;
-  trimStartMs: number;
-}): Promise<void> {
-  const { videoPath, trimStartMs } = params;
-  if (!(trimStartMs > 0)) return;
-
-  await exportProcessedVideo({
-    videoPath,
-    scriptPath: getTrimScriptPath(),
-    scriptArgs: ['--trim-start-ms', String(trimStartMs)],
-    commandDescription: 'Failed to trim the start of the iOS recording',
-  });
-}
-
 export async function overlayRecordingTouches(params: {
+  host: HostEnvironment;
   videoPath: string;
   telemetryPath: string;
   exportQuality?: RecordingExportQuality;
+  /** The caller's `--fps`; the helper renders at most this many frames a second, capped at 30. */
+  fps?: number;
   targetLabel?: string;
+  /** From `startRecordingOverlayBudget`, taken when the stop's finalization started. */
+  deadline: Deadline;
 }): Promise<void> {
   const {
     videoPath,
@@ -161,9 +145,16 @@ export async function overlayRecordingTouches(params: {
     targetLabel = 'recording',
   } = params;
   await exportProcessedVideo({
+    host: params.host,
     videoPath,
-    scriptPath: getOverlayScriptPath(),
-    scriptArgs: ['--events', telemetryPath, '--quality', exportQuality],
+    scriptArgs: [
+      '--events',
+      telemetryPath,
+      '--quality',
+      exportQuality,
+      ...(params.fps === undefined ? [] : ['--max-fps', String(params.fps)]),
+    ],
     commandDescription: `Failed to add touch overlays to the ${targetLabel}`,
+    deadline: params.deadline,
   });
 }

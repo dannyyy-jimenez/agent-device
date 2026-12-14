@@ -1,29 +1,52 @@
+import type { HostEnvironment } from '@agent-device/kernel/source-value';
+
 export {
+  type HostEnvironmentSource,
+  type ConfirmedProcessStop,
+  confirmedProcessStopDetails,
+  type ConfirmedProcessStopDetails,
+  describeUnconfirmedProcessStop,
   expandProcessTree,
-  hostCurrentWorkingDirectory,
-  hostEnvironment,
+  type GracefulStopSignal,
   hostNodeExecutablePath,
   hostNodeVersion,
   hostPlatform,
   hostProcessId,
+  type HostProcessIdentityFacts,
   type HostProcessIdentityObservation,
   type HostProcessInfo,
   isProcessAlive,
   isProcessGroupAlive,
   isProcessZombie,
+  judgeProcessIdentity,
   listHostProcesses,
-  readHostEnvironmentVariable,
+  PROCESS_STOP_REASONS,
+  type ProcessIdentityVerdict,
+  type ProcessStopReason,
+  type ProcessStopBudget,
+  type ProcessStopIdentity,
+  type ProcessStopTarget,
+  readConfirmedProcessStopDetails,
+  readHostCpuArch,
+  readHostCpuArchSync,
   readHostProcessIdentityObservations,
+  readHostProcessIdentityObservationsAsync,
   readProcessCommand,
+  readProcessIdentities,
+  readProcessIdentityFacts,
   readProcessStartTime,
+  processStartTimesDiffer,
   signalPidsBestEffort,
-  signalProcessGroupBestEffort,
-  stopPidsWithEscalation,
+  stopProcessAndConfirmExit,
   uniquePositivePids,
   waitForProcessExit,
   writeHostStderr,
 } from './internal/host-process.ts';
-export { reapOwnedProcessRecordsAtStartup } from './internal/owned-process-reaper.ts';
+export { signalProcessGroupBestEffort } from './internal/exec.ts';
+export {
+  reapOwnedProcessRecordsAtStartup,
+  type OwnedProcessReapSummary,
+} from './internal/owned-process-reaper.ts';
 export {
   createOwnedProcessRecordStore,
   type OwnedProcessRecordStore,
@@ -31,10 +54,23 @@ export {
 } from './internal/owned-process-record.ts';
 export {
   classifyOwnerLiveness,
+  classifyOwnerLivenessAsync,
   classifyOwnerLivenessFromObservation,
+  isProcessPid,
   type OwnerIdentity,
   ownerIdentityDiffers,
   ownerIdentityMatches,
   type OwnerLiveness,
   readCurrentOwnerIdentity,
+  readCurrentOwnerIdentityAsync,
 } from './internal/owner-identity.ts';
+
+/** Observes actual executable paths. Missing entries are unknown, not proof of exit. */
+export async function readProcessExecutablePaths(
+  pids: Iterable<number>,
+  host: HostEnvironment,
+  timeoutMs?: number,
+): Promise<ReadonlyMap<number, string>> {
+  const observer = await import('./internal/process-executable-path.ts');
+  return await observer.readProcessExecutablePaths(pids, host, timeoutMs);
+}

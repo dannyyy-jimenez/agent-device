@@ -1,13 +1,11 @@
 import { resolveAppsFilter, type AppsFilter } from '@agent-device/contracts/device';
-import { androidAdbResultError, type AndroidAdbExecutor } from './adb-executor.ts';
+import { androidAdbResultError, runAdbShell, type AndroidAdbExecutor } from './adb-executor.ts';
 import {
   parseAndroidLaunchablePackages,
   parseAndroidUserInstalledPackages,
 } from './app-parsers.ts';
 import { inferAndroidAppName } from './app-deployment-resolution.ts';
-
-const ANDROID_LAUNCHER_CATEGORY = 'android.intent.category.LAUNCHER';
-const ANDROID_LEANBACK_CATEGORY = 'android.intent.category.LEANBACK_LAUNCHER';
+import { androidLauncherCategories } from './launcher-categories.ts';
 
 export type AndroidAppListFilter = AppsFilter;
 export type AndroidAppListTarget = 'mobile' | 'tv' | 'auto';
@@ -38,31 +36,21 @@ async function listAndroidLaunchablePackagesWithAdb(
 ): Promise<Set<string>> {
   const discoveredPackages = (
     await Promise.all(
-      resolveAndroidLaunchCategoriesForAdb(target).map(async (category) => {
-        const result = await adb(buildAndroidQueryActivitiesArgs(category), {
-          allowFailure: true,
-        });
-        return result.exitCode === 0 ? parseAndroidLaunchablePackageOutput(result.stdout) : [];
-      }),
+      androidLauncherCategories(target, { includeFallbackCategories: true }).map(
+        async (category) => {
+          const result = await runAdbShell(adb, buildAndroidQueryActivitiesArgs(category), {
+            allowFailure: true,
+          });
+          return result.exitCode === 0 ? parseAndroidLaunchablePackageOutput(result.stdout) : [];
+        },
+      ),
     )
   ).flat();
   return new Set(discoveredPackages);
 }
 
-function resolveAndroidLaunchCategoriesForAdb(target: AndroidAppListTarget): string[] {
-  switch (target) {
-    case 'mobile':
-      return [ANDROID_LAUNCHER_CATEGORY];
-    case 'tv':
-      return [ANDROID_LEANBACK_CATEGORY];
-    default:
-      return [ANDROID_LAUNCHER_CATEGORY, ANDROID_LEANBACK_CATEGORY];
-  }
-}
-
 function buildAndroidQueryActivitiesArgs(category: string): string[] {
   return [
-    'shell',
     'cmd',
     'package',
     'query-activities',
@@ -79,7 +67,7 @@ function parseAndroidLaunchablePackageOutput(stdout: string): string[] {
 }
 
 async function listAndroidUserInstalledPackagesWithAdb(adb: AndroidAdbExecutor): Promise<string[]> {
-  const result = await adb(['shell', 'pm', 'list', 'packages', '-3'], { allowFailure: true });
+  const result = await runAdbShell(adb, ['pm', 'list', 'packages', '-3'], { allowFailure: true });
   if (result.exitCode !== 0) {
     throw androidAdbResultError('Failed to list Android user-installed apps', result);
   }

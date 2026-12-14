@@ -1,6 +1,7 @@
 import type { Platform, PublicPlatform } from '@agent-device/kernel/device';
 import type { DisambiguationTiebreak } from '@agent-device/contracts/interaction';
-import type { SnapshotNode, SnapshotState } from '@agent-device/kernel/snapshot';
+import type { SnapshotNode } from '@agent-device/kernel/snapshot';
+import type { SnapshotState } from '@agent-device/contracts/snapshot-model';
 import { createSnapshotVisibility } from '@agent-device/contracts/snapshot';
 import { matchesSelector } from './match.ts';
 import type { Selector, SelectorChain } from './parse.ts';
@@ -117,13 +118,24 @@ export type AstSelectorChainMatchList = {
 };
 
 /**
- * ADR 0012 migration step 4: the raw matched-node list for whichever chain
- * alternative `resolveSelectorChain` would pick (first alternative with any
- * match, in order) — mirrors `analyzeSelectorMatches`'s alternate-selection
- * exactly, decoupled from uniqueness/disambiguation, so a replay-time
- * verifier can compute `matchCount` and the recorded-identity set over the
- * SAME domain resolution itself used, independent of whether resolution
- * could pick a unique winner.
+ * Every node the winning chain alternative matches, in snapshot order, plus
+ * that alternative and its index; `null` when no alternative matches.
+ *
+ * The first alternative with at least one match wins, regardless of
+ * uniqueness and disambiguation:
+ * several matches are reported, never refused or narrowed to one. That is NOT
+ * always what `resolveSelectorChain` names: under its default
+ * `requireUnique: true` it skips an ambiguous alternative and resolves from a
+ * later one, so the indices agree when it passes `requireUnique: false`, when
+ * the first matching alternative is unique, or when `disambiguateAmbiguous:
+ * true` resolves that alternative in place (see `firstMatch` vs `matchedNodes`
+ * above). Published through `agent-device/selectors` (#3180) so a consumer
+ * applies its OWN strictness to the same matched-node domain the daemon
+ * resolves against, instead of reimplementing term matching.
+ *
+ * ADR 0012 migration step 4 kept this mirroring `analyzeSelectorMatches`'s
+ * alternate-selection exactly, so a replay-time verifier computes `matchCount`
+ * and the recorded-identity set over the SAME domain resolution itself used.
  */
 export function listSelectorChainMatches(
   nodes: SnapshotState['nodes'],
@@ -137,35 +149,6 @@ export function listSelectorChainMatches(
       return matchesSelector(node, selector, options.platform);
     });
     if (matchedNodes.length > 0) return { selector, selectorIndex: i, matchedNodes };
-  }
-  return null;
-}
-
-/**
- * A first-match lookup used by existence checks. No façade twin: the root
- * façade resolves through the policy interface only, so this shape reaches
- * consumers via the published `./ast` surface alone (#1630).
- */
-export type AstSelectorChainMatch = {
-  selectorIndex: number;
-  selector: Selector;
-  matches: number;
-  diagnostics: SelectorDiagnostics[];
-};
-
-export function findSelectorChainMatch(
-  nodes: SnapshotState['nodes'],
-  chain: SelectorChain,
-  options: SelectorMatchOptions,
-): AstSelectorChainMatch | null {
-  const requireRect = options.requireRect ?? false;
-  const diagnostics: SelectorDiagnostics[] = [];
-  for (const [i, selector] of chain.selectors.entries()) {
-    const matches = countSelectorMatchesOnly(nodes, selector, options.platform, requireRect);
-    diagnostics.push({ selector: selector.raw, matches });
-    if (matches > 0) {
-      return { selectorIndex: i, selector, matches, diagnostics };
-    }
   }
   return null;
 }
@@ -306,21 +289,6 @@ function compareCandidatesWithVisibility(
     return { result: visibleA ? 1 : -1, criterion: 'visible' };
   }
   return compareDisambiguationCandidates(a, b);
-}
-
-function countSelectorMatchesOnly(
-  nodes: SnapshotState['nodes'],
-  selector: Selector,
-  platform: Platform | PublicPlatform,
-  requireRect: boolean,
-): number {
-  let count = 0;
-  for (const node of nodes) {
-    if (requireRect && !node.rect) continue;
-    if (!matchesSelector(node, selector, platform)) continue;
-    count += 1;
-  }
-  return count;
 }
 
 type DisambiguationComparison = {

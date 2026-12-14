@@ -23,7 +23,7 @@ import {
 } from './snapshot-helper-session.fixtures.ts';
 
 test('fillAndroid reports when the IME captures input instead of the app field', async () => {
-  const calls: string[][] = [];
+  const calls: (readonly string[])[] = [];
   let imeText = '';
   let snapshotCount = 0;
   await withFillAdb(
@@ -68,7 +68,7 @@ test('fillAndroid reports when the IME captures input instead of the app field',
 });
 
 test('fillAndroid detects unknown active IME package during verification', async () => {
-  const calls: string[][] = [];
+  const calls: (readonly string[])[] = [];
   let imeText = '';
   let snapshotCount = 0;
   await withFillAdb(
@@ -110,7 +110,7 @@ test('fillAndroid detects unknown active IME package during verification', async
 // has been read and turned out not to be the helper — never before that read.
 
 test('typeAndroid rejects unicode text once a third-party IME puts it on the shell path', async () => {
-  const calls: string[][] = [];
+  const calls: (readonly string[])[] = [];
   await withFillAdb(
     async (args) => {
       calls.push(args);
@@ -137,7 +137,7 @@ test('typeAndroid rejects unicode text once a third-party IME puts it on the she
 });
 
 test('fillAndroid rejects unicode text once a third-party IME puts it on the shell path', async () => {
-  const calls: string[][] = [];
+  const calls: (readonly string[])[] = [];
   await withFillAdb(
     async (args) => {
       calls.push(args);
@@ -170,7 +170,7 @@ test('fillAndroid rejects unicode text once a third-party IME puts it on the she
 });
 
 test('typeAndroid refuses shell fallback when the IME owns input focus', async () => {
-  const calls: string[][] = [];
+  const calls: (readonly string[])[] = [];
   await withFillAdb(
     async (args) => {
       calls.push(args);
@@ -200,7 +200,7 @@ test('typeAndroid refuses shell fallback when the IME owns input focus', async (
 });
 
 test('fillAndroid refuses shell fallback after focus when the IME owns input focus', async () => {
-  const calls: string[][] = [];
+  const calls: (readonly string[])[] = [];
   await withFillAdb(
     async (args) => {
       calls.push(args);
@@ -266,6 +266,49 @@ test('fillAndroid delegates target replacement to provider-native text injection
   ]);
 });
 
+test('fillAndroid fills but reports the resolved identity unverified when the pre-read capture fails', async () => {
+  let captures = 0;
+  let value = '';
+  let result: Awaited<ReturnType<typeof fillAndroid>>;
+  await withAndroidAdbProvider(
+    {
+      snapshotHelperArtifact: ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT,
+      exec: createAndroidSnapshotHelperExecutor({
+        exec: async (args) => {
+          throw new Error(`unexpected adb call: ${args.join(' ')}`);
+        },
+        captureXml: () => {
+          captures += 1;
+          if (captures === 1) throw new Error('pre-read capture failed');
+          return phoneInputXml(value);
+        },
+      }),
+      text: async (request) => {
+        value = request.text;
+      },
+    },
+    { serial: ANDROID_EMULATOR.id },
+    async () => {
+      result = await fillAndroid(
+        ANDROID_EMULATOR,
+        10,
+        10,
+        '42',
+        0,
+        {},
+        {
+          identifier: 'com.example:id/phone',
+          bundleId: 'com.example',
+          type: 'android.widget.EditText',
+        },
+      );
+    },
+  );
+
+  assert.equal(value, '42');
+  assert.deepEqual(result!, { targetIdentity: 'unverified' });
+});
+
 test('fillAndroid returns target-bound unconfirmed evidence when an input mask reformats text', async () => {
   const calls: unknown[] = [];
   let value = '12 123 4567';
@@ -303,6 +346,33 @@ test('fillAndroid returns target-bound unconfirmed evidence when an input mask r
   );
 
   assert.equal(calls.length, 1, 'an ambiguous committed fill must not be repeated');
+});
+
+test('fillAndroid fails, not unconfirmed, when a fill leaves a pre-filled field on its hint', async () => {
+  let hintShowing = false;
+  await withAndroidAdbProvider(
+    {
+      snapshotHelperArtifact: ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT,
+      exec: createAndroidSnapshotHelperExecutor({
+        exec: async (args) => {
+          throw new Error(`unexpected adb call: ${args.join(' ')}`);
+        },
+        captureXml: () =>
+          hintShowing
+            ? `<?xml version="1.0" encoding="UTF-8"?><hierarchy><node package="com.example" class="android.widget.EditText" text="Phone" hint="Phone" hint-showing="true" resource-id="com.example:id/phone" focused="true" bounds="[0,0][200,100]"/></hierarchy>`
+            : phoneInputXml('12 123 4567'),
+      }),
+      text: async () => {
+        hintShowing = true;
+      },
+    },
+    { serial: ANDROID_EMULATOR.id },
+    async () => {
+      await assert.rejects(fillAndroid(ANDROID_EMULATOR, 100, 50, '0501234567'), {
+        code: 'COMMAND_FAILED',
+      });
+    },
+  );
 });
 
 test('fillAndroid waits for settled app text before reporting success', async () => {
@@ -430,6 +500,20 @@ test('verifyAndroidFilledTextInHierarchy treats hint-only text as an empty value
   );
   assert.equal(verification.ok, false);
   assert.equal(verification.actual, 'Search settings');
+  // The failure names the placeholder the dump text was, so "actual" is not read as a typed value.
+  assert.equal(verification.actualInput?.hintShowing, true);
+});
+
+test('verifyAndroidFilledTextInHierarchy carries the helper hint onto the observed node', () => {
+  const verification = verifyAndroidFilledTextInHierarchy(
+    '<?xml version="1.0" encoding="UTF-8"?><hierarchy><node package="com.example" class="android.widget.EditText" text="Acme" hint="e.g. Merchant" hint-showing="false" focused="true" bounds="[0,0][200,100]"/></hierarchy>',
+    10,
+    10,
+    'Acme Ltd',
+  );
+  assert.equal(verification.ok, false);
+  assert.equal(verification.actualInput?.placeholder, 'e.g. Merchant');
+  assert.equal(verification.actualInput?.hintShowing, false);
 });
 
 test('verifyAndroidFilledTextInHierarchy still refuses a non-empty field for an empty expectation', () => {
@@ -454,6 +538,36 @@ test('verifyAndroidFilledTextInHierarchy rejects near-complete prefixes', () => 
 
   assert.equal(verification.ok, false);
   assert.equal(verification.actual, 'filed the expens');
+});
+
+test('a clipped text prefix does not verify an equal-length fill or answer a text read', () => {
+  const complete = androidInputXml({ text: 'filed the expense' });
+  const clipped = complete.replace(
+    'text="filed the expense"',
+    'text="filed the expense" text-clipped="true"',
+  );
+
+  assert.equal(verifyAndroidFilledTextInHierarchy(complete, 10, 10, 'filed the expense').ok, true);
+  const clippedVerification = verifyAndroidFilledTextInHierarchy(
+    clipped,
+    10,
+    10,
+    'filed the expense',
+  );
+  assert.equal(clippedVerification.ok, false);
+  assert.equal(clippedVerification.actual, null);
+  assert.equal(readAndroidTextAtPointInHierarchy(complete, 10, 10), 'filed the expense');
+  assert.equal(readAndroidTextAtPointInHierarchy(clipped, 10, 10), null);
+});
+
+test('a clipped text prefix verifies a longer expected value only when it is that value prefix', () => {
+  const clipped = androidInputXml({ text: 'abcde' }).replace(
+    'text="abcde"',
+    'text="abcde" text-clipped="true"',
+  );
+
+  assert.equal(verifyAndroidFilledTextInHierarchy(clipped, 10, 10, 'abcdefgh').ok, true);
+  assert.equal(verifyAndroidFilledTextInHierarchy(clipped, 10, 10, 'abcxefgh').ok, false);
 });
 
 test('verifyAndroidFilledTextInHierarchy does not treat inputmethod substring as IME ownership', () => {
@@ -592,19 +706,31 @@ test('readAndroidTextAtPointInHierarchy reads the EditText under the requested p
   assert.equal(readAndroidTextAtPointInHierarchy(hierarchy, 100, 250), 'fallback@example.com');
 });
 
-test('fillAndroid runs the whole attempt on one warm daemon-session helper', async () => {
-  const calls: string[][] = [];
-  const spawnArgs: string[][] = [];
+test('fillAndroid confirms a moved clear through one warm helper', async () => {
+  const calls: (readonly string[])[] = [];
+  const spawnArgs: (readonly string[])[] = [];
   const processes: FakeAndroidProcess[] = [];
-  let typed = '';
+  let typed = 'before';
   let captureCount = 0;
   const provider = createPersistentSnapshotHelperProvider({
     calls,
     spawnArgs,
     processes,
+    sessionInput: (input) => {
+      if (input.kind === 'fill') typed = input.text ?? '';
+    },
+    sessionSnapshotMetadata: () => ({ cacheInvalidated: 'true', missingRootWindowTypes: '' }),
     sessionXml: () => {
       captureCount += 1;
-      return androidInputXml({ text: typed });
+      const xml = phoneInputXml(typed);
+      return captureCount === 1
+        ? xml
+        : xml
+            .replace('[0,0][200,100]', '[400,0][600,100]')
+            .replace(
+              '</hierarchy>',
+              '<node package="com.example" class="android.widget.EditText" text="D" resource-id="decoy" focused="false" bounds="[0,0][200,100]"/></hierarchy>',
+            );
     },
   });
 
@@ -615,6 +741,13 @@ test('fillAndroid runs the whole attempt on one warm daemon-session helper', asy
       exec: async (args, options) => {
         if (isDeleteKey(args)) typed = '';
         if (isTextInput(args)) typed = args[3] ?? '';
+        if (
+          args.join(' ').includes('dumpsys package') ||
+          (args[0] === 'shell' && args[1] === 'pm' && args[2] === 'path') ||
+          args[0] === 'pull'
+        ) {
+          return provider.exec(args, options);
+        }
         if (args[0] === 'shell' && args[1] !== 'am') return adbResult('');
         return await provider.exec(args, options);
       },
@@ -622,14 +755,15 @@ test('fillAndroid runs the whole attempt on one warm daemon-session helper', asy
     },
     { serial: ANDROID_EMULATOR.id },
     async () => {
-      await fillAndroid(ANDROID_EMULATOR, 10, 10, 'chips', 0, {
+      await fillAndroid(ANDROID_EMULATOR, 10, 10, '', 0, {
         helperSessionScope: 'daemon-session',
       });
     },
   );
 
-  // One pre-action target read plus the three settling samples.
-  assert.equal(captureCount, 4);
+  // One pre-action target read plus the two settling samples the text held for.
+  assert.equal(typed, '');
+  assert.equal(captureCount, 3);
   assert.equal(spawnArgs.length, 1);
   assert.equal(calls.filter(isAndroidHelperForwardRemoval).length, 0);
   assert.equal(processes[0]?.exitCode, null);
@@ -669,11 +803,11 @@ function adbResult(stdout: string) {
   return { stdout, stderr: '', exitCode: 0 };
 }
 
-function isTextInput(args: string[]): boolean {
+function isTextInput(args: readonly string[]): boolean {
   return args[0] === 'shell' && args[1] === 'input' && args[2] === 'text';
 }
 
-function isDeleteKey(args: string[]): boolean {
+function isDeleteKey(args: readonly string[]): boolean {
   return args.join('\n') === 'shell\ninput\nkeyevent\nKEYCODE_DEL';
 }
 
@@ -761,3 +895,59 @@ function maskBullets(value: string): string {
     .map(() => '&#8226;')
     .join('');
 }
+// The provider-native clear is a device-side key sequence; if it silently did nothing,
+// `fill ""` must still report failure, not exit 0 (#3358 review).
+test('fillAndroid with an empty text fails, not unconfirmed, when a provider fill leaves the old value', async () => {
+  const value = 'old value';
+  await withAndroidAdbProvider(
+    {
+      snapshotHelperArtifact: ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT,
+      exec: createAndroidSnapshotHelperExecutor({
+        exec: async (args) => {
+          throw new Error(`unexpected adb call: ${args.join(' ')}`);
+        },
+        captureXml: () => androidInputXml({ text: value }),
+      }),
+      text: async () => {
+        // The instance keys cleared nothing: the field still holds its old value.
+      },
+    },
+    { serial: ANDROID_EMULATOR.id },
+    async () => {
+      await assert.rejects(
+        () => fillAndroid(ANDROID_EMULATOR, 100, 50, ''),
+        (error: unknown) => {
+          assert.ok(error instanceof AppError);
+          assert.equal(error.code, 'COMMAND_FAILED');
+          // The failure must be the verification reading the stale field back, not an earlier
+          // dispatch refusal: the mismatch names the empty expectation and the old value.
+          assert.equal(error.details?.failureReason, 'text_mismatch');
+          assert.equal(error.details?.expected, '');
+          assert.equal(error.details?.actual, value);
+          return true;
+        },
+      );
+    },
+  );
+});
+
+test('a live text read keeps the resolved identity when its old point covers a sibling', () => {
+  const xml = `<hierarchy>
+    <node package="com.example" class="android.widget.TextView" resource-id="window-state" text="portrait" bounds="[200,0][300,100]" />
+    <node package="com.example" class="android.widget.TextView" resource-id="app-state" text="active" bounds="[0,0][100,100]" />
+  </hierarchy>`;
+  const target = {
+    identifier: 'window-state',
+    bundleId: 'com.example',
+    type: 'android.widget.TextView',
+  };
+  assert.equal(readAndroidTextAtPointInHierarchy(xml, 50, 50, target), 'portrait');
+  assert.equal(
+    readAndroidTextAtPointInHierarchy(xml, 50, 50, { ...target, bundleId: 'other.app' }),
+    null,
+  );
+  assert.equal(
+    readAndroidTextAtPointInHierarchy(xml.replace('app-state', 'window-state'), 50, 50, target),
+    'active',
+  );
+});

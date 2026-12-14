@@ -5,31 +5,89 @@ import path from 'node:path';
 import { spawn, spawnSync, type ChildProcess, type StdioOptions } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { AppError, createRequestCanceledError } from '@agent-device/kernel/errors';
-import { emitDiagnostic, getDiagnosticsMeta, updateDiagnosticsScope } from './diagnostics.ts';
-import { parseBooleanLiteral } from '@agent-device/kernel/source-value';
+import { StringDecoder } from 'node:string_decoder';
+import {
+  AppError,
+  createRequestCanceledError,
+  type ReasonTable,
+} from '@agent-device/kernel/errors';
+import type {
+  CommandExecutorOverride,
+  CommandHostScope,
+  ExecDetachedChannel,
+  ExecDetachedExit,
+  ExecDetachedProcess,
+} from './exec-types.ts';
+import {
+  bindCommandLifecycle,
+  destroyCommandStreams,
+  killProcessTree,
+  commandSettlementReason,
+  createExecTraceContext,
+  normalizeTimeoutMs,
+  type ExecSettlementReason,
+} from './exec-trace.ts';
+export { signalProcessGroupBestEffort } from './exec-trace.ts';
+import type { EnvMap, HostEnvironment } from '@agent-device/kernel/source-value';
+
+export type {
+  CommandExecutorOverride,
+  ExecDetachedChannel,
+  ExecDetachedExit,
+  ExecDetachedProcess,
+} from './exec-types.ts';
+
+/**
+ * The refusals this module answers with when a host command cannot run or its result cannot be
+ * attributed to a host.
+ */
+const HOST_COMMAND_REASONS = {
+  // A subprocess exceeded the maximum output the host buffers.
+  outputLimit: { reason: 'command_output_limit' },
+  // A command needed the host environment and no `withCommandHost` scope wrapped the call.
+  hostEnvironmentUnscoped: { reason: 'host_environment_unscoped' },
+  // `xcrun` reported that the tool a command asked for is not in the selected developer dir.
+  xcrunToolNotFound: { reason: 'xcrun-tool-not-found' },
+} as const satisfies ReasonTable<'host commands'>;
 
 export type ExecResult = {
   stdout: string;
   stderr: string;
   exitCode: number;
   stdoutBuffer?: Buffer;
+  /** The signal that ended the process, when one did. */
+  signal?: string;
 };
 
 export type ExecOptions = {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  /**
+   * Applied as the final word over the resolved spawn environment, so one child variable can be
+   * pinned without dropping the rest of the effective environment — `TZ` picks the zone a
+   * `ps -o lstart` read renders in, so replacing the whole `env` would move the identity clock.
+   */
+  envOverrides?: NodeJS.ProcessEnv;
   allowFailure?: boolean;
   binaryStdout?: boolean;
   stdin?: string | Buffer;
   timeoutMs?: number;
   detached?: boolean;
   signal?: AbortSignal;
-  /** Max stdout/stderr bytes for synchronous runs (default Node ~1MB). */
+  /** Max captured bytes per stream for runCmd and runCmdSync. runCmd is unlimited when omitted. */
   maxBuffer?: number;
+  /**
+   * How a deadline or a cancelled request stops the child. Without this it is SIGKILL at
+   * once. A child that has to undo something before it dies — the macOS helper releasing a
+   * mouse button it is holding — is sent `signal` first, and SIGKILL only once `graceMs`
+   * pass without it exiting.
+   */
+  kill?: { readonly signal: NodeJS.Signals; readonly graceMs: number };
 };
 
-type ExecStreamOptions = ExecOptions & {
+export type ExecStreamOptions = ExecOptions & {
+  /** Set false when chunk callbacks own output and only the exit code is needed. */
+  captureOutput?: boolean;
   onStdoutChunk?: (chunk: string) => void;
   onStderrChunk?: (chunk: string) => void;
   onSpawn?: (child: ReturnType<typeof spawn>) => void;
@@ -37,26 +95,23 @@ type ExecStreamOptions = ExecOptions & {
 
 export type ExecBackgroundResult = {
   child: ReturnType<typeof spawn>;
-  wait: Promise<ExecResult>;
+  /** A background run reports no `signal`: its caller owns the child and reads its exit directly. */
+  wait: Promise<Omit<ExecResult, 'signal'>>;
 };
 
 type ExecDetachedOptions = ExecOptions & {
   stdio?: StdioOptions;
 };
 
-export type ExecDetachedExit = {
-  pid: number;
-  exitCode?: number;
-  signal?: NodeJS.Signals;
-  error?: string;
-};
-
-export type ExecDetachedProcess = {
-  pid: number;
-  exited: Promise<ExecDetachedExit>;
-};
-
-export type ExecBackgroundOptions = ExecOptions & {
+/**
+ * Background runs have no `timeoutMs`: the callers are long-lived sessions (the
+ * Android snapshot helper, the keep-hot xcodebuild runner, app-log capture), and
+ * a deadline field the spawn path never armed was one plumbing change away from
+ * killing them. A background deadline belongs to its caller, which cancels it with
+ * `signal`; a caller that kills the child directly still waits for the streams to
+ * drain, exactly as before.
+ */
+export type ExecBackgroundOptions = Omit<ExecOptions, 'timeoutMs' | 'maxBuffer'> & {
   /**
    * Capture stdout/stderr into the wait result when the child has piped stdio.
    * Set false when the caller owns, ignores, or forwards the streams.
@@ -67,13 +122,6 @@ export type ExecBackgroundOptions = ExecOptions & {
 
 const BARE_COMMAND_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 const WINDOWS_PATH_EXTENSIONS = ['.com', '.exe', '.bat', '.cmd'];
-const EXEC_DIAGNOSTIC_ARG_LIMIT = 6;
-export type CommandExecutorOverride = (
-  cmd: string,
-  args: string[],
-  options: ExecOptions,
-) => Promise<ExecResult> | undefined;
-
 const commandExecutorOverrideScope = new AsyncLocalStorage<CommandExecutorOverride | undefined>();
 
 export async function withCommandExecutorOverride<T>(
@@ -89,9 +137,64 @@ export async function withoutCommandExecutorOverride<T>(fn: () => Promise<T>): P
   return await commandExecutorOverrideScope.run(undefined, fn);
 }
 
+const commandHostScope = new AsyncLocalStorage<CommandHostScope>();
+
+/**
+ * Runs `fn` as the host that owns the commands it spawns. A command without its own `env` starts
+ * from `host.env`, then takes `requestEnv` on top, so neither the process's environment nor a
+ * concurrent request's values reach it. Outside a scope a command without `env` inherits the process's.
+ */
+export async function withCommandHost<T>(
+  scope: CommandHostScope,
+  fn: () => Promise<T>,
+): Promise<T> {
+  // A nested scope of the same host that names no request env keeps the enclosing request's.
+  const enclosing = commandHostScope.getStore();
+  const requestEnv =
+    scope.requestEnv ?? (enclosing?.host === scope.host ? enclosing.requestEnv : undefined);
+  return await commandHostScope.run({ host: scope.host, requestEnv }, fn);
+}
+
+/**
+ * The host of the enclosing {@link withCommandHost} scope, for code that has no host of its own.
+ * Outside a scope there is no host to answer with, so it refuses rather than guess.
+ */
+export function commandHostEnvironment(): HostEnvironment {
+  const scope = commandHostScope.getStore();
+  if (!scope) {
+    throw new AppError('COMMAND_FAILED', 'No host environment is bound to this command.', {
+      reason: HOST_COMMAND_REASONS.hostEnvironmentUnscoped.reason,
+    });
+  }
+  return scope.host;
+}
+
+/** Effective toolchain selection; an explicitly empty request value selects `xcode-select`. */
+export function commandDeveloperDir(): string | undefined {
+  const scope = commandHostScope.getStore();
+  if (scope?.requestEnv && Object.hasOwn(scope.requestEnv, 'DEVELOPER_DIR')) {
+    return scope.requestEnv.DEVELOPER_DIR || undefined;
+  }
+  return scope?.host.env.DEVELOPER_DIR || undefined;
+}
+
+function resolveSpawnEnv(
+  env: NodeJS.ProcessEnv | undefined,
+  overrides: NodeJS.ProcessEnv | undefined,
+): NodeJS.ProcessEnv | undefined {
+  const scope = commandHostScope.getStore();
+  if (!scope) {
+    // Outside a host scope there is no captured environment to merge into: an explicit `env` is
+    // still honored with the overrides on top, and with neither the child inherits natively.
+    if (env === undefined) return overrides;
+    return { ...env, ...overrides };
+  }
+  return { ...(env ?? scope.host.env), ...scope.requestEnv, ...overrides };
+}
+
 export async function runCmd(
   cmd: string,
-  args: string[],
+  args: readonly string[],
   options: ExecOptions = {},
 ): Promise<ExecResult> {
   const overrideResult = commandExecutorOverrideScope.getStore()?.(cmd, args, options);
@@ -101,7 +204,7 @@ export async function runCmd(
 
 export async function runCmdStreaming(
   cmd: string,
-  args: string[],
+  args: readonly string[],
   options: ExecStreamOptions = {},
 ): Promise<ExecResult> {
   const overrideResult = commandExecutorOverrideScope.getStore()?.(cmd, args, options);
@@ -131,75 +234,75 @@ export function coerceExecResult<T extends Pick<ExecResult, 'stdout' | 'stderr' 
 
 function runSpawnedCommand(
   cmd: string,
-  args: string[],
+  args: readonly string[],
   options: ExecStreamOptions = {},
 ): Promise<ExecResult> {
   const executable = normalizeExecutableCommand(cmd);
-  const execTrace = createExecTraceContext();
+  const execTrace = createExecTraceContext(
+    cmd,
+    normalizeTimeoutMs(options.timeoutMs),
+    commandHostScope.getStore()?.host.env,
+  );
   return new Promise((resolve, reject) => {
     const child = spawn(executable, args, {
       cwd: options.cwd,
-      env: options.env,
+      env: resolveSpawnEnv(options.env, options.envOverrides),
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: options.detached,
       windowsHide: true,
       shell: false,
     });
+    child.once('spawn', () => execTrace.emit('spawn', { pid: child.pid }));
     options.onSpawn?.(child);
 
     let stdout = '';
-    const stdoutChunks: Buffer[] | undefined = options.binaryStdout ? [] : undefined;
+    const stdoutChunks: Buffer[] | undefined =
+      options.binaryStdout && options.captureOutput !== false ? [] : undefined;
     let stderr = '';
+    const outputBytes = { stdout: 0, stderr: 0 };
+    let exceededStream: 'stdout' | 'stderr' | undefined;
     let didTimeout = false;
     const timeoutMs = normalizeTimeoutMs(options.timeoutMs);
-    const timeoutHandle = timeoutMs
-      ? setTimeout(() => {
-          didTimeout = true;
-          killProcessTree(child, options.detached);
-        }, timeoutMs)
-      : null;
-    const abort = watchCommandAbort(child, options);
-
-    if (!options.binaryStdout) child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-
-    void writeChildStdin(child, options.stdin).catch((error: unknown) => {
-      if (abort.didAbort || didTimeout) return;
-      if (isEpipeError(error)) return;
-      reject(createStdinError(executable, cmd, args, error));
-      killProcessTree(child, options.detached);
-    });
-
-    child.stdout.on('data', (chunk) => {
-      if (options.binaryStdout) {
-        stdoutChunks?.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    let timeoutHandle: NodeJS.Timeout | null = null;
+    let settled = false;
+    function finish(reason: ExecSettlementReason): boolean {
+      if (settled) return false;
+      settled = true;
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      abort.dispose();
+      destroyCommandStreams(child);
+      execTrace.emit('settled', { reason });
+      return true;
+    }
+    function fail(error: AppError, reason: ExecSettlementReason): void {
+      if (finish(reason)) reject(error);
+    }
+    function settle(code: number | null): void {
+      const finalReason = commandSettlementReason({
+        didAbort: abort.didAbort,
+        exceededStream,
+        didTimeout,
+        code,
+        allowFailure: options.allowFailure,
+      });
+      if (!finish(finalReason)) return;
+      const finalExitCode = code ?? 1;
+      if (!abort.didAbort && exceededStream && !didTimeout) {
+        reject(
+          new AppError('COMMAND_FAILED', `${executable} exceeded its output limit`, {
+            cmd,
+            args,
+            reason: HOST_COMMAND_REASONS.outputLimit.reason,
+            stream: exceededStream,
+            maxBuffer: options.maxBuffer,
+            stdout,
+            stderr,
+          }),
+        );
         return;
       }
-      const text = String(chunk);
-      stdout += text;
-      options.onStdoutChunk?.(text);
-    });
-
-    child.stderr.on('data', (chunk) => {
-      const text = String(chunk);
-      stderr += text;
-      options.onStderrChunk?.(text);
-    });
-
-    child.on('error', (err) => {
-      if (timeoutHandle) clearTimeout(timeoutHandle);
-      abort.dispose();
-      execTrace.emitForegroundCompletion(cmd, args);
-      reject(spawnRejectionError(abort, executable, cmd, args, err));
-    });
-
-    child.on('close', (code) => {
-      if (timeoutHandle) clearTimeout(timeoutHandle);
-      abort.dispose();
-      execTrace.emitForegroundCompletion(cmd, args);
-      const exitCode = code ?? 1;
       if (!abort.didAbort && didTimeout && timeoutMs) {
-        reject(createTimeoutError(executable, cmd, args, timeoutMs, exitCode, stdout, stderr));
+        reject(createTimeoutError(executable, cmd, args, timeoutMs, finalExitCode, stdout, stderr));
         return;
       }
       const failure = commandCloseFailure(
@@ -207,7 +310,7 @@ function runSpawnedCommand(
         executable,
         cmd,
         args,
-        exitCode,
+        finalExitCode,
         options.allowFailure,
         stdout,
         stderr,
@@ -216,17 +319,89 @@ function runSpawnedCommand(
         reject(failure);
         return;
       }
-      resolve({
-        stdout,
-        stderr,
-        exitCode,
-        stdoutBuffer: stdoutChunks ? Buffer.concat(stdoutChunks) : undefined,
-      });
+      resolve(
+        execResult(child, {
+          stdout,
+          stderr,
+          exitCode: finalExitCode,
+          stdoutBuffer: stdoutChunks ? Buffer.concat(stdoutChunks) : undefined,
+        }),
+      );
+    }
+    // A deadline that fires after the child exited on its own still has to settle: the
+    // group kill that would have ended the pipe holder can no longer run through a child
+    // Node already reaped.
+    const { settlement, abort } = bindCommandLifecycle(child, options, execTrace, settle);
+    timeoutHandle = timeoutMs
+      ? setTimeout(() => {
+          execTrace.emit('deadline');
+          didTimeout = exceededStream === undefined;
+          settlement.requestKill();
+        }, timeoutMs)
+      : null;
+
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+
+    void writeChildStdin(child, options.stdin).catch((error: unknown) => {
+      if (abort.didAbort || didTimeout) return;
+      if (isEpipeError(error)) return;
+      fail(createStdinError(executable, cmd, args, error), 'stdin_error');
+      killProcessTree(child, options);
+    });
+
+    function acceptOutput(stream: 'stdout' | 'stderr', chunk: string | Buffer): boolean {
+      if (exceededStream) return false;
+      if (options.captureOutput === false || options.maxBuffer === undefined) return true;
+      outputBytes[stream] += Buffer.byteLength(chunk);
+      if (outputBytes[stream] <= options.maxBuffer) return true;
+      exceededStream = stream;
+      settlement.requestKill();
+      return false;
+    }
+
+    function appendText(stream: 'stdout' | 'stderr', text: string): void {
+      if (!text) return;
+      if (options.captureOutput !== false) {
+        if (stream === 'stdout') stdout += text;
+        else stderr += text;
+      }
+      if (stream === 'stdout') options.onStdoutChunk?.(text);
+      else options.onStderrChunk?.(text);
+    }
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (!acceptOutput('stdout', chunk)) return;
+      if (options.binaryStdout) {
+        stdoutChunks?.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        return;
+      }
+      appendText('stdout', stdoutDecoder.write(chunk));
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (!acceptOutput('stderr', chunk)) return;
+      appendText('stderr', stderrDecoder.write(chunk));
+    });
+    child.stdout.on('end', () => {
+      if (!options.binaryStdout && !exceededStream) appendText('stdout', stdoutDecoder.end());
+    });
+    child.stderr.on('end', () => {
+      if (!exceededStream) appendText('stderr', stderrDecoder.end());
+    });
+
+    child.on('error', (err) => {
+      execTrace.emit('error');
+      fail(spawnRejectionError(abort, executable, cmd, args, err), 'spawn_error');
     });
   });
 }
 
-export async function whichCmd(cmd: string): Promise<boolean> {
+function execResult(ended: { signalCode: string | null }, result: ExecResult): ExecResult {
+  return ended.signalCode ? { ...result, signal: ended.signalCode } : result;
+}
+
+export async function whichCmd(cmd: string, env: EnvMap): Promise<boolean> {
   const candidate = normalizeExecutableLookup(cmd);
   if (!candidate) return false;
 
@@ -234,9 +409,9 @@ export async function whichCmd(cmd: string): Promise<boolean> {
     return isExecutablePath(candidate);
   }
 
-  const pathValue = process.env.PATH;
+  const pathValue = readPathVariable(env, 'PATH');
   if (!pathValue) return false;
-  const pathExtensions = resolvePathExtensions();
+  const pathExtensions = resolvePathExtensions(env);
   for (const directory of pathValue.split(path.delimiter)) {
     const trimmedDirectory = directory.trim();
     if (!trimmedDirectory) continue;
@@ -254,28 +429,28 @@ export async function resolveExecutableOverridePath(
   rawPath: string | undefined,
   envName: string,
 ): Promise<string | undefined> {
-  const candidate = normalizeOverridePath(rawPath, envName, 'executable');
-  if (!candidate) return undefined;
-  if (!(await isExecutablePath(candidate))) {
-    throw new AppError(
-      'TOOL_MISSING',
-      `${envName} points to a missing or non-executable file: ${candidate}`,
-      { envName, path: candidate },
-    );
-  }
-  return candidate;
+  return await resolveOverridePath(rawPath, envName, 'executable', isExecutablePath);
 }
 
 export async function resolveFileOverridePath(
   rawPath: string | undefined,
   envName: string,
 ): Promise<string | undefined> {
-  const candidate = normalizeOverridePath(rawPath, envName, 'file');
+  return await resolveOverridePath(rawPath, envName, 'file', isFilePath);
+}
+
+async function resolveOverridePath(
+  rawPath: string | undefined,
+  envName: string,
+  kind: 'executable' | 'file',
+  isUsable: (candidate: string) => Promise<boolean>,
+): Promise<string | undefined> {
+  const candidate = normalizeOverridePath(rawPath, envName, kind);
   if (!candidate) return undefined;
-  if (!(await isFilePath(candidate))) {
+  if (!(await isUsable(candidate))) {
     throw new AppError(
       'TOOL_MISSING',
-      `${envName} points to a missing or non-file path: ${candidate}`,
+      `${envName} points to a missing or non-${kind} ${kind === 'file' ? 'path' : 'file'}: ${candidate}`,
       { envName, path: candidate },
     );
   }
@@ -283,11 +458,15 @@ export async function resolveFileOverridePath(
 }
 
 // fallow-ignore-next-line complexity
-export function runCmdSync(cmd: string, args: string[], options: ExecOptions = {}): ExecResult {
+export function runCmdSync(
+  cmd: string,
+  args: readonly string[],
+  options: ExecOptions = {},
+): ExecResult {
   const executable = normalizeExecutableCommand(cmd);
   const result = spawnSync(executable, args, {
     cwd: options.cwd,
-    env: options.env,
+    env: resolveSpawnEnv(options.env, options.envOverrides),
     stdio: ['pipe', 'pipe', 'pipe'],
     encoding: options.binaryStdout ? undefined : 'utf8',
     input: options.stdin,
@@ -335,12 +514,12 @@ export function runCmdSync(cmd: string, args: string[], options: ExecOptions = {
     throw createExitError(executable, cmd, args, exitCode, stdout, stderr);
   }
 
-  return { stdout, stderr, exitCode, stdoutBuffer };
+  return execResult({ signalCode: result.signal }, { stdout, stderr, exitCode, stdoutBuffer });
 }
 
 export function runCmdDetached(
   cmd: string,
-  args: string[],
+  args: readonly string[],
   options: ExecDetachedOptions = {},
 ): number {
   return runCmdDetachedMonitored(cmd, args, options).pid;
@@ -348,13 +527,13 @@ export function runCmdDetached(
 
 export function runCmdDetachedMonitored(
   cmd: string,
-  args: string[],
+  args: readonly string[],
   options: ExecDetachedOptions = {},
 ): ExecDetachedProcess {
   const executable = normalizeExecutableCommand(cmd);
   const child = spawn(executable, args, {
     cwd: options.cwd,
-    env: options.env,
+    env: resolveSpawnEnv(options.env, options.envOverrides),
     stdio: options.stdio ?? 'ignore',
     detached: true,
     windowsHide: true,
@@ -374,30 +553,42 @@ export function runCmdDetachedMonitored(
     });
   });
   child.unref();
-  return { pid, exited };
+  unrefDetachedChannel(child);
+  const channel: ExecDetachedChannel | undefined = child.channel
+    ? Object.freeze({
+        onMessage(listener: (message: unknown) => void): void {
+          child.on('message', listener);
+        },
+      })
+    : undefined;
+  return { pid, exited, ...(channel ? { channel } : {}) };
+}
+
+/** Unref the detached child's IPC channel when the runtime offers one; Bun's does not (oven-sh/bun#33593), and a throw here would abandon the started daemon and its registration lock (#5314). */
+export function unrefDetachedChannel(child: ChildProcess): void {
+  if (typeof child.channel?.unref === 'function') child.channel.unref();
 }
 
 export function runCmdBackground(
   cmd: string,
-  args: string[],
+  args: readonly string[],
   options: ExecBackgroundOptions = {},
 ): ExecBackgroundResult {
   const executable = normalizeExecutableCommand(cmd);
-  const execTrace = createExecTraceContext();
+  const execTrace = createExecTraceContext(cmd, undefined, commandHostScope.getStore()?.host.env);
   const child = spawn(executable, args, {
     cwd: options.cwd,
-    env: options.env,
+    env: resolveSpawnEnv(options.env, options.envOverrides),
     stdio: options.stdio ?? ['ignore', 'pipe', 'pipe'],
     detached: options.detached,
     windowsHide: true,
     shell: false,
   });
-  execTrace.emitBackgroundSpawn(cmd, args);
+  child.once('spawn', () => execTrace.emit('spawn', { pid: child.pid }));
 
   let stdout = '';
   let stderr = '';
   const captureOutput = options.captureOutput ?? true;
-  const abort = watchCommandAbort(child, options);
 
   if (captureOutput) {
     child.stdout?.setEncoding('utf8');
@@ -411,22 +602,34 @@ export function runCmdBackground(
     });
   }
 
-  const wait = new Promise<ExecResult>((resolve, reject) => {
-    child.on('error', (err) => {
+  const wait = new Promise<Omit<ExecResult, 'signal'>>((resolve, reject) => {
+    let settled = false;
+    function finish(event: 'error' | 'exit'): boolean {
+      if (settled) return false;
+      settled = true;
       abort.dispose();
-      execTrace.emitBackgroundCompletion(cmd, args, 'error');
-      reject(spawnRejectionError(abort, executable, cmd, args, err));
-    });
-    child.on('close', (code) => {
-      abort.dispose();
-      execTrace.emitBackgroundCompletion(cmd, args, 'exit');
-      const exitCode = code ?? 1;
+      destroyCommandStreams(child);
+      execTrace.emit('settled', {
+        reason:
+          event === 'error'
+            ? 'spawn_error'
+            : abort.didAbort
+              ? 'abort'
+              : (child.exitCode ?? 1) !== 0 && !options.allowFailure
+                ? 'exit_failure'
+                : 'success',
+      });
+      return true;
+    }
+    function settle(code: number | null): void {
+      if (!finish('exit')) return;
+      const finalExitCode = code ?? 1;
       const failure = commandCloseFailure(
         abort,
         executable,
         cmd,
         args,
-        exitCode,
+        finalExitCode,
         options.allowFailure,
         stdout,
         stderr,
@@ -435,90 +638,16 @@ export function runCmdBackground(
         reject(failure);
         return;
       }
-      resolve({ stdout, stderr, exitCode });
+      resolve({ stdout, stderr, exitCode: finalExitCode });
+    }
+    const { abort } = bindCommandLifecycle(child, options, execTrace, settle);
+    child.on('error', (err) => {
+      execTrace.emit('error');
+      if (finish('error')) reject(spawnRejectionError(abort, executable, cmd, args, err));
     });
   });
 
   return { child, wait };
-}
-
-type ExecTraceContext = {
-  emitBackgroundCompletion: (cmd: string, args: string[], event: 'error' | 'exit') => void;
-  emitBackgroundSpawn: (cmd: string, args: string[]) => void;
-  emitForegroundCompletion: (cmd: string, args: string[]) => void;
-};
-
-function createExecTraceContext(): ExecTraceContext {
-  const diagnosticsMeta = getDiagnosticsMeta();
-  const diagnosticsDebugEnabled = diagnosticsMeta.debug === true;
-  const envTraceEnabled = parseBooleanLiteral(process.env.AGENT_DEVICE_EXEC_TRACE ?? '') === true;
-  if (!diagnosticsDebugEnabled && !envTraceEnabled) {
-    return createDisabledExecTraceContext();
-  }
-  if (envTraceEnabled && diagnosticsMeta.flushOnSuccess !== true) {
-    updateDiagnosticsScope({ flushOnSuccess: true });
-  }
-  const startedAtMs = Date.now();
-  let completionEmitted = false;
-  return {
-    emitForegroundCompletion: (cmd, args) => {
-      if (completionEmitted) return;
-      completionEmitted = true;
-      emitExecCommandDiagnostic({
-        cmd,
-        args,
-        startedAtMs,
-      });
-    },
-    emitBackgroundSpawn: (cmd, args) => {
-      emitExecCommandDiagnostic({
-        cmd,
-        args,
-        data: { event: 'spawn' },
-      });
-    },
-    emitBackgroundCompletion: (cmd, args, event) => {
-      if (completionEmitted) return;
-      completionEmitted = true;
-      emitExecCommandDiagnostic({
-        cmd,
-        args,
-        startedAtMs,
-        data: { event },
-      });
-    },
-  };
-}
-
-function createDisabledExecTraceContext(): ExecTraceContext {
-  return {
-    emitForegroundCompletion: () => {},
-    emitBackgroundSpawn: () => {},
-    emitBackgroundCompletion: () => {},
-  };
-}
-
-function emitExecCommandDiagnostic(params: {
-  cmd: string;
-  args: string[];
-  startedAtMs?: number;
-  data?: Record<string, unknown>;
-}): void {
-  const argsPrefix = params.args.slice(0, EXEC_DIAGNOSTIC_ARG_LIMIT);
-  emitDiagnostic({
-    level: 'debug',
-    phase: 'exec_command',
-    durationMs:
-      params.startedAtMs === undefined ? undefined : Math.max(0, Date.now() - params.startedAtMs),
-    data: {
-      command: params.cmd,
-      argsPrefix,
-      ...(params.args.length > argsPrefix.length
-        ? { omittedArgCount: params.args.length - argsPrefix.length }
-        : {}),
-      ...(params.data ?? {}),
-    },
-  });
 }
 
 function normalizeExecutableCommand(cmd: string): string {
@@ -532,7 +661,12 @@ function normalizeExecutableCommand(cmd: string): string {
   return candidate;
 }
 
-function createSpawnError(executable: string, cmd: string, args: string[], err: Error): AppError {
+function createSpawnError(
+  executable: string,
+  cmd: string,
+  args: readonly string[],
+  err: Error,
+): AppError {
   const code = (err as NodeJS.ErrnoException).code;
   if (code === 'ENOENT') {
     return createMissingToolError(executable, cmd, err);
@@ -547,7 +681,7 @@ function createMissingToolError(executable: string, cmd: string, cause: Error): 
 function createCommandFailedError(
   executable: string,
   cmd: string,
-  args: string[],
+  args: readonly string[],
   cause: Error,
 ): AppError {
   return new AppError('COMMAND_FAILED', `Failed to run ${executable}`, { cmd, args }, cause);
@@ -556,7 +690,7 @@ function createCommandFailedError(
 function createStdinError(
   executable: string,
   cmd: string,
-  args: string[],
+  args: readonly string[],
   cause: unknown,
 ): AppError {
   return new AppError(
@@ -567,14 +701,10 @@ function createStdinError(
   );
 }
 
-function createCommandCanceledError(executable: string, cmd: string, args: string[]): AppError {
-  return createRequestCanceledError({ cmd, args, executable });
-}
-
 function createTimeoutError(
   executable: string,
   cmd: string,
-  args: string[],
+  args: readonly string[],
   timeoutMs: number,
   exitCode: number,
   stdout: string,
@@ -592,10 +722,23 @@ function createTimeoutError(
   });
 }
 
+/**
+ * True only for the COMMAND_FAILED error this module raises when it kills a command at
+ * its own `timeoutMs`. Callers classify with this rather than matching the message text,
+ * so a command whose own output says "timed out" is not mistaken for one exec killed.
+ */
+export function isCommandTimeoutError(error: unknown): error is AppError {
+  return (
+    error instanceof AppError &&
+    error.code === 'COMMAND_FAILED' &&
+    typeof error.details?.timeoutMs === 'number'
+  );
+}
+
 function createExitError(
   executable: string,
   cmd: string,
-  args: string[],
+  args: readonly string[],
   exitCode: number,
   stdout: string,
   stderr: string,
@@ -607,21 +750,34 @@ function createExitError(
   );
 }
 
+// xcrun itself emits this line, including when the caller supplies no command metadata.
+const XCRUN_TOOL_NOT_FOUND_STDERR = /xcrun: error: unable to find utility "([^"]+)"/;
+
+function xcrunToolNotFoundDetails(stderr: string): Record<string, unknown> {
+  const tool = XCRUN_TOOL_NOT_FOUND_STDERR.exec(stderr)?.[1];
+  if (!tool) return {};
+  const developerDir = commandDeveloperDir();
+  const source = developerDir
+    ? `DEVELOPER_DIR ${developerDir}`
+    : 'the developer dir selected by xcode-select (see xcode-select -p)';
+  return {
+    reason: HOST_COMMAND_REASONS.xcrunToolNotFound.reason,
+    developerDir: developerDir ?? null,
+    hint: `xcrun could not find ${tool} in ${source}. Export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer (or your Xcode's path) before running agent-device, or run sudo xcode-select -s /Applications/Xcode.app.`,
+  };
+}
+
 /**
- * Guard an exec result that was obtained with `allowFailure: true`: throw a
- * curated COMMAND_FAILED (with `processExitError` set, so normalizeError
- * appends the stderr excerpt) on non-zero exit, and pass the result through
- * otherwise. This is the standard shape for "run tool, fail with a specific
- * message" call sites — it works under every executor (local spawn, tool
- * providers, command overrides) because it checks the returned result rather
- * than relying on the spawn layer to throw. `extra` accepts a function so
- * failure-only work (hint classification) is not paid on the success path.
+ * Raises COMMAND_FAILED for a non-zero result, preserving stderr for normalizeError.
+ * Passes successful results through unchanged and evaluates functional `extra` only on failure.
  */
-export function requireExecSuccess(
-  result: ExecResult,
+export function requireExecSuccess<
+  R extends Pick<ExecResult, 'stdout' | 'stderr'> & Readonly<{ exitCode: number | null }>,
+>(
+  result: R,
   message: string,
-  extra?: Record<string, unknown> | ((result: ExecResult) => Record<string, unknown>),
-): ExecResult {
+  extra?: Record<string, unknown> | ((result: R) => Record<string, unknown>),
+): R {
   if (result.exitCode === 0) return result;
   throw new AppError(
     'COMMAND_FAILED',
@@ -631,12 +787,10 @@ export function requireExecSuccess(
 }
 
 /**
- * COMMAND_FAILED details for a non-zero exec result. `processExitError: true`
- * lets normalizeError surface the first meaningful stderr line as the user-facing
- * message instead of the generic wrap message.
+ * Exit-failure details for normalizeError, including null exit codes from signalled processes.
  */
 export function execFailureDetails(
-  result: Pick<ExecResult, 'stdout' | 'stderr' | 'exitCode'>,
+  result: Pick<ExecResult, 'stdout' | 'stderr'> & Readonly<{ exitCode: number | null }>,
   extra?: Record<string, unknown>,
 ): Record<string, unknown> {
   return {
@@ -645,37 +799,36 @@ export function execFailureDetails(
     exitCode: result.exitCode,
     processExitError: true,
     ...extra,
+    // Last: a missing tool makes a caller's hint about the device or app moot.
+    ...xcrunToolNotFoundDetails(result.stderr),
   };
 }
 
 type CommandAbort = { readonly didAbort: boolean };
 
-// Error to reject a spawned child's `error` event with: canceled if we aborted, else a spawn error.
 function spawnRejectionError(
   abort: CommandAbort,
   executable: string,
   cmd: string,
-  args: string[],
+  args: readonly string[],
   err: Error,
 ): AppError {
   return abort.didAbort
-    ? createCommandCanceledError(executable, cmd, args)
+    ? createRequestCanceledError({ cmd, args, executable })
     : createSpawnError(executable, cmd, args, err);
 }
 
-// Failure (if any) for a spawned child's `close` event: canceled if we aborted, an exit error on
-// a non-zero code unless allowed, otherwise null (the command resolves successfully).
 function commandCloseFailure(
   abort: CommandAbort,
   executable: string,
   cmd: string,
-  args: string[],
+  args: readonly string[],
   exitCode: number,
   allowFailure: boolean | undefined,
   stdout: string,
   stderr: string,
 ): AppError | null {
-  if (abort.didAbort) return createCommandCanceledError(executable, cmd, args);
+  if (abort.didAbort) return createRequestCanceledError({ cmd, args, executable });
   if (exitCode !== 0 && !allowFailure) {
     return createExitError(executable, cmd, args, exitCode, stdout, stderr);
   }
@@ -709,9 +862,16 @@ function normalizeExecutableLookup(cmd: string): string | null {
   return BARE_COMMAND_RE.test(candidate) ? candidate : null;
 }
 
-function resolvePathExtensions(): string[] {
+/** Windows names an environment variable in any case; a captured copy no longer folds it. */
+function readPathVariable(env: EnvMap, name: 'PATH' | 'PATHEXT'): string | undefined {
+  if (process.platform !== 'win32') return env[name];
+  const key = Object.keys(env).find((candidate) => candidate.toUpperCase() === name);
+  return key === undefined ? undefined : env[key];
+}
+
+function resolvePathExtensions(env: EnvMap): string[] {
   if (process.platform !== 'win32') return [''];
-  const rawPathExt = process.env.PATHEXT;
+  const rawPathExt = readPathVariable(env, 'PATHEXT');
   if (!rawPathExt) return WINDOWS_PATH_EXTENSIONS;
   const extensions = rawPathExt
     .split(';')
@@ -746,47 +906,6 @@ async function isFilePath(filePath: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-function normalizeTimeoutMs(value: number | undefined): number | undefined {
-  if (!Number.isFinite(value)) return undefined;
-  const timeout = Math.floor(value as number);
-  if (timeout <= 0) return undefined;
-  return timeout;
-}
-
-function watchCommandAbort(
-  child: ChildProcess,
-  options: Pick<ExecOptions, 'detached' | 'signal'>,
-): { readonly didAbort: boolean; dispose: () => void } {
-  let didAbort = false;
-  const onAbort = () => {
-    didAbort = true;
-    killProcessTree(child, options.detached);
-  };
-  if (options.signal?.aborted) {
-    onAbort();
-  } else {
-    options.signal?.addEventListener('abort', onAbort, { once: true });
-  }
-  return {
-    get didAbort() {
-      return didAbort;
-    },
-    dispose: () => {
-      options.signal?.removeEventListener('abort', onAbort);
-    },
-  };
-}
-
-function killProcessTree(child: ChildProcess, detached: boolean | undefined): void {
-  if (detached && child.pid && process.platform !== 'win32') {
-    try {
-      process.kill(-child.pid, 'SIGKILL');
-      return;
-    } catch {}
-  }
-  child.kill('SIGKILL');
 }
 
 async function writeChildStdin(

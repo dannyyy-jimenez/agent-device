@@ -2,21 +2,33 @@ import type {
   AppDeploymentInput,
   AppDeploymentResult,
   AppDeploymentRuntimeOperations,
+  AppUninstallInput,
+  AppUninstallResult,
 } from '@agent-device/contracts/app-deployment-runtime';
-import type { HostCommandRunner } from '@agent-device/contracts/platform-runtime-host';
-import type { RuntimeOperationFact } from '@agent-device/contracts/platform-runtime';
+import {
+  type RuntimeOperationFact,
+  PLATFORM_RUNTIME_REASONS,
+} from '@agent-device/contracts/platform-runtime';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { AppError } from '@agent-device/kernel/errors';
+import {
+  parseHarmonyBundleList,
+  parseHarmonyLaunchTarget,
+  resolveHarmonyArchiveBundleName,
+} from '../app-lifecycle.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
+import type { HarmonyToolbox } from '../toolbox.ts';
+import type { HarmonyHdcRunner } from '../hdc.ts';
+import type { HarmonyCommandResult } from '../command-host.ts';
 
 const available = Object.freeze({ available: true } as const);
 const unsupportedKind = Object.freeze({
   available: false,
-  reason: 'unsupported-device-kind',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
 } as const);
 const unsupportedLeaf = Object.freeze({
   available: false,
-  reason: 'unsupported-platform-leaf',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
 } as const);
 
 export function harmonyAppDeploymentFacts(device: DeviceInfo): Readonly<{
@@ -24,6 +36,7 @@ export function harmonyAppDeploymentFacts(device: DeviceInfo): Readonly<{
   materializeAppSource: RuntimeOperationFact;
   deployMaterializedApp: RuntimeOperationFact;
   sendPushNotification: RuntimeOperationFact;
+  uninstallApp: RuntimeOperationFact;
 }> {
   const deploy =
     device.kind === 'emulator' || device.kind === 'device' ? available : unsupportedKind;
@@ -32,74 +45,139 @@ export function harmonyAppDeploymentFacts(device: DeviceInfo): Readonly<{
     materializeAppSource: unsupportedLeaf,
     deployMaterializedApp: unsupportedLeaf,
     sendPushNotification: unsupportedLeaf,
+    uninstallApp: deploy,
   });
 }
 
 export function createHarmonyAppDeploymentOperations(params: {
-  commands: HostCommandRunner;
+  toolbox: HarmonyToolbox;
   device: DeviceInfo;
   signal: AbortSignal;
 }): Partial<AppDeploymentRuntimeOperations> {
   const facts = harmonyAppDeploymentFacts(params.device);
-  if (!facts.deployApp.available) return Object.freeze({});
+  const { toolbox, device, signal } = params;
   return Object.freeze({
-    deployApp: async (input: AppDeploymentInput) =>
-      await deployHarmonyApp(params.commands, params.device, input, params.signal),
+    ...(facts.deployApp.available
+      ? {
+          deployApp: async (input: AppDeploymentInput) =>
+            await deployHarmonyApp(toolbox, device, input, signal),
+        }
+      : {}),
+    ...(facts.uninstallApp.available
+      ? {
+          uninstallApp: async (input: AppUninstallInput) =>
+            await uninstallHarmonyApp(toolbox.hdc, device, input, signal),
+        }
+      : {}),
   });
 }
 
+async function uninstallHarmonyApp(
+  hdc: HarmonyHdcRunner,
+  device: DeviceInfo,
+  input: AppUninstallInput,
+  signal: AbortSignal,
+): Promise<AppUninstallResult> {
+  const bundleId = input.app.trim();
+  if (!bundleId) {
+    throw new AppError('INVALID_ARGS', 'Uninstall requires a HarmonyOS bundle name', {
+      hint: 'Pass the bundle name reported by bm dump, such as com.example.app.',
+    });
+  }
+  if (!(await readBundleInventory(hdc, device, signal)).includes(bundleId)) {
+    return { wasInstalled: false };
+  }
+  const uninstall = await hdc.runShell(device, ['bm', 'uninstall', '-n', bundleId], { signal });
+  const remaining = await readBundleInventory(hdc, device, signal);
+  if (remaining.includes(bundleId)) {
+    // bm prints its verdict into stdout at exit code 0, so only an inventory that no
+    // longer lists the bundle proves the removal.
+    // exec-guard-allow: reachable at exit 0 — bm's own verdict prose is the detail, and
+    // processExitError would mislabel an answered tool call as a process failure.
+    throw new AppError('COMMAND_FAILED', `${bundleId} is still installed after bm uninstall`, {
+      exitCode: uninstall.exitCode,
+      stdout: uninstall.stdout,
+      stderr: uninstall.stderr,
+      hint: 'Read the bm uninstall output above for the bm reason; system and shared bundles refuse removal.',
+    });
+  }
+  return { wasInstalled: true, packageName: bundleId };
+}
+
+/**
+ * The one bundle-state interpreter for the uninstall route: the Bundle Manager's own
+ * inventory (`bm dump -a`) read through the shared `parseHarmonyBundleList`. A non-empty
+ * list proves the transport answered and answers membership; a failed exit or an empty
+ * read refuses instead of counting as absence, because a real device always lists its
+ * system bundles.
+ */
+async function readBundleInventory(
+  hdc: HarmonyHdcRunner,
+  device: DeviceInfo,
+  signal: AbortSignal,
+): Promise<string[]> {
+  const inventory = await hdc.runShell(device, ['bm', 'dump', '-a'], {
+    allowFailure: true,
+    timeoutMs: 15_000,
+    signal,
+  });
+  if (inventory.exitCode !== 0) {
+    throw new AppError(
+      'COMMAND_FAILED',
+      'Could not read the installed bundle inventory',
+      commandFailureDetails(inventory),
+    );
+  }
+  const bundles = parseHarmonyBundleList(inventory.stdout);
+  if (bundles.length === 0) {
+    // bm prints its failures into stdout at exit code 0, so an unparseable answer is an
+    // unknown read, never a proof of absence.
+    // exec-guard-allow: reachable at exit 0 — the bm prose answers why the read failed,
+    // and processExitError would mislabel an answered tool call as a process failure.
+    throw new AppError('COMMAND_FAILED', 'Could not read the installed bundle inventory', {
+      exitCode: inventory.exitCode,
+      stdout: inventory.stdout,
+      stderr: inventory.stderr,
+      hint: 'Confirm the device connection, then check bm dump -a output on the device.',
+    });
+  }
+  return bundles;
+}
+
 async function deployHarmonyApp(
-  commands: HostCommandRunner,
+  toolbox: HarmonyToolbox,
   device: DeviceInfo,
   input: AppDeploymentInput,
   signal: AbortSignal,
 ): Promise<AppDeploymentResult> {
-  const bundleId = (await resolveBundleName(commands, input.appPath, signal)) ?? input.app.trim();
+  const bundleId =
+    (await resolveHarmonyArchiveBundleName(toolbox.commands, input.appPath, signal)) ??
+    input.app.trim();
   if (!bundleId) {
     throw new AppError('INVALID_ARGS', 'Could not determine the bundle name from the HAP archive', {
       hint: 'Pass the HarmonyOS bundle name before the HAP path, or provide a valid HAP containing module.json.',
     });
   }
-  await runHdc(commands, device, ['install', '-r', input.appPath], signal, 180_000);
+  await toolbox.hdc.run(device, ['install', '-r', input.appPath], {
+    timeoutMs: 180_000,
+    signal,
+  });
   if (input.replaceExisting) {
     // HDC returns after transfer; physical devices can still be replacing the running bundle.
     await sleep(1_000, undefined, { signal });
-    await openHarmonyApp(commands, device, bundleId, signal);
+    await openHarmonyApp(toolbox.hdc, device, bundleId, signal);
   }
   return { packageName: bundleId, launchTarget: bundleId };
 }
 
-async function resolveBundleName(
-  commands: HostCommandRunner,
-  archivePath: string,
-  signal: AbortSignal,
-): Promise<string | undefined> {
-  const result = await commands.run(
-    {
-      executable: 'unzip',
-      args: ['-p', archivePath, 'module.json'],
-      allowFailure: true,
-      timeoutMs: 15_000,
-    },
-    signal,
-  );
-  if (result.exitCode !== 0 || result.stdout.trim().length === 0) return undefined;
-  try {
-    const manifest = JSON.parse(result.stdout) as { app?: { bundleName?: string } };
-    return manifest.app?.bundleName?.trim() || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 async function openHarmonyApp(
-  commands: HostCommandRunner,
+  hdc: HarmonyHdcRunner,
   device: DeviceInfo,
   bundleId: string,
   signal: AbortSignal,
 ): Promise<void> {
-  const dump = await runHdc(commands, device, ['shell', 'bm', 'dump', '-n', bundleId], signal);
-  const target = parseLaunchTarget(dump.stdout);
+  const dump = await hdc.runShell(device, ['bm', 'dump', '-n', bundleId], { signal });
+  const target = parseHarmonyLaunchTarget(dump.stdout);
   if (!target) {
     throw new AppError(
       'COMMAND_FAILED',
@@ -109,11 +187,9 @@ async function openHarmonyApp(
       },
     );
   }
-  await runHdc(
-    commands,
+  await hdc.runShell(
     device,
     [
-      'shell',
       'aa',
       'start',
       '-b',
@@ -122,38 +198,21 @@ async function openHarmonyApp(
       '-a',
       target.ability,
     ],
-    signal,
+    { signal },
   );
 }
 
-function parseLaunchTarget(rawOutput: string): { ability: string; module?: string } | undefined {
-  const jsonStart = rawOutput.indexOf('{');
-  if (jsonStart === -1) return undefined;
-  try {
-    const dump = JSON.parse(rawOutput.slice(jsonStart)) as {
-      hapModuleInfos?: Array<{ mainElementName?: string; moduleName?: string }>;
-    };
-    const module = dump.hapModuleInfos?.find((item) => item.mainElementName);
-    return module?.mainElementName
-      ? {
-          ability: module.mainElementName,
-          ...(module.moduleName ? { module: module.moduleName } : {}),
-        }
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-async function runHdc(
-  commands: HostCommandRunner,
-  device: DeviceInfo,
-  args: readonly string[],
-  signal: AbortSignal,
-  timeoutMs = 15_000,
-) {
-  return await commands.run(
-    { executable: 'hdc', args: ['-t', device.id, ...args], timeoutMs },
-    signal,
-  );
+/**
+ * The host-kit's exec failure details, shaped for the host command result this plugin's runs answer
+ * with: `processExitError` is what makes `normalizeError` append the stderr excerpt. The plugin
+ * keeps the flag rather than the host kit's helper, because importing the host kit's command module
+ * at runtime would give the bundle a second, unscoped command scope.
+ */
+function commandFailureDetails(result: HarmonyCommandResult): Readonly<Record<string, unknown>> {
+  return {
+    stdout: result.stdout,
+    stderr: result.stderr,
+    exitCode: result.exitCode,
+    processExitError: true,
+  };
 }

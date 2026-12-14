@@ -4,11 +4,8 @@ import {
   TARGET_ANNOTATION_MAX_FIELD_BYTES,
   truncateToUtf8Bytes,
 } from '@agent-device/ad-script';
-import type {
-  SnapshotNode,
-  SnapshotQualityVerdict,
-  SnapshotState,
-} from '@agent-device/kernel/snapshot';
+import type { SnapshotNode, SnapshotQualityVerdict } from '@agent-device/kernel/snapshot';
+import type { PostGestureOutcome, SnapshotState } from '@agent-device/contracts/snapshot-model';
 
 export type AbsenceFirstMatch = {
   id?: string;
@@ -32,7 +29,32 @@ export type AbsenceObservation =
   | { kind: 'absent'; matches: 0 }
   | { kind: 'present'; matches: number; firstMatch: AbsenceFirstMatch }
   | { kind: 'sparse'; matches: number; firstMatch?: AbsenceFirstMatch; quality: SparseQuality }
-  | { kind: 'truncated'; matches: number; firstMatch?: AbsenceFirstMatch };
+  | { kind: 'truncated'; matches: number; firstMatch?: AbsenceFirstMatch }
+  | { kind: 'unsettled'; matches: 0 }
+  | { kind: 'loading'; matches: 0 };
+
+/** Why a capture with no match still cannot prove absence. */
+export const UNPROVABLE_ABSENCE_CAUSES = {
+  sparse: 'capture was sparse',
+  truncated: 'capture was truncated',
+  unsettled: 'the surface was still changing after a gesture',
+  loading: 'the launched app was still loading its first screen',
+} as const;
+
+export type UnprovableAbsenceKind = keyof typeof UNPROVABLE_ABSENCE_CAUSES;
+
+/** Which post-gesture outcomes leave a zero-match capture unable to prove absence; every kind must be listed. */
+const ABSENCE_UNPROVEN_BY_OUTCOME: Readonly<
+  Record<PostGestureOutcome['kind'], 'unsettled' | 'loading' | undefined>
+> = {
+  unsettled: 'unsettled',
+  loading: 'loading',
+  'no-effect': undefined,
+};
+
+export function isUnprovableAbsence(kind: unknown): kind is UnprovableAbsenceKind {
+  return typeof kind === 'string' && Object.hasOwn(UNPROVABLE_ABSENCE_CAUSES, kind);
+}
 
 export type AbsenceCaptureOption = 'depth' | 'scope';
 
@@ -56,7 +78,10 @@ export function absenceCaptureOptionMessage(
 }
 
 export function classifyAbsenceObservation(
-  snapshot: Pick<SnapshotState, 'backend' | 'nodes' | 'snapshotQuality' | 'truncated'>,
+  snapshot: Pick<
+    SnapshotState,
+    'backend' | 'nodes' | 'snapshotQuality' | 'truncated' | 'postGestureOutcome'
+  >,
   matches: readonly SnapshotNode[],
 ): AbsenceObservation {
   const firstMatch = matches[0] ? stableFirstMatch(matches[0]) : undefined;
@@ -68,7 +93,7 @@ export function classifyAbsenceObservation(
       ...(firstMatch ? { firstMatch } : {}),
     };
   }
-  const sparseQuality = sparseQualityForSnapshot(snapshot);
+  const sparseQuality = sparseCaptureQuality(snapshot);
   if (sparseQuality) {
     return {
       kind: 'sparse',
@@ -82,11 +107,22 @@ export function classifyAbsenceObservation(
       },
     };
   }
-  if (matchCount === 0) return { kind: 'absent', matches: 0 };
+  if (matchCount === 0) return zeroMatchObservation(snapshot.postGestureOutcome);
   return { kind: 'present', matches: matchCount, firstMatch: firstMatch! };
 }
 
-function sparseQualityForSnapshot(
+/** A zero-match capture proves absence unless its post-gesture outcome left the screen unproven. */
+function zeroMatchObservation(outcome: PostGestureOutcome | undefined): AbsenceObservation {
+  const unproven = outcome ? ABSENCE_UNPROVEN_BY_OUTCOME[outcome.kind] : undefined;
+  return unproven ? { kind: unproven, matches: 0 } : { kind: 'absent', matches: 0 };
+}
+
+/**
+ * The one definition of "this capture is too sparse to trust": the backend's own verdict, then the
+ * legacy iOS shape that predates verdicts. Shared with `scroll --until`, which must not stop on a
+ * tree whose selectors are unreliable.
+ */
+export function sparseCaptureQuality(
   snapshot: Pick<SnapshotState, 'backend' | 'nodes' | 'snapshotQuality'>,
 ): SparseQuality | undefined {
   const quality = snapshot.snapshotQuality;

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
+import { AppError } from '@agent-device/kernel/errors';
 import type { ReplaySuiteResult } from '@agent-device/contracts/replay';
 import {
   getReplayTestReporterExitCode,
@@ -251,4 +252,60 @@ test('reporter exit codes can raise but never lower the suite exit code', () => 
     getReplayTestReporterExitCode([{ name: 'lower', getExitCode: () => 0 }], suite(1)),
     1,
   );
+});
+
+test.each([0, 1, 3, 255, undefined])('preserves valid reporter exit code %s', (code) => {
+  const reporters: ReplayTestReporter[] = [{ name: 'valid', getExitCode: () => code }];
+  assert.equal(getReplayTestReporterExitCode(reporters, suite()), code ?? 0);
+  assert.equal(getReplayTestReporterExitCode(reporters, suite(1)), Math.max(1, code ?? 0));
+});
+
+test.each([-1, 0.5, 256, 512, Number.NaN, Infinity, -Infinity, '3', null])(
+  'rejects invalid reporter exit code %s instead of coercing or wrapping it',
+  (code) => {
+    const reporters: ReplayTestReporter[] = [
+      { name: 'valid', getExitCode: () => 3 },
+      { name: 'invalid', getExitCode: () => code as number },
+    ];
+    for (const value of [suite(), suite(1)]) {
+      assert.throws(
+        () => getReplayTestReporterExitCode(reporters, value),
+        (error: unknown) =>
+          error instanceof AppError &&
+          error.code === 'INVALID_ARGS' &&
+          error.message.includes('invalid') &&
+          error.message.includes('getExitCode') &&
+          error.message.includes('0 to 255'),
+      );
+    }
+  },
+);
+
+test('a reporter hook error is reported with its control characters escaped', () => {
+  const output = createRecordingContext();
+  const reporters: ReplayTestReporter[] = [
+    {
+      name: 'throwing',
+      onTestResult() {
+        throw new Error('boom \u001b[8mhidden\u009b');
+      },
+    },
+  ];
+
+  runReplayTestReporterProgress(
+    reporters,
+    {
+      type: 'replay-test',
+      file: '/tmp/flow.ad',
+      status: 'pass',
+      index: 1,
+      total: 1,
+      durationMs: 1,
+    },
+    output.context,
+  );
+
+  assert.deepEqual(output.stderr, [
+    String.raw`Reporter throwing onTestResult failed: boom \u001b[8mhidden\u009b` + '\n',
+  ]);
 });

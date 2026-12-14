@@ -7,10 +7,19 @@ import {
   resolveCommandTimeoutPolicy,
 } from '@agent-device/command-registry/registry';
 import {
+  ALERT_RUNNER_MAX_BUDGET_MS,
+  MAX_ALERT_WINDOW_MS,
+} from '@agent-device/contracts/alert-contract';
+import { OVERLAY_BUDGET_MS } from '@agent-device/capture-kit/recording-overlay';
+import {
   DEFAULT_TIMEOUT_POLICY,
+  INSTALL_SOURCE_DAEMON_DEADLINE_MS,
+  INSTALL_SOURCE_REQUEST_TIMEOUT_MS,
+  MAX_ARMABLE_ALERT_WAIT_WINDOW_MS,
+  resolveCommandDaemonBudgetMs,
+  resolveCommandDaemonTimeoutMs,
   resolveCommandRequestTimeoutMs,
 } from '@agent-device/command-registry/timeout-policy';
-import { DEFAULT_STABLE_TIMEOUT_MS } from '../commands/interaction/runtime/stable-capture.ts';
 
 function settleObservationCommandNames(): string[] {
   return commandDescriptors
@@ -67,14 +76,19 @@ test('daemon-preserving timeout commands are a bounded, reviewed set', () => {
   // sessions the daemon owns, so a client-side timeout must not SIGKILL the
   // daemon mid-create/mid-release and orphan them (and every other provider
   // session held).
+  // record joined because a `record stop` export can outlast the envelope: a
+  // reset mid-export left an ownerless open manifest that refused every later
+  // `record start` on the device.
   const preserving = commandDescriptors
     .filter((descriptor) => descriptor.timeoutPolicy.onTimeout === 'preserve-daemon')
     .map((descriptor) => descriptor.name);
   assert.deepEqual(preserving.sort(), [
+    'audit',
     'back',
     'click',
     'fill',
     'find',
+    'gesture',
     'get',
     'hover',
     'is',
@@ -83,8 +97,10 @@ test('daemon-preserving timeout commands are a bounded, reviewed set', () => {
     'lease_release',
     'longpress',
     'press',
+    'record',
     'scroll',
     'snapshot',
+    'swipe',
     'type',
     'wait',
   ]);
@@ -112,37 +128,33 @@ test('budget sources deviating from the default are bounded, reviewed sets', () 
     }
   }
   // --timeout bounds the request envelope for these commands only.
-  assert.deepEqual(flagBoundBudget.sort(), ['replay', 'snapshot']);
-  // --timeout is a daemon-side startup budget on these commands (#2324); the
+  assert.deepEqual(flagBoundBudget.sort(), ['snapshot']);
+  // --timeout is a daemon-side startup budget on these commands (#2324, #3004); the
   // envelope keeps a margin over it so the daemon's own timeout wins the race.
-  assert.deepEqual(flagMarginBudget.sort(), ['open', 'prepare']);
+  assert.deepEqual(flagMarginBudget.sort(), ['boot', 'open', 'prepare', 'replay']);
   // --timeout bounds the --settle wait on these commands (#1101); like wait's
   // positional budget it only ever widens the envelope, never shrinks it.
   assert.deepEqual(flagWidenBudget.sort(), settleObservationCommandNames());
-  // wait's budget travels as a positional and must widen the envelope.
-  assert.deepEqual(positionalBudget, ['wait']);
-});
-
-test('settle timeout policy default matches the runtime settle loop default', () => {
-  for (const command of settleObservationCommandNames()) {
-    const budget = resolveCommandTimeoutPolicy(command).budget;
-    assert.equal(budget.source, 'flag', `${command}: expected flag budget`);
-    assert.equal(budget.envelope, 'widen', `${command}: expected widening budget`);
-    assert.equal(
-      budget.defaultBudgetMs,
-      DEFAULT_STABLE_TIMEOUT_MS,
-      `${command}: default settle budget must match runtime default`,
-    );
-  }
+  // wait's budget travels as a positional and must widen the envelope. So does
+  // alert's, but only for its `wait` subaction (#4566).
+  assert.deepEqual(positionalBudget.sort(), ['alert', 'wait']);
 });
 
 test('request envelopes deviating from the default are bounded, reviewed sets', () => {
   const EXPECTED_ENVELOPES: Record<string, number | 'unbounded'> = {
-    prepare: 240_000,
-    install: 180_000,
-    reinstall: 180_000,
-    install_source: 180_000,
-    longpress: 210_000,
+    // prepare: daemon-side runner budget (PREPARE_STARTUP_BUDGET_MS) plus the daemon-result margin.
+    prepare: 270_000,
+    install: 480_000,
+    reinstall: 480_000,
+    uninstall: 480_000,
+    'install-from-source': 600_000,
+    install_source: 600_000,
+    // longpress: proven by the worst-case ledger test in
+    // test/integration/provider-scenarios/android-longpress-ledger.test.ts.
+    longpress: 320_000,
+    // fold: proven by the worst-case ledger test in
+    // test/integration/provider-scenarios/ios-fold.test.ts.
+    fold: 255_000,
     // #1774: base allocation budget (300s) + client/daemon race margin (30s).
     lease_allocate: 330_000,
     test: 'unbounded',
@@ -155,6 +167,42 @@ test('request envelopes deviating from the default are bounded, reviewed sets', 
       `${descriptor.name}: unexpected request envelope`,
     );
   }
+});
+
+// #4441 (decision 6856998913): both source-install commands carry the one source-install
+// timeout policy — a 600 s client envelope with a 570 s daemon deadline derived from the
+// 30 s result margin — enforced through the descriptor/request-router path.
+test('install-from-source and install_source share the one source-install timeout policy', () => {
+  const base = { positionals: [] as string[], flags: {} };
+  assert.equal(INSTALL_SOURCE_REQUEST_TIMEOUT_MS, 600_000);
+  assert.equal(INSTALL_SOURCE_DAEMON_DEADLINE_MS, 570_000);
+  assert.equal(INSTALL_SOURCE_REQUEST_TIMEOUT_MS - INSTALL_SOURCE_DAEMON_DEADLINE_MS, 30_000);
+  for (const command of ['install-from-source', 'install_source']) {
+    const policy = resolveCommandTimeoutPolicy(command);
+    assert.equal(policy.envelopeMs, INSTALL_SOURCE_REQUEST_TIMEOUT_MS, command);
+    assert.equal(
+      resolveCommandDaemonTimeoutMs(policy, base),
+      INSTALL_SOURCE_DAEMON_DEADLINE_MS,
+      command,
+    );
+    assert.equal(
+      resolveCommandDaemonBudgetMs(policy, base),
+      INSTALL_SOURCE_DAEMON_DEADLINE_MS,
+      command,
+    );
+    assert.equal(resolveCommandRequestTimeoutMs(policy, base), 600_000, command);
+    assert.equal(policy.onTimeout, 'reset-daemon', command);
+  }
+  // The normal install route keeps its own ledger-proven envelope and no daemon deadline.
+  for (const command of ['install', 'reinstall', 'uninstall']) {
+    const policy = resolveCommandTimeoutPolicy(command);
+    assert.equal(policy.envelopeMs, 480_000, command);
+    assert.equal(resolveCommandDaemonTimeoutMs(policy, base), undefined, command);
+  }
+  // Unrelated commands keep the default policy untouched.
+  const fallback = resolveCommandTimeoutPolicy('snapshot');
+  assert.equal(fallback.envelopeMs, 90_000);
+  assert.equal(resolveCommandDaemonTimeoutMs(fallback, base), undefined);
 });
 
 test('commands outside the registry fall back to the explicit default policy', () => {
@@ -250,7 +298,7 @@ test('interaction --settle budgets add post-action settle time on top of the nor
       positionals: ['300', '500', '120000'],
       flags: {},
     }),
-    210_000,
+    320_000,
   );
   // Bare --settle adds its default budget after the longpress-specific base,
   // so a maximum hold still leaves room for post-action observation.
@@ -259,7 +307,7 @@ test('interaction --settle budgets add post-action settle time on top of the nor
       ...base,
       flags: { settle: true },
     }),
-    250_000,
+    360_000,
   );
   // Bare timeoutMs without --settle remains wire-compatible with older touch
   // command clients: it is ignored instead of opting into settle semantics.
@@ -299,27 +347,39 @@ test('snapshot uses the standard daemon request timeout with an explicit overrid
   );
   assert.equal(
     resolveCommandRequestTimeoutMs(resolveCommandTimeoutPolicy('install'), { ...base }),
-    180_000,
+    480_000,
   );
   assert.equal(
     resolveCommandRequestTimeoutMs(resolveCommandTimeoutPolicy('reinstall'), { ...base }),
-    180_000,
+    480_000,
   );
   assert.equal(
     resolveCommandRequestTimeoutMs(resolveCommandTimeoutPolicy('install_source'), { ...base }),
-    180_000,
+    600_000,
   );
   assert.equal(
     resolveCommandRequestTimeoutMs(resolveCommandTimeoutPolicy('prepare'), {
       ...base,
       positionals: ['ios-runner'],
     }),
-    240_000,
+    270_000,
   );
   assert.equal(
     resolveCommandRequestTimeoutMs(resolveCommandTimeoutPolicy('test'), { ...base }),
     undefined,
   );
+});
+
+test('the touch overlay budget leaves record stop room inside its request envelope', () => {
+  // The recorder stop and the copies before finalization, and the playability check after the
+  // overlay, are outside its budget (about 1 s for a 10-minute simulator recording), so the envelope
+  // keeps a reserve for them beyond it.
+  const reserveMs = 20_000;
+  const envelopeMs = resolveCommandRequestTimeoutMs(resolveCommandTimeoutPolicy('record'), {
+    positionals: ['stop'],
+    flags: {},
+  });
+  assert.ok(envelopeMs !== undefined && OVERLAY_BUDGET_MS + reserveMs <= envelopeMs);
 });
 
 test('open and prepare startup budgets keep a client-envelope margin over the daemon deadline', () => {
@@ -364,4 +424,96 @@ test('open and prepare startup budgets keep a client-envelope margin over the da
     resolveCommandRequestTimeoutMs(resolveCommandTimeoutPolicy('open'), { ...base }),
     90_000,
   );
+
+  // A --wait budget is spent before the startup budget can begin, so it extends the envelope
+  // instead of being consumed by it; otherwise a 60s wait would leave a cold boot 30s of envelope
+  // and end in a client-side daemon reset rather than the open's own refusal.
+  assert.equal(
+    resolveCommandRequestTimeoutMs(resolveCommandTimeoutPolicy('open'), {
+      ...base,
+      flags: { waitMs: 60_000 },
+    }),
+    180_000,
+  );
+  assert.equal(
+    resolveCommandRequestTimeoutMs(resolveCommandTimeoutPolicy('open'), {
+      ...base,
+      flags: { timeoutMs: 600_000, waitMs: 60_000 },
+    }),
+    720_000,
+  );
+  // Even a small wait keeps the margin over the base, so the open's own refusal wins the race.
+  assert.equal(
+    resolveCommandRequestTimeoutMs(resolveCommandTimeoutPolicy('open'), {
+      ...base,
+      flags: { waitMs: 1_000 },
+    }),
+    121_000,
+  );
+  // Only `open` reads a wait budget; other commands' envelopes ignore it.
+  assert.equal(
+    resolveCommandRequestTimeoutMs(resolveCommandTimeoutPolicy('press'), {
+      ...base,
+      flags: { waitMs: 60_000 },
+    }),
+    90_000,
+  );
+});
+
+test('the fixed alert request envelope stays above the largest runner alert budget', () => {
+  const envelopeMs = resolveCommandRequestTimeoutMs(resolveCommandTimeoutPolicy('alert'), {});
+  assert.ok(envelopeMs !== undefined && envelopeMs > ALERT_RUNNER_MAX_BUDGET_MS);
+});
+
+// #4566: `alert wait` polls the window its caller passed, so the request envelope has to sit above
+// that window. The parser is action-aware: the same trailing number on `alert get` is the runner's
+// read budget (#4540) and on `accept`/`dismiss` it is the retry window, and those keep the fixed
+// envelope. A window the runtime cannot arm as a timer is classified as unhonorable, so no
+// envelope is derived from it and the command refuses it before it polls anything.
+test('alert wait widens the request envelope past its window while every other alert leg keeps the fixed one', () => {
+  const request = (positionals: string[]) =>
+    resolveCommandRequestTimeoutMs(resolveCommandTimeoutPolicy('alert'), {
+      positionals,
+      flags: {},
+    });
+
+  // A window past the fixed envelope extends it by the window plus the daemon-result margin.
+  assert.equal(request(['wait', '120000']), 150_000);
+  // The documented accepted ceiling keeps a plain timer: the envelope it derives is the Node
+  // timer ceiling exactly, never a value past it that would fire after 1 ms instead.
+  assert.equal(request(['wait', String(MAX_ARMABLE_ALERT_WAIT_WINDOW_MS)]), 2_147_483_647);
+  // A window inside the fixed envelope never shrinks it.
+  assert.equal(request(['wait', '5000']), 90_000);
+  // `alert wait` without a window takes the command's default, which sits inside the envelope.
+  assert.equal(request(['wait']), 90_000);
+  // A window the client cannot honour widens nothing: the daemon refuses it up front.
+  assert.equal(request(['wait', String(MAX_ARMABLE_ALERT_WAIT_WINDOW_MS + 1)]), 90_000);
+  assert.equal(request(['wait', String(MAX_ALERT_WINDOW_MS)]), 90_000);
+  // Only the wait leg widens. `alert get`'s number is the runner's read budget, capped at 25 s by
+  // the owner, and accept/dismiss run their own retry window; both keep the fixed envelope.
+  assert.equal(request(['get', '120000']), 90_000);
+  assert.equal(request(['accept', '120000']), 90_000);
+  assert.equal(request(['dismiss', '120000']), 90_000);
+  // The bare command and an absent action read as `get`, so its number never widens the envelope.
+  assert.equal(request([]), 90_000);
+  assert.equal(request(['get']), 90_000);
+  // The subaction is read the way the daemon reads it: case-insensitively.
+  assert.equal(request(['WAIT', '120000']), 150_000);
+  // A missing or malformed window is not a budget: the legs' own default answers for it.
+  assert.equal(request(['wait', 'abc']), 90_000);
+  assert.equal(request(['wait', '0']), 90_000);
+  assert.equal(request(['wait', '-1000']), 90_000);
+});
+
+test('the alert wait result deadline the daemon admits tracks the accepted window', () => {
+  // The daemon keeps the envelope's result margin, so a wait's own deadline must stay inside the
+  // window it polls — otherwise the request is cut off mid-wait, which is the bug.
+  const resultDeadline = (positionals: string[]) =>
+    resolveCommandDaemonBudgetMs(resolveCommandTimeoutPolicy('alert'), {
+      positionals,
+      flags: {},
+    });
+  assert.equal(resultDeadline(['wait', '120000']), 120_000);
+  assert.equal(resultDeadline(['get', '120000']), 60_000);
+  assert.equal(resultDeadline([]), 60_000);
 });

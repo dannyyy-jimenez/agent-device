@@ -1,10 +1,19 @@
 // The public API vocabulary for app install, deploy, open, close and inventory.
 
 import type { AppsFilter } from './app-inventory.ts';
+import type {
+  LaunchConfirmationAbsent,
+  LaunchConfirmationClientOutcome,
+} from './application-lifecycle-runtime.ts';
 import type { JsonObject } from './json.ts';
 import type { SessionSurface } from './session-surface.ts';
 import type { TargetShutdownResult } from './target-shutdown-contract.ts';
-import type { DaemonInstallSource, SessionRuntimeHints } from '@agent-device/kernel/contracts';
+import type {
+  DaemonInstallSource,
+  ResponseCoordinates,
+  ScriptDeliveryFailure,
+  SessionRuntimeHints,
+} from '@agent-device/kernel/contracts';
 import type { DaemonError } from '@agent-device/kernel/errors';
 import type { PublicPlatform } from '@agent-device/kernel/device';
 import type {
@@ -14,6 +23,8 @@ import type {
   DeviceCommandBaseOptions,
 } from './client-connection.ts';
 import type { AgentDeviceSessionDevice, StartupPerfSample } from './client-device-view.ts';
+import type { LeaseDeviceSpec } from './client-lease.ts';
+import type { PostGestureStabilizationOptions } from './client-gesture.ts';
 
 export type DeviceSelectionReason =
   | 'explicit-selector'
@@ -21,6 +32,8 @@ export type DeviceSelectionReason =
   | 'single-booted-local'
   | 'single-bootable-local'
   | 'single-app-installed-local'
+  /** `boot --pick newest` chose among several equally preferred, shut-down local devices. */
+  | 'newest-bootable-local'
   | 'preferred-local'
   | 'single-provider-device';
 
@@ -36,13 +49,15 @@ export type DeviceSelectionMetadata = {
 };
 
 export type AppInstallOptions = AgentDeviceRequestOverrides &
-  AgentDeviceSelectionOptions & {
+  AgentDeviceSelectionOptions &
+  Omit<LeaseDeviceSpec, 'deviceNeeds'> & {
     app?: string;
     appPath: string;
   };
 
 export type AppDeployOptions = AgentDeviceRequestOverrides &
-  AgentDeviceSelectionOptions & {
+  AgentDeviceSelectionOptions &
+  Omit<LeaseDeviceSpec, 'deviceNeeds'> & {
     app: string;
     appPath: string;
   };
@@ -58,7 +73,9 @@ export type AppDeployResult = {
 };
 
 export type AppOpenOptions = AgentDeviceRequestOverrides &
-  AgentDeviceSelectionOptions & {
+  AgentDeviceSelectionOptions &
+  Omit<LeaseDeviceSpec, 'deviceNeeds'> &
+  PostGestureStabilizationOptions & {
     app?: string;
     url?: string;
     surface?: SessionSurface;
@@ -69,23 +86,43 @@ export type AppOpenOptions = AgentDeviceRequestOverrides &
     /** Startup budget in milliseconds: bounds the Simulator boot wait on a cold device. */
     timeoutMs?: number;
     /**
-     * Include the initial interactive snapshot in a fresh open response. With
-     * no app argument, iOS can discover the sole running app on the sole booted
-     * simulator and fails closed when that environment is ambiguous.
+     * Wait 100-120000 ms for a busy device or expired session cleanup. Return DEVICE_IN_USE if
+     * still busy. Claims from other workspaces fail at once. This extends the command timeout.
      */
-    foreground?: boolean;
+    waitMs?: number;
+    // Editor documentation for a public type: a `.d.ts` is read where no
+    // FlagDefinition resolves, and nothing generates these docs. It is not a second
+    // statement of what the option does — it is the option's ONE declaration (the
+    // `--no-snapshot` FlagDefinition's `inputDescription`) verbatim, pinned to it by
+    // `commands/command-input-option-field.test.ts`.
+    /**
+     * Set false to skip the interactive snapshot that an open with an app, URL, surface, or
+     * relaunch returns. Use it when the caller discards the tree.
+     */
+    snapshot?: boolean;
     saveScript?: boolean | string;
     /** #1258: overwrite an existing --save-script target instead of refusing. Alias: --overwrite. */
     force?: boolean;
-    deviceHub?: boolean;
     testIme?: boolean;
     noRecord?: boolean;
     runtime?: SessionRuntimeHints;
   };
 
-export type AppOpenResult = {
+export type AppOpenResult = AppOpenResultBase &
+  // The same discriminated report the platform outcome carries: a seen confirmation pairs its
+  // reason, and only the absent arm can name a probe step that could not read one. The extra arm
+  // covers a daemon whose reason this client does not recognize, which answers `unanswered`
+  // without one.
+  (LaunchConfirmationClientOutcome | LaunchConfirmationAbsent);
+
+type AppOpenResultBase = {
   session: string;
   warnings?: string[];
+  /**
+   * ADR 0016 (#4564): a remote recording's first script version was not delivered. The open kept
+   * its success, so the caller file may hold no script at all, or an older one.
+   */
+  scriptDeliveryFailure?: ScriptDeliveryFailure;
   sessionStateDir?: string;
   runnerLogPath?: string;
   requestLogPath?: string;
@@ -98,15 +135,17 @@ export type AppOpenResult = {
   selection?: DeviceSelectionMetadata;
   device?: AgentDeviceSessionDevice;
   /**
-   * Initial interactive snapshot captured immediately after an open that
-   * requested `foreground`, composed from the same snapshot-runtime dispatch
+   * Initial interactive snapshot captured immediately after an open with an
+   * app, URL, surface, or relaunch (unless `snapshot: false`), composed from the same snapshot-runtime dispatch
    * `agent-device snapshot -i` uses. It stays loosely typed rather than reusing
    * `CaptureSnapshotResult` because the daemon-side composition does not attach
    * client-only fields like `identifiers`.
    */
   snapshot?: Record<string, unknown>;
+  /** The unit of `snapshot`'s geometry, present when the open asked for `coordinateUnit: 'dp'`. */
+  coordinates?: ResponseCoordinates;
   /**
-   * open --foreground: present when the session opened successfully but the
+   * Present when the session opened successfully but the
    * composed initial snapshot capture failed. Carries the FULL daemon error
    * shape (code, message, hint, details, diagnosticId, logPath) so recovery
    * guidance survives to the caller; the session itself is open and usable —
@@ -134,6 +173,13 @@ export type AppCloseResult = {
    * — so a client that requested publication learns where the file landed.
    */
   savedScript?: string;
+  /** ADR 0016 (#4564): the close's response warnings, kept so a lost final script is read, not skipped. */
+  warnings?: string[];
+  /**
+   * ADR 0016 (#4564): the final script of a remote recording was not delivered. The close kept its
+   * success, so this is the only channel that says the caller file still holds an older version.
+   */
+  scriptDeliveryFailure?: ScriptDeliveryFailure;
   identifiers: AgentDeviceIdentifiers;
 };
 
@@ -166,6 +212,18 @@ export type AppPushOptions = DeviceCommandBaseOptions & {
   app: string;
   payload: string | JsonObject;
 };
+
+export type AppUninstallOptions = DeviceCommandBaseOptions &
+  Omit<LeaseDeviceSpec, 'deviceNeeds'> & {
+    app: string;
+  };
+
+/** A missing package or bundle ID yields `wasInstalled: false`. An unknown display name can fail. */
+export type AppUninstallResponse = {
+  platform: PublicPlatform;
+  app: string;
+  message?: string;
+} & ({ wasInstalled: true; appId: string } | { wasInstalled: false; appId?: never });
 
 export type AppTriggerEventOptions = DeviceCommandBaseOptions & {
   event: string;

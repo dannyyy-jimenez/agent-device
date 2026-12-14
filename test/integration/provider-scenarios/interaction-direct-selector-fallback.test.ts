@@ -3,7 +3,7 @@ import { test } from 'vitest';
 import { AppError } from '@agent-device/kernel/errors';
 import { assertRpcError, assertRpcOk } from './assertions.ts';
 import { PARALLEL_PROVIDER_SCENARIO_TIMEOUT_MS } from './test-timeouts.ts';
-import { PROVIDER_SCENARIO_IOS_SIMULATOR } from './fixtures.ts';
+import { FIRST_SCREEN_NODES, PROVIDER_SCENARIO_IOS_SIMULATOR } from './fixtures.ts';
 import {
   createProviderScenarioHarness,
   withProviderScenarioResource,
@@ -46,6 +46,17 @@ function snapshotEntry(nodes: unknown[]): ProviderScenarioProviderEntry {
   };
 }
 
+// The scripted open is not read back, so the first capture after it settles over a quiet pair of
+// reads and the direct tap path stays paused until that capture has run.
+const SETTLING_CAPTURE_ENTRIES = [
+  snapshotEntry([...FIRST_SCREEN_NODES]),
+  snapshotEntry([...FIRST_SCREEN_NODES]),
+];
+
+async function settleAfterOpen(daemon: ProviderScenarioHarness): Promise<void> {
+  assertRpcOk(await daemon.callCommand('snapshot'));
+}
+
 async function withDirectSelectorScenario(
   transcript: ProviderScenarioTranscript,
   run: (daemon: ProviderScenarioHarness) => Promise<void>,
@@ -76,26 +87,22 @@ async function withDirectSelectorScenario(
   );
 }
 
-// `wait` asks the admitted Apple owner first for simple selector existence. A positive
-// owner observation avoids a sparse canonical tree; a miss still falls through to the
-// request-bound capture. The public response strips the internal `selectorChain` either way.
-test('Provider-backed iOS selector wait accepts the owner observation and strips selectorChain', async () => {
-  const transcript = createProviderTranscript([
+test('Provider-backed iOS selector wait captures directly and strips selectorChain', async () => {
+  const continueSnapshot = snapshotEntry([
+    APPLICATION_NODE,
     {
-      command: 'ios.runner.querySelector',
-      deviceId: DEVICE_ID,
-      platform: 'apple',
-      request: {
-        command: 'querySelector',
-        selectorKey: 'label',
-        selectorValue: 'Continue',
-        appBundleId: APP,
-      },
-      result: { found: true, nodes: [] },
+      index: 1,
+      parentIndex: 0,
+      type: 'Button',
+      label: 'Continue',
+      hittable: true,
+      rect: { x: 100, y: 300, width: 200, height: 44 },
     },
   ]);
+  const transcript = createProviderTranscript([...SETTLING_CAPTURE_ENTRIES, continueSnapshot]);
 
   await withDirectSelectorScenario(transcript, async (daemon) => {
+    await settleAfterOpen(daemon);
     const wait = await daemon.callCommand('wait', ['label="Continue"']);
     const data = assertRpcOk(wait);
     assert.equal(data.selector, 'label="Continue"');
@@ -103,20 +110,21 @@ test('Provider-backed iOS selector wait accepts the owner observation and strips
   });
 });
 
-test('Provider-backed iOS selector wait falls through to capture after an owner miss', async () => {
-  const transcript = createProviderTranscript([
+test('Provider-backed iOS selector wait polls a fresh capture after a selector miss', async () => {
+  const loadingSnapshot = snapshotEntry([
+    APPLICATION_NODE,
     {
-      command: 'ios.runner.querySelector',
-      deviceId: DEVICE_ID,
-      platform: 'apple',
-      request: {
-        command: 'querySelector',
-        selectorKey: 'label',
-        selectorValue: 'Continue',
-        appBundleId: APP,
-      },
-      result: { found: false, nodes: [] },
+      index: 1,
+      parentIndex: 0,
+      type: 'Button',
+      label: 'Loading',
+      hittable: true,
+      rect: { x: 100, y: 300, width: 200, height: 44 },
     },
+  ]);
+  const transcript = createProviderTranscript([
+    ...SETTLING_CAPTURE_ENTRIES,
+    loadingSnapshot,
     snapshotEntry([
       APPLICATION_NODE,
       {
@@ -131,6 +139,7 @@ test('Provider-backed iOS selector wait falls through to capture after an owner 
   ]);
 
   await withDirectSelectorScenario(transcript, async (daemon) => {
+    await settleAfterOpen(daemon);
     const wait = await daemon.callCommand('wait', ['label="Continue"']);
     const data = assertRpcOk(wait);
     assert.equal(data.selector, 'label="Continue"');
@@ -140,6 +149,7 @@ test('Provider-backed iOS selector wait falls through to capture after an owner 
 
 test('Provider-backed integration maestro replay dispatch keeps runner AMBIGUOUS_MATCH without fallback', async () => {
   const transcript = createProviderTranscript([
+    ...SETTLING_CAPTURE_ENTRIES,
     {
       command: 'ios.runner.tap',
       deviceId: DEVICE_ID,
@@ -159,10 +169,11 @@ test('Provider-backed integration maestro replay dispatch keeps runner AMBIGUOUS
   ]);
 
   await withDirectSelectorScenario(transcript, async (daemon) => {
+    await settleAfterOpen(daemon);
     const click = await daemon.callCommand('click', ['label="Continue"'], {
       maestro: { allowNonHittableCoordinateFallback: true },
     });
-    assertRpcError(click, 'AMBIGUOUS_MATCH', /matched multiple/);
+    assertRpcError(click, 500, 'AMBIGUOUS_MATCH', /matched multiple/);
   });
 });
 
@@ -170,6 +181,7 @@ test(
   'Provider-backed integration maestro replay dispatch keeps runner ELEMENT_OFFSCREEN without fallback',
   async () => {
     const transcript = createProviderTranscript([
+      ...SETTLING_CAPTURE_ENTRIES,
       {
         command: 'ios.runner.tap',
         deviceId: DEVICE_ID,
@@ -187,10 +199,11 @@ test(
     ]);
 
     await withDirectSelectorScenario(transcript, async (daemon) => {
+      await settleAfterOpen(daemon);
       const click = await daemon.callCommand('click', ['label="Continue"'], {
         maestro: { allowNonHittableCoordinateFallback: true },
       });
-      assertRpcError(click, 'ELEMENT_OFFSCREEN', /resolved off-screen/);
+      assertRpcError(click, 500, 'ELEMENT_OFFSCREEN', /resolved off-screen/);
     });
   },
   PARALLEL_PROVIDER_SCENARIO_TIMEOUT_MS,

@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
-import { setImmediate } from 'node:timers/promises';
 import { test } from 'vitest';
 import { listCliCommandNames } from '@agent-device/command-registry/catalog';
-import { helpTopicIds } from '../../cli-schema/cli-help.ts';
+import { helpTopicIds } from '../../commands/schema/cli-help.ts';
 import { listMcpExposedCommandNames } from '@agent-device/command-registry/registry';
-import { handleMcpMessage } from '../router.ts';
+import { createMcpMessageHandler } from '../router.ts';
 import {
   HELP_TOOL_NAME,
   MCP_SERVER_INSTRUCTIONS,
   terminalOnlyCommandNames,
 } from '../server-guide.ts';
-import { createMcpPayloadQueue, handleMcpPayload } from '../server.ts';
+import { createMcpPayloadHandler } from '../server.ts';
+
+const handleMcpMessage = createMcpMessageHandler({ structured: false });
+const handleMcpPayload = createMcpPayloadHandler({ structured: false });
 
 test('MCP exposes every automatable CLI command as a structured direct tool, plus the MCP-only help tool', async () => {
   const response = await handleMcpMessage({
@@ -38,7 +40,8 @@ test('MCP exposes every automatable CLI command as a structured direct tool, plu
   const fillProperties = (fillTool.inputSchema as { properties: Record<string, unknown> })
     .properties;
   assert.ok(!('positionals' in fillProperties));
-  assert.ok('target' in fillProperties);
+  assert.ok('ref' in fillProperties);
+  assert.ok(!('target' in fillProperties));
   assert.ok('recordAs' in fillProperties);
 
   const batchTool = (response.result as { tools: Array<Record<string, unknown>> }).tools.find(
@@ -52,11 +55,11 @@ test('MCP exposes every automatable CLI command as a structured direct tool, plu
     jsonrpc: '2.0',
     id: 2,
     method: 'tools/call',
-    params: { name: 'fill', arguments: {} },
+    params: { name: 'fill', arguments: { text: 'qa' } },
   });
   assert.ok(invalidFillResponse && 'result' in invalidFillResponse);
   assert.equal((invalidFillResponse.result as { isError: boolean }).isError, true);
-  assert.match(JSON.stringify(invalidFillResponse.result), /Expected target to be set/);
+  assert.match(JSON.stringify(invalidFillResponse.result), /Expected a UI target/);
 
   const malformedArgumentsResponse = await handleMcpMessage({
     jsonrpc: '2.0',
@@ -79,7 +82,7 @@ test('server instructions are the compact workflow card, under the 2 KB client c
     Buffer.byteLength(MCP_SERVER_INSTRUCTIONS, 'utf8') < CLAUDE_CODE_INSTRUCTIONS_LIMIT_BYTES,
   );
   // The card must name the start rule and the guide tool, and speak in tool properties.
-  assert.match(MCP_SERVER_INSTRUCTIONS, /open \{app, foreground: true\}/);
+  assert.match(MCP_SERVER_INSTRUCTIONS, /open \{app\} at once/);
   assert.match(MCP_SERVER_INSTRUCTIONS, /snapshot \{interactiveOnly: true\}/);
   assert.match(MCP_SERVER_INSTRUCTIONS, /wait \{absent: selector\}/);
   assert.match(MCP_SERVER_INSTRUCTIONS, /Call help only/);
@@ -116,7 +119,7 @@ test('help tool returns the workflow card, a topic guide, a tool reference, or a
   const card = await call(undefined);
   assert.equal(card.isError, false);
   assert.match(card.text, /^CLI syntax over MCP:/);
-  assert.match(card.text, /agent-device open <app> --foreground/);
+  assert.match(card.text, /agent-device open <app>\n/);
 
   const topic = await call({ topic: 'gestures' });
   assert.equal(topic.isError, false);
@@ -425,38 +428,3 @@ test('MCP JSON-RPC batches return responses in request order and skip notificati
     ['first', 'second'],
   );
 });
-
-test('MCP stdio payload queue serializes separate messages', async () => {
-  const started: JsonRpcId[] = [];
-  const writes: unknown[] = [];
-  const completions = new Map<JsonRpcId, (response: unknown) => void>();
-  const queue = createMcpPayloadQueue({
-    handlePayload: async (message) => {
-      const id = Array.isArray(message) ? null : ((message as { id?: JsonRpcId }).id ?? null);
-      started.push(id);
-      return await new Promise((resolve) => completions.set(id, resolve));
-    },
-    write: (message) => {
-      writes.push(message);
-    },
-  });
-
-  queue.push({ jsonrpc: '2.0', id: 'first', method: 'tools/call' });
-  queue.push({ jsonrpc: '2.0', id: 'second', method: 'tools/call' });
-  await Promise.resolve();
-
-  assert.deepEqual(started, ['first']);
-  completions.get('first')?.({ jsonrpc: '2.0', id: 'first', result: {} });
-  await setImmediate();
-
-  assert.deepEqual(started, ['first', 'second']);
-  completions.get('second')?.({ jsonrpc: '2.0', id: 'second', result: {} });
-  await queue.idle();
-
-  assert.deepEqual(
-    writes.map((message) => (message as { id: JsonRpcId }).id),
-    ['first', 'second'],
-  );
-});
-
-type JsonRpcId = string | number | null;

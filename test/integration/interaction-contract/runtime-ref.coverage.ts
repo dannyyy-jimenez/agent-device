@@ -2,6 +2,8 @@ import { definePathCoverage } from './coverage-manifest.ts';
 
 export const RUNTIME_REF_COVERAGE = definePathCoverage('runtime-ref', {
   occlusion: 'runtime-ref occlusion: covered ref is refused',
+  keyboardOcclusion:
+    'runtime-ref keyboardOcclusion: a ref behind the visible keyboard is refused with tap_keyboard_occludes_target',
   parentOwnedTouchPoint:
     'runtime-ref parentOwnedTouchPoint: a fully tiled parent ref refuses before dispatch',
   offscreen: 'runtime-ref offscreen: closed-drawer ref refused with offscreen_ref',
@@ -17,5 +19,9 @@ export const RUNTIME_REF_COVERAGE = definePathCoverage('runtime-ref', {
   resolutionDisclosure: [
     'runtime-ref resolutionDisclosure: an @ref discloses the exact ref-provenance shape',
     'runtime-ref resolutionDisclosure: trailing-label recovery discloses label-fallback, never exact',
+  ],
+  targetStability: [
+    'runtime-ref targetStability: a ref whose authorized node is still moving is refused with target_still_moving',
+    'runtime-ref targetStability: a ref that came to rest is tapped at the re-observed position',
   ],
 });

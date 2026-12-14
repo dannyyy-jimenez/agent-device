@@ -1,8 +1,23 @@
-import type { RawSnapshotNode, Rect } from '@agent-device/kernel/snapshot';
-import { centerOfRect } from '@agent-device/kernel/snapshot';
+import type {
+  RawSnapshotNode,
+  Rect,
+  SnapshotCoveringNode,
+  SnapshotRoleDialect,
+} from '@agent-device/kernel/snapshot';
+import {
+  centerOfRect,
+  resolveSnapshotRole,
+  SNAPSHOT_COVERING_LABEL_MAX_LENGTH,
+} from '@agent-device/kernel/snapshot';
 import { areRectsApproximatelyEqual, normalizeRect } from '@agent-device/kernel/rect-center';
-import { containsPoint } from '@agent-device/kernel/rect';
-import { normalizeType, isViewportRootNode } from '@agent-device/contracts/snapshot';
+import { containsPoint, rectContains } from '@agent-device/kernel/rect';
+import {
+  isScrollableNodeLike,
+  snapshotBarKind,
+  snapshotNodeKindIncludesAny as nodeKindIncludesAny,
+  isViewportRootNode,
+} from '@agent-device/contracts/snapshot';
+import type { SnapshotProducerIdentity } from '@agent-device/contracts/snapshot-producers';
 
 const COVERED_PRESENTATION_HINT = 'covered';
 const OVERLAY_KIND_FRAGMENTS = [
@@ -17,7 +32,17 @@ const OVERLAY_KIND_FRAGMENTS = [
   'popover',
   'menu',
 ];
-const VIEWPORT_CHROME_KIND_FRAGMENTS = ['tabbar', 'toolbar', 'navigationbar'];
+const FLOATING_BAR_CONTAINER_ROLE = '_UIFloatingBarContainerView';
+/**
+ * How far below the viewport top a full-viewport chrome container may start, before the 0.5pt rect
+ * tolerance. On iOS 27 an app that draws a 2pt bar at the top gets a `_UIFloatingBarContainerView`
+ * at y=2 (#3883). A container that starts below the status bar is tens of points down and gets no
+ * exemption from this check.
+ */
+const VIEWPORT_CHROME_TOP_INSET_PT = 4;
+const TOOLBAR_HOST_KIND_FRAGMENTS = ['toolbar'];
+const TAB_BAR_KIND_FRAGMENTS = ['tabbar'];
+const NAVIGATION_BAR_KIND_FRAGMENTS = ['navigationbar'];
 const SEMANTIC_TOUCH_KIND_FRAGMENTS = [
   'button',
   'link',
@@ -51,11 +76,35 @@ const SEMANTIC_TOUCH_KIND_FRAGMENTS = [
 type OcclusionScan = {
   nodes: readonly RawSnapshotNode[];
   byIndex: Map<number, RawSnapshotNode>;
+  neighbourhood: NeighbourhoodIndex;
   overlayPositions: number[];
   coverCache: Map<number, RawSnapshotNode | null>;
 };
 
+/** One-tree context for classifying a node's neighbours without rescanning the whole snapshot. */
+type NeighbourhoodIndex = {
+  byIndex: Map<number, RawSnapshotNode>;
+  childrenByParent: Map<number, RawSnapshotNode[]>;
+  toolbarHostReach: Map<number, ToolbarHostReach | null>;
+};
+
+function collectNeighbourhoodIndex(nodes: readonly RawSnapshotNode[]): NeighbourhoodIndex {
+  const byIndex = new Map<number, RawSnapshotNode>();
+  const childrenByParent = new Map<number, RawSnapshotNode[]>();
+  for (const node of nodes) {
+    byIndex.set(node.index, node);
+    if (typeof node.parentIndex !== 'number') continue;
+    const siblings = childrenByParent.get(node.parentIndex);
+    if (siblings) siblings.push(node);
+    else childrenByParent.set(node.parentIndex, [node]);
+  }
+  return { byIndex, childrenByParent, toolbarHostReach: new Map() };
+}
+
 export type SnapshotOcclusionOptions = {
+  producer?: SnapshotProducerIdentity;
+  /** The role dialect a cover's presented kind resolves in; see `resolveSnapshotRole`. */
+  roleDialect?: SnapshotRoleDialect;
   /** Backend-declared overlay roots that use the shared geometric scan (for example Android IME). */
   isAdditionalOverlayNode?: (node: RawSnapshotNode) => boolean;
 };
@@ -71,52 +120,179 @@ export function annotateCoveredSnapshotNodes(
 ): RawSnapshotNode[] {
   if (nodes.length < 2) return nodes;
 
-  const byIndex = new Map(nodes.map((node) => [node.index, node]));
+  const neighbourhood = collectNeighbourhoodIndex(nodes);
+  const byIndex = neighbourhood.byIndex;
   const scan: OcclusionScan = {
     nodes,
     byIndex,
+    neighbourhood,
     // Mutation-lane note: replacing the `[]` (non-overlay) branch with a
     // non-empty placeholder would only add extra, non-numeric entries to
     // this array; every consumer treats it as a plain array of positions to
     // compare/index with, so a stray non-numeric entry is inert (fails the
     // comparison, indexes to `undefined`) rather than observable.
     overlayPositions: nodes.flatMap((node, position) =>
-      isOverlayLikeNode(node, byIndex, options) ? [position] : [],
+      isOverlayLikeNode(node, neighbourhood, options) ? [position] : [],
     ),
     coverCache: new Map(),
   };
-  const coveredPositions: number[] = [];
+  const coveredPositions: Array<{ position: number; coveredBy?: SnapshotCoveringNode }> = [];
   for (const [position, node] of nodes.entries()) {
     if (!isCandidateTouchNode(node)) continue;
-    if (findCoveringNode(scan, position, node, options)) coveredPositions.push(position);
+    const coveringNode = findCoveringNode(scan, position, node, options);
+    if (!coveringNode) continue;
+    const barKind = snapshotBarKind(coveringNode, options.producer);
+    const described = describeCoveringNode(coveringNode, options.roleDialect, barKind);
+    const coveredBy =
+      described && barKind && scrollCanRevealTarget(scan, node, coveringNode)
+        ? { ...described, scrollCanReveal: true as const }
+        : described;
+    coveredPositions.push(coveredBy ? { position, coveredBy } : { position });
   }
   return annotateCoveredPositions(nodes, coveredPositions);
 }
 
-/** Applies backend-owned covered decisions through the same publication annotation contract. */
+/** Presented roles that name a box rather than a surface a reader would recognize and dismiss. */
+const ANONYMOUS_CONTAINER_KINDS = new Set(['element', 'group', 'other']);
+
+const VIEWPORT_CHROME_KIND_FRAGMENTS = [
+  ...TAB_BAR_KIND_FRAGMENTS,
+  ...TOOLBAR_HOST_KIND_FRAGMENTS,
+  ...NAVIGATION_BAR_KIND_FRAGMENTS,
+];
+
+/** Viewport hosts can expose internal classes such as UIKit tab platters. */
+function isViewportChromeBarNode(
+  node: Pick<RawSnapshotNode, 'type' | 'role' | 'subrole'>,
+): boolean {
+  return (
+    !nodeKindIncludesAny(node, ['bottomnavigation']) &&
+    nodeKindIncludesAny(node, VIEWPORT_CHROME_KIND_FRAGMENTS)
+  );
+}
+
+/**
+ * The bounded, non-actionable description of the cover the scan found, or nothing when the cover has
+ * no name. No ref is ever carried — see {@link SnapshotCoveringNode}.
+ *
+ * A live iPhone 18 Pro capture pins the boundary: a `UIAlertController`'s container publishes as the
+ * generic `group` kind and is nameable only through the alert's title carried as its accessible
+ * label, so the refusal reads `the group "Confirm catalog refresh" at (41, 327 320x248)` and names
+ * the surface to dismiss. Strip that label and the same node would say `the group at (...)`, which
+ * points at a box nobody would recognize; an anonymous container of that shape therefore publishes
+ * no cover, and the refusal keeps its generic recovery. A named kind (`dialog`, `tab-bar`, `sheet`)
+ * still describes itself with no label to lean on. Persistent bars always publish their canonical
+ * bar kind, including when the type is generic and only the role or subrole identifies the bar.
+ */
+function describeCoveringNode(
+  node: CoveringNodeEvidence,
+  roleDialect: SnapshotRoleDialect | undefined,
+  barKind?: ReturnType<typeof snapshotBarKind>,
+): SnapshotCoveringNode | null {
+  const label = node.label?.trim();
+  const typeKind = resolveSnapshotRole(node, roleDialect);
+  const anonymous = ANONYMOUS_CONTAINER_KINDS.has(typeKind);
+  if (!label && !barKind && anonymous) return null;
+  const rect = positiveRect(node.rect);
+  return {
+    kind: barKind ?? typeKind,
+    ...(label ? { label: label.slice(0, SNAPSHOT_COVERING_LABEL_MAX_LENGTH) } : {}),
+    ...(rect ? { rect } : {}),
+    ...(barKind ? { persistentBar: true } : {}),
+  };
+}
+
+/**
+ * Whether scrolling can reveal a target a persistent bar covers. This predicate is the single owner
+ * of the rule, and it uses only facts every producer emits: for each scrollable ancestor of the
+ * target, the ancestor reports hidden content toward the bar (`hiddenContentBelow` with its frame
+ * reaching above the bar, or `hiddenContentAbove` with its frame reaching below the bar), so a
+ * scroll in that ancestor moves the node off the bar and the node has somewhere clear to go. A bar
+ * that contains the scroller's whole frame leaves no clear area. A target with no scrollable ancestor
+ * is fixed, so no scroll reveals it either. Without that, no scroll the scroller can perform moves
+ * the node clear of the bar, so no `scrollCanReveal` is published — a list already scrolled to its
+ * end keeps its last row reported under the bar. Producers own the scroll axis when they publish
+ * hidden content, so a horizontal-only scroller reports neither flag and cannot qualify here.
+ */
+function scrollCanRevealTarget(
+  scan: OcclusionScan,
+  target: RawSnapshotNode,
+  cover: RawSnapshotNode,
+): boolean {
+  const coverRect = positiveRect(cover.rect);
+  const targetRect = positiveRect(target.rect);
+  if (!coverRect || !targetRect) return false;
+  for (const scroller of scrollableAncestorsOf(target, scan.byIndex)) {
+    const scrollerRect = positiveRect(scroller.rect);
+    if (!scrollerRect) continue;
+    // The clear strip on the side the content scrolls toward must be tall enough to hold the target.
+    const stripAbove = coverRect.y - scrollerRect.y;
+    const stripBelow = scrollerRect.y + scrollerRect.height - (coverRect.y + coverRect.height);
+    const revealsFromAbove =
+      scroller.hiddenContentBelow === true && stripAbove >= targetRect.height;
+    const revealsFromBelow =
+      scroller.hiddenContentAbove === true && stripBelow >= targetRect.height;
+    if (revealsFromAbove || revealsFromBelow) return true;
+  }
+  return false;
+}
+
+/** Every scrollable ancestor of the target, nearest first; a scroll in any of them moves the target. */
+function scrollableAncestorsOf(
+  target: RawSnapshotNode,
+  byIndex: Map<number, RawSnapshotNode>,
+): RawSnapshotNode[] {
+  const scrollers: RawSnapshotNode[] = [];
+  let current =
+    typeof target.parentIndex === 'number' ? byIndex.get(target.parentIndex) : undefined;
+  const visited = new Set<number>();
+  while (current && !visited.has(current.index)) {
+    visited.add(current.index);
+    if (isScrollableNodeLike(current)) scrollers.push(current);
+    current =
+      typeof current.parentIndex === 'number' ? byIndex.get(current.parentIndex) : undefined;
+  }
+  return scrollers;
+}
+
+/** What a backend hit test observed on top of a node, described like a scanned cover. */
+export type CoveringNodeEvidence = Pick<
+  RawSnapshotNode,
+  'type' | 'role' | 'subrole' | 'label' | 'rect'
+>;
+
+/**
+ * Applies backend-owned covered decisions through the same publication annotation contract. A
+ * decision that carries the covering element publishes its description; `true` refuses without one.
+ */
 export function annotateSnapshotNodesCoveredByPolicy(
   nodes: RawSnapshotNode[],
-  isCovered: (node: RawSnapshotNode) => boolean,
+  isCovered: (node: RawSnapshotNode) => boolean | CoveringNodeEvidence,
 ): RawSnapshotNode[] {
-  const coveredPositions: number[] = [];
+  const coveredPositions: Array<{ position: number; coveredBy?: SnapshotCoveringNode }> = [];
   for (const [position, node] of nodes.entries()) {
-    if (isCandidateTouchNode(node) && isCovered(node)) coveredPositions.push(position);
+    if (!isCandidateTouchNode(node)) continue;
+    const decision = isCovered(node);
+    if (!decision) continue;
+    const coveredBy = decision === true ? null : describeCoveringNode(decision, undefined);
+    coveredPositions.push(coveredBy ? { position, coveredBy } : { position });
   }
   return annotateCoveredPositions(nodes, coveredPositions);
 }
 
 function annotateCoveredPositions(
   nodes: RawSnapshotNode[],
-  coveredPositions: readonly number[],
+  coveredPositions: ReadonlyArray<{ position: number; coveredBy?: SnapshotCoveringNode }>,
 ): RawSnapshotNode[] {
   if (coveredPositions.length === 0) return nodes;
   const annotated = [...nodes];
-  for (const position of coveredPositions) {
+  for (const { position, coveredBy } of coveredPositions) {
     const node = nodes[position]!;
     annotated[position] = {
       ...node,
       hittable: false,
       interactionBlocked: 'covered' as const,
+      ...(coveredBy ? { coveredBy } : {}),
       presentationHints: mergeCoveredHint(node.presentationHints),
     };
   }
@@ -221,10 +397,13 @@ function visibleCoverRect(
   options: SnapshotOcclusionOptions,
 ): Rect | null {
   const candidate = scan.nodes[candidatePosition];
-  if (!candidate || !isOverlayLikeNode(candidate, scan.byIndex, options)) return null;
+  if (!candidate || !isOverlayLikeNode(candidate, scan.neighbourhood, options)) return null;
   if (areRelatedSnapshotNodes(target, candidate, scan.byIndex)) return null;
   const candidateRect = positiveRect(candidate.rect);
   if (!candidateRect || areRectsApproximatelyEqual(targetRect, candidateRect)) return null;
+  if (isInToolbarHostOwnPresentation(candidate, target, scan)) return null;
+  if (isToolbarInsideTargetNavigationBar(candidate, candidateRect, target, scan.byIndex))
+    return null;
   if (findCoveringNode(scan, candidatePosition, candidate, options)) return null;
   return candidateRect;
 }
@@ -246,40 +425,286 @@ function isCandidateTouchNode(node: RawSnapshotNode): boolean {
 // node.
 function isOverlayLikeNode(
   node: RawSnapshotNode,
-  byIndex: Map<number, RawSnapshotNode>,
+  neighbourhood: NeighbourhoodIndex,
   options: SnapshotOcclusionOptions,
 ): boolean {
   if (!positiveRect(node.rect)) return false;
   if (isViewportRootNode(node)) return false;
-  if (isFullViewportChromeContainer(node, byIndex)) return false;
+  if (isFullViewportChromeContainer(node, neighbourhood)) return false;
+  if (isSiblingSizedChromeContainer(node, neighbourhood)) return false;
+  if (isOwnPresentationToolbarHost(node, neighbourhood)) return false;
   // This is a presentation-order heuristic: only known floating UI chrome should cover
   // later targets. Generic hittable containers can appear later without being visually on top.
   return (
     nodeKindIncludesAny(node, OVERLAY_KIND_FRAGMENTS) ||
-    isAdditionalOverlayRootNode(node, byIndex, options)
+    isAdditionalOverlayRootNode(node, neighbourhood.byIndex, options)
   );
 }
 
-function isFullViewportChromeContainer(
+/**
+ * Exempt a viewport-chrome container whose frame equals a listed sibling's. UIKit sizes a bar
+ * container to the branch it presents over, so in the captured shapes a sibling-matching frame is
+ * that branch's footprint, not a surface drawn on top of it; what the container really draws is its
+ * descendants, each with its own rect the scan judges on its own (#2996).
+ *
+ * Two captures carry the shape: a system app's bar container matching the 812pt content branch beside
+ * it marked that branch's 36 nodes plus the navigation bar listed with it, and a tab-bar badge
+ * container matching the platter content view beside it marked every tab. `isFullViewportChromeContainer`
+ * reaches the same verdict only against the viewport root, which such a container stops short of.
+ *
+ * Accepted limit: a snapshot publishes geometry and kind only, so the predicate cannot tell a
+ * pass-through host from an opaque bar of the same frame, and chrome siblings that share one frame
+ * excuse each other. Both captures show the match only where content was being refused, and the kind
+ * gate keeps a `dialog`/`sheet`/`alert` sized to the content around it covering.
+ *
+ * Accepted limit for stacked presentations: the interactive projection lists them as siblings of one
+ * root. iOS drops what sits beneath a SwiftUI sheet from the capture, but keeps what sits beneath a
+ * full-screen cover, and the cover's toolbar host is viewport-sized, so the full-viewport exemption
+ * lets it through. Beneath a cover, only the cover's own bars and a lower presentation's
+ * non-exempt toolbar host still cover.
+ */
+// Mutation-lane note: the `typeof parentIndex` and `!rect` guards below are provably
+// redundant — with no parent index the sibling lookup finds nothing and answers "not
+// sibling-sized" on its own, and a rect-less node fails `areRectsApproximatelyEqual`,
+// which is the same answer the guard gives. They state the preconditions rather than
+// enforce them.
+function isSiblingSizedChromeContainer(
   node: RawSnapshotNode,
-  byIndex: Map<number, RawSnapshotNode>,
+  neighbourhood: NeighbourhoodIndex,
 ): boolean {
-  if (!nodeKindIncludesAny(node, VIEWPORT_CHROME_KIND_FRAGMENTS)) return false;
+  if (!isViewportChromeBarNode(node)) return false;
+  if (typeof node.parentIndex !== 'number') return false;
   const rect = positiveRect(node.rect);
   if (!rect) return false;
+  const siblings = neighbourhood.childrenByParent.get(node.parentIndex) ?? [];
+  return siblings.some(
+    (sibling) => sibling.index !== node.index && areRectsApproximatelyEqual(rect, sibling.rect),
+  );
+}
 
-  let current = typeof node.parentIndex === 'number' ? byIndex.get(node.parentIndex) : undefined;
+type ToolbarHostReach =
+  | { kind: 'own-presentation' }
+  | { kind: 'over-beneath'; parentIndex: number; ownBranchIndexes: ReadonlySet<number> };
+
+function toolbarHostReach(
+  node: RawSnapshotNode,
+  neighbourhood: NeighbourhoodIndex,
+): ToolbarHostReach | null {
+  const cached = neighbourhood.toolbarHostReach.get(node.index);
+  if (cached !== undefined) return cached;
+  const reach = classifyToolbarHostReach(node, neighbourhood);
+  neighbourhood.toolbarHostReach.set(node.index, reach);
+  return reach;
+}
+
+/**
+ * Toolbar hosts draw their descendants, not their enclosing frame. A host that encloses bars or
+ * scroll containers of its own presentation, the siblings after the previous toolbar host and
+ * before this host, covers nothing of it. A host that encloses the presentation beneath it, which
+ * an undimmed sheet keeps in the capture, covers only that presentation, including enclosed tab
+ * bars listed first after the previous toolbar host. A host that encloses nothing, or a
+ * presentation stacked over it, keeps covering. Like the sibling-sized exemption, this cannot tell
+ * an opaque toolbar from a host.
+ */
+function classifyToolbarHostReach(
+  node: RawSnapshotNode,
+  neighbourhood: NeighbourhoodIndex,
+): ToolbarHostReach | null {
+  if (!nodeKindIncludesAny(node, TOOLBAR_HOST_KIND_FRAGMENTS)) return null;
+  if (typeof node.parentIndex !== 'number') return null;
+  const rect = positiveRect(node.rect);
+  if (!rect) return null;
+  const siblings = neighbourhood.childrenByParent.get(node.parentIndex)!;
+  const position = siblings.findIndex((sibling) => sibling.index === node.index);
+  const enclosedPositions = siblings.flatMap((sibling, siblingPosition) =>
+    siblingPosition !== position && isEnclosedHostedRegion(rect, sibling) ? [siblingPosition] : [],
+  );
+  if (enclosedPositions.length === 0) return null;
+  if (enclosedPositions.some((siblingPosition) => siblingPosition > position)) return null;
+
+  const previousHostEnd = ownPresentationStart(siblings, position);
+  const ownEnclosed = enclosedPositions.filter(
+    (siblingPosition) => siblingPosition >= previousHostEnd,
+  );
+  if (ownEnclosed.length === enclosedPositions.length) return { kind: 'own-presentation' };
+  const beneathTabBars = new Set<number>();
+  for (const siblingPosition of ownEnclosed) {
+    if (!nodeKindIncludesAny(siblings[siblingPosition]!, TAB_BAR_KIND_FRAGMENTS)) break;
+    beneathTabBars.add(siblingPosition);
+  }
+  return {
+    kind: 'over-beneath',
+    parentIndex: node.parentIndex,
+    ownBranchIndexes: new Set(
+      siblings
+        .slice(previousHostEnd, position)
+        .filter((_, offset) => !beneathTabBars.has(previousHostEnd + offset))
+        .map((sibling) => sibling.index),
+    ),
+  };
+}
+
+function isOwnPresentationToolbarHost(
+  node: RawSnapshotNode,
+  neighbourhood: NeighbourhoodIndex,
+): boolean {
+  return toolbarHostReach(node, neighbourhood)?.kind === 'own-presentation';
+}
+
+function isInToolbarHostOwnPresentation(
+  host: RawSnapshotNode,
+  target: RawSnapshotNode,
+  scan: OcclusionScan,
+): boolean {
+  const reach = toolbarHostReach(host, scan.neighbourhood);
+  if (reach?.kind !== 'over-beneath') return false;
+  const branch = branchUnderParent(target, reach.parentIndex, scan.byIndex);
+  return branch !== undefined && reach.ownBranchIndexes.has(branch.index);
+}
+
+/**
+ * A toolbar drawn inside the navigation bar that holds the target backs that bar, not covers it.
+ * Accepted limit: a stacked presentation whose top bar is a toolbar inside the frame of the
+ * navigation bar beneath it does not cover that bar.
+ */
+function isToolbarInsideTargetNavigationBar(
+  candidate: RawSnapshotNode,
+  candidateRect: Rect,
+  target: RawSnapshotNode,
+  byIndex: Map<number, RawSnapshotNode>,
+): boolean {
+  if (!nodeKindIncludesAny(candidate, TOOLBAR_HOST_KIND_FRAGMENTS)) return false;
+  let current: RawSnapshotNode | undefined = target;
   const visited = new Set<number>();
   while (current && !visited.has(current.index)) {
-    if (isViewportRootNode(current)) {
-      const viewportRect = positiveRect(current.rect);
-      return Boolean(viewportRect && areRectsApproximatelyEqual(rect, viewportRect));
+    if (nodeKindIncludesAny(current, NAVIGATION_BAR_KIND_FRAGMENTS)) {
+      return isNavigationBarAround(current, candidateRect);
     }
     visited.add(current.index);
     current =
       typeof current.parentIndex === 'number' ? byIndex.get(current.parentIndex) : undefined;
   }
   return false;
+}
+
+/** The target itself or its ancestor that is a direct child of `parentIndex`. */
+function branchUnderParent(
+  node: RawSnapshotNode,
+  parentIndex: number,
+  byIndex: Map<number, RawSnapshotNode>,
+): RawSnapshotNode | undefined {
+  let current: RawSnapshotNode | undefined = node;
+  const visited = new Set<number>();
+  while (current && !visited.has(current.index)) {
+    if (current.parentIndex === parentIndex) return current;
+    visited.add(current.index);
+    current =
+      typeof current.parentIndex === 'number' ? byIndex.get(current.parentIndex) : undefined;
+  }
+  return undefined;
+}
+
+/** After the previous toolbar host; a toolbar drawn inside a sibling navigation bar is not one. */
+function ownPresentationStart(siblings: readonly RawSnapshotNode[], position: number): number {
+  for (let previous = position - 1; previous >= 0; previous--) {
+    if (isToolbarHostSibling(siblings, previous)) return previous + 1;
+  }
+  return 0;
+}
+
+function isToolbarHostSibling(siblings: readonly RawSnapshotNode[], position: number): boolean {
+  const node = siblings[position]!;
+  if (!nodeKindIncludesAny(node, TOOLBAR_HOST_KIND_FRAGMENTS)) return false;
+  const rect = positiveRect(node.rect);
+  return !rect || !siblings.some((sibling) => isNavigationBarAround(sibling, rect));
+}
+
+function isNavigationBarAround(bar: RawSnapshotNode, rect: Rect): boolean {
+  const barRect = positiveRect(bar.rect);
+  return Boolean(
+    barRect &&
+    nodeKindIncludesAny(bar, NAVIGATION_BAR_KIND_FRAGMENTS) &&
+    rectContains(barRect, rect),
+  );
+}
+
+/**
+ * A bar or a scroll container inside `rect`. {@link isScrollableNodeLike} answers no for a scroll
+ * indicator, whose class names scrolling while it holds nothing to scroll.
+ */
+function isEnclosedHostedRegion(rect: Rect, node: RawSnapshotNode): boolean {
+  const isHostedRegion = isViewportChromeBarNode(node) || isScrollableNodeLike(node);
+  const nodeRect = positiveRect(node.rect);
+  return Boolean(isHostedRegion && nodeRect && rectContains(rect, nodeRect));
+}
+
+function isFullViewportChromeContainer(
+  node: RawSnapshotNode,
+  neighbourhood: NeighbourhoodIndex,
+): boolean {
+  if (!isViewportChromeBarNode(node)) return false;
+  const rect = positiveRect(node.rect);
+  if (!rect) return false;
+
+  const byIndex = neighbourhood.byIndex;
+  let current = typeof node.parentIndex === 'number' ? byIndex.get(node.parentIndex) : undefined;
+  const visited = new Set<number>();
+  while (current && !visited.has(current.index)) {
+    if (isViewportRootNode(current)) {
+      const viewportRect = positiveRect(current.rect);
+      return Boolean(
+        viewportRect &&
+        (isViewportFootprint(rect, viewportRect) ||
+          isViewportAboveBottomBar(node, rect, viewportRect, neighbourhood)),
+      );
+    }
+    visited.add(current.index);
+    current =
+      typeof current.parentIndex === 'number' ? byIndex.get(current.parentIndex) : undefined;
+  }
+  return false;
+}
+
+// The floating host can end at a complete bottom tab row after projection removes its content sibling.
+function isViewportAboveBottomBar(
+  node: RawSnapshotNode,
+  rect: Rect,
+  viewport: Rect,
+  neighbourhood: NeighbourhoodIndex,
+): boolean {
+  if (node.role !== FLOATING_BAR_CONTAINER_ROLE || typeof node.parentIndex !== 'number')
+    return false;
+  const bottom = rect.y + rect.height;
+  if (bottom >= viewport.y + viewport.height) return false;
+  if (!isViewportFootprint(rect, { ...viewport, height: bottom - viewport.y })) return false;
+  const siblings = neighbourhood.childrenByParent.get(node.parentIndex) ?? [];
+  const buttons = siblings.flatMap((sibling) => {
+    if (!nodeKindIncludesAny(sibling, ['button', 'tabitem'])) return [];
+    const bar = positiveRect(sibling.rect);
+    if (!bar) return [];
+    return Math.abs(bar.y - bottom) <= 0.5 &&
+      bar.x >= viewport.x &&
+      bar.x + bar.width <= viewport.x + viewport.width &&
+      bar.height <= viewport.height / 4 &&
+      bar.y + bar.height >= viewport.y + viewport.height * 0.9 &&
+      bar.y + bar.height <= viewport.y + viewport.height + 0.5
+      ? [bar]
+      : [];
+  });
+  buttons.sort((a, b) => a.x - b.x);
+  if (buttons.length < 2 || Math.abs(buttons[0]!.x - viewport.x) > 0.5) return false;
+  let edge = viewport.x;
+  const first = buttons[0]!;
+  for (const button of buttons) {
+    if (
+      Math.abs(button.x - edge) > 0.5 ||
+      Math.abs(button.y - first.y) > 0.5 ||
+      Math.abs(button.height - first.height) > 0.5
+    )
+      return false;
+    edge = button.x + button.width;
+  }
+  return Math.abs(edge - (viewport.x + viewport.width)) <= 0.5;
 }
 
 function isAdditionalOverlayRootNode(
@@ -333,24 +758,6 @@ function isSemanticTouchNode(node: RawSnapshotNode): boolean {
   return nodeKindIncludesAny(node, SEMANTIC_TOUCH_KIND_FRAGMENTS);
 }
 
-function nodeKindIncludesAny(
-  node: Pick<RawSnapshotNode, 'type' | 'role' | 'subrole'>,
-  fragments: readonly string[],
-): boolean {
-  const normalized = normalizeNodeKind(node);
-  return fragments.some((fragment) => normalized.includes(fragment));
-}
-
-// Mutation-lane note: the `?? ''` fallback's exact replacement text is not
-// observable through this module's public API — every caller only checks
-// substring membership against a fixed, known fragment list, and no
-// plausible filler text coincides with any of them, so no test can
-// distinguish `''` from another non-matching filler here without reaching
-// into this private function directly.
-function normalizeNodeKind(node: Pick<RawSnapshotNode, 'type' | 'role' | 'subrole'>): string {
-  return [node.type, node.role, node.subrole].map((value) => normalizeType(value ?? '')).join(' ');
-}
-
 function areRelatedSnapshotNodes(
   left: RawSnapshotNode,
   right: RawSnapshotNode,
@@ -382,4 +789,14 @@ function positiveRect(rect: RawSnapshotNode['rect']): Rect | null {
 
 function mergeCoveredHint(hints: string[] | undefined): string[] {
   return Array.from(new Set([...(hints ?? []), COVERED_PRESENTATION_HINT]));
+}
+
+/** The viewport's frame, or the viewport below a strip of at most `VIEWPORT_CHROME_TOP_INSET_PT`. */
+function isViewportFootprint(rect: Rect, viewport: Rect): boolean {
+  const topInset = Math.min(Math.max(rect.y - viewport.y, 0), VIEWPORT_CHROME_TOP_INSET_PT);
+  return areRectsApproximatelyEqual(rect, {
+    ...viewport,
+    y: viewport.y + topInset,
+    height: viewport.height - topInset,
+  });
 }

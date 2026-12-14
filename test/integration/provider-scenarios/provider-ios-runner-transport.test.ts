@@ -1,3 +1,4 @@
+import type { DaemonWireRequest } from '@agent-device/contracts/command';
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import { createProviderDeviceRuntimeRequestProviders } from '../../../src/provider-device-runtime.ts';
@@ -8,17 +9,16 @@ import type {
   ProviderDeviceRuntime,
 } from '@agent-device/contracts/device';
 import type { Interactor, RunnerContext } from '@agent-device/contracts/interactor-types';
-import type { DaemonRequest } from '../../../src/daemon/daemon-request.ts';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { applePlugin } from '@agent-device/platform-apple';
 import type {
   AppleRunnerCommandOptions,
   AppleRunnerProvider,
   RunnerCommand,
-} from '@agent-device/platform-apple/runner';
-import { withAppleRunnerProvider } from '@agent-device/platform-apple/runner';
+} from '@agent-device/apple-runner';
+import { withAppleRunnerProvider } from '@agent-device/apple-runner';
 import { providerRuntimeOwner } from '@agent-device/contracts/platform-runtime';
-import { assertRpcOk } from './assertions.ts';
+import { assertRpcError, assertRpcOk } from './assertions.ts';
 import { createProviderScenarioHarness, withProviderScenarioResource } from './harness.ts';
 import { createProviderScenarioLifecycleModule } from './provider-device-runtime.fixtures.ts';
 
@@ -105,6 +105,110 @@ test('provider-supplied Apple runner transport reuses the shared interactor stac
   });
 });
 
+// The Action Button press is an interactor operation on the same seam as a tap, and it owes the
+// session app nothing: the press must reach the provider transport and must not spend an activation
+// on the way (#2699). This world has no request-boundary resolver, so a press that leaked to the
+// local XCTest runtime would never be recorded here.
+test('provider transport carries the Action Button press without an app activation', async () => {
+  await withProviderScenarioResource(createInteractorSeamWorld, async ({ daemon, calls }) => {
+    const lease = await allocateLease(daemon);
+    const request = { flags: leaseFlags(lease.leaseId), meta: leaseMeta(lease.leaseId) };
+    assertRpcOk(await daemon.callCommand('open', ['com.example.app'], request.flags, request));
+
+    calls.runner.length = 0;
+    assert.deepEqual(
+      assertRpcOk(await daemon.callCommand('action-button', [], request.flags, request)),
+      { action: 'action-button', message: 'Pressed Action Button' },
+    );
+    assert.ok(
+      calls.runner.some((call) => call.command.command === 'actionButton'),
+      'expected actionButton on the provider transport, not local XCTest',
+    );
+    assert.deepEqual(
+      calls.runner.filter((call) => call.command.command === 'activate'),
+      [],
+      'an Action Button press must not activate the session app',
+    );
+  });
+});
+
+// The volume press rides the same interactor seam and owes the session app the same nothing:
+// `hardware-button volume-up` must reach the provider transport as the `volumeUp` runner command
+// without activating the app (#3848).
+test('provider transport carries the hardware-button volume press without an app activation', async () => {
+  await withProviderScenarioResource(
+    createPhysicalInteractorSeamWorld,
+    async ({ daemon, calls }) => {
+      const lease = await allocateLease(daemon);
+      const request = { flags: leaseFlags(lease.leaseId), meta: leaseMeta(lease.leaseId) };
+      assertRpcOk(await daemon.callCommand('open', ['com.example.app'], request.flags, request));
+
+      calls.runner.length = 0;
+      assert.deepEqual(
+        assertRpcOk(
+          await daemon.callCommand('hardware-button', ['volume-up'], request.flags, request),
+        ),
+        {
+          action: 'hardware-button',
+          button: 'volume-up',
+          message: 'Pressed hardware button volume-up',
+        },
+      );
+      assert.ok(
+        calls.runner.some((call) => call.command.command === 'volumeUp'),
+        'expected volumeUp on the provider transport, not local XCTest',
+      );
+      assert.deepEqual(
+        calls.runner.filter((call) => call.command.command === 'activate'),
+        [],
+        'a hardware-button press must not activate the session app',
+      );
+    },
+  );
+});
+
+// Apple exposes no power press to XCUITest on any kind, so even the physical-device world refuses
+// `hardware-button power` at admission, before anything reaches the transport (#3848).
+test('provider transport refuses hardware-button power before any runner traffic', async () => {
+  await withProviderScenarioResource(
+    createPhysicalInteractorSeamWorld,
+    async ({ daemon, calls }) => {
+      const lease = await allocateLease(daemon);
+      const request = { flags: leaseFlags(lease.leaseId), meta: leaseMeta(lease.leaseId) };
+      assertRpcOk(await daemon.callCommand('open', ['com.example.app'], request.flags, request));
+
+      calls.runner.length = 0;
+      assertRpcError(
+        await daemon.callCommand('hardware-button', ['power'], request.flags, request),
+        500,
+        'UNSUPPORTED_OPERATION',
+        /hardware-button/,
+      );
+      assert.deepEqual(calls.runner, [], 'a refused power press must not reach the transport');
+    },
+  );
+});
+
+// A hinge pose is sent by a HID helper the host spawns inside a local iOS simulator, which a
+// provider-owned device is not, so the provider fixture states the refusal cell and admission
+// refuses before anything reaches the transport.
+test('provider transport refuses a fold before any runner traffic', async () => {
+  await withProviderScenarioResource(createInteractorSeamWorld, async ({ daemon, calls }) => {
+    const lease = await allocateLease(daemon);
+    const request = { flags: leaseFlags(lease.leaseId), meta: leaseMeta(lease.leaseId) };
+    assertRpcOk(await daemon.callCommand('open', ['com.example.app'], request.flags, request));
+
+    calls.runner.length = 0;
+    assertRpcError(
+      await daemon.callCommand('fold', ['open'], request.flags, request),
+      500,
+      'UNSUPPORTED_OPERATION',
+      /fold/,
+    );
+    assert.deepEqual(calls.runner, [], 'a refused fold must not reach the provider transport');
+  });
+});
+
 // Daemon routes that issue runner commands OUTSIDE interactor methods (keyboard,
 // native alert, point read, iOS sequences) must reach the provider transport via
 // the request-boundary `appleRunnerProvider` scope instead of escaping to the
@@ -121,6 +225,24 @@ test('daemon direct runner routes reach the provider transport through the reque
     );
 
     calls.runner.length = 0;
+    const press = assertRpcOk(
+      await daemon.callCommand(
+        'keyboard',
+        ['press', 'z'],
+        { ...flags, modifiers: 'command,shift' },
+        {
+          meta: leaseMeta(lease.leaseId),
+        },
+      ),
+    );
+    assert.deepEqual(press.modifiers, ['command', 'shift']);
+    const shortcut = calls.runner.find((call) => call.command.command === 'keyboardPress');
+    assert.equal(shortcut?.command.appBundleId, 'com.example.app');
+    assert.deepEqual(shortcut?.command.keyboardPress, {
+      key: 'z',
+      modifiers: ['command', 'shift'],
+    });
+
     const keyboardMeta = { ...leaseMeta(lease.leaseId), requestId: 'req-keyboard-1' };
     assertRpcOk(await daemon.callCommand('keyboard', ['dismiss'], flags, { meta: keyboardMeta }));
     const dismiss = calls.runner.find((call) => call.command.command === 'keyboardDismiss');
@@ -175,13 +297,22 @@ async function createInteractorSeamWorld() {
   return await createRunnerTransportWorld({ requestScope: false });
 }
 
+// The same seam with a physical iPhone leaf: the hardware-button volume fact admits a physical
+// device, so the press must reach the transport on this world (#3848).
+async function createPhysicalInteractorSeamWorld() {
+  return await createRunnerTransportWorld({
+    requestScope: false,
+    device: { ...DEVICE, kind: 'device' },
+  });
+}
+
 // The request-boundary seam: getAppleRunnerProvider scopes the whole request,
 // covering runner commands issued outside interactor methods.
 async function createRequestScopeWorld() {
   return await createRunnerTransportWorld({ requestScope: true });
 }
 
-async function createRunnerTransportWorld(options: { requestScope: boolean }) {
+async function createRunnerTransportWorld(options: { requestScope: boolean; device?: DeviceInfo }) {
   const calls: RunnerTransportCalls = { runner: [], opens: 0 };
   const runtime = createProviderRuntime(calls, options);
   const providers = createProviderDeviceRuntimeRequestProviders([runtime]);
@@ -209,8 +340,9 @@ async function createRunnerTransportWorld(options: { requestScope: boolean }) {
 
 function createProviderRuntime(
   calls: RunnerTransportCalls,
-  options: { requestScope: boolean },
+  options: { requestScope: boolean; device?: DeviceInfo },
 ): ProviderDeviceRuntime {
+  const device = options.device ?? DEVICE;
   const transport: AppleRunnerProvider = {
     hasLiveSession: () => true,
     runCommand: async (_device, command, options) => {
@@ -220,23 +352,23 @@ function createProviderRuntime(
   };
   const leaseLifecycle: LeaseLifecycleProvider = {
     allocate: async (lease) =>
-      lease.leaseProvider === PROVIDER ? { provider: PROVIDER, deviceId: DEVICE.id } : undefined,
+      lease.leaseProvider === PROVIDER ? { provider: PROVIDER, deviceId: device.id } : undefined,
   };
   const deviceInventoryProvider: DeviceInventoryProvider = async (request) =>
-    request.leaseProvider === PROVIDER && request.leaseId ? [DEVICE] : null;
+    request.leaseProvider === PROVIDER && request.leaseId ? [device] : null;
   return {
     provider: PROVIDER,
     leaseLifecycle,
     deviceInventoryProvider,
-    ownsDevice: (device) => device.id === DEVICE.id,
-    getInteractor: (device, runnerContext) =>
-      device.id === DEVICE.id
-        ? createRunnerTransportInteractor(calls, transport, runnerContext)
+    ownsDevice: (candidate) => candidate.id === device.id,
+    getInteractor: (candidate, runnerContext) =>
+      candidate.id === device.id
+        ? createRunnerTransportInteractor(calls, transport, runnerContext, device)
         : undefined,
     ...(options.requestScope
       ? {
-          getAppleRunnerProvider: (device: DeviceInfo) =>
-            device.id === DEVICE.id ? transport : undefined,
+          getAppleRunnerProvider: (candidate: DeviceInfo) =>
+            candidate.id === device.id ? transport : undefined,
         }
       : {}),
     shutdown: async () => undefined,
@@ -247,9 +379,13 @@ function createRunnerTransportInteractor(
   calls: RunnerTransportCalls,
   transport: AppleRunnerProvider,
   runnerContext: RunnerContext | undefined,
+  device: DeviceInfo,
 ): Interactor {
   const runner = runnerContext ?? {};
-  const implementation = applePlugin.createInteractor(DEVICE, runner);
+  const implementation = applePlugin.createInteractor(device, runner, {
+    env: process.env,
+    cwd: process.cwd(),
+  });
   return new Proxy({} as Interactor, {
     get(_target, property) {
       if (property === 'then') return undefined;
@@ -261,7 +397,7 @@ function createRunnerTransportInteractor(
       return (...args: unknown[]) =>
         withAppleRunnerProvider(
           transport,
-          { deviceId: DEVICE.id, requestId: runner.requestId },
+          { deviceId: device.id, requestId: runner.requestId },
           async () => {
             const interactor = await implementation;
             const operation = interactor[property as keyof Interactor];
@@ -311,7 +447,7 @@ function runnerResultFor(command: RunnerCommand): Record<string, unknown> {
   }
 }
 
-function leaseFlags(leaseId?: string): DaemonRequest['flags'] {
+function leaseFlags(leaseId?: string): DaemonWireRequest['flags'] {
   return {
     platform: 'ios',
     tenant: 'team-a',
@@ -321,7 +457,7 @@ function leaseFlags(leaseId?: string): DaemonRequest['flags'] {
   };
 }
 
-function leaseMeta(leaseId?: string): DaemonRequest['meta'] {
+function leaseMeta(leaseId?: string): DaemonWireRequest['meta'] {
   return {
     tenantId: 'team-a',
     runId: 'run-a',

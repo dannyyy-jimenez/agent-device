@@ -3,8 +3,11 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import * as yauzl from 'yauzl';
 import {
+  ARCHIVE_REASONS,
   ArchiveBudget,
   archiveError,
+  createExtractedDirectory,
+  extractedEntryMode,
   normalizeArchiveEntryName,
   reserveArchiveManifest,
   resolveArchiveOutputPath,
@@ -59,7 +62,7 @@ export async function extractZipArchive(options: ZipOptions): Promise<void> {
       }
       const outputPath = resolveArchiveOutputPath(options.outputRoot, expected.name);
       if (expected.kind === 'directory') {
-        await fs.mkdir(outputPath, { recursive: true, mode: expected.mode });
+        await createExtractedDirectory(outputPath, expected.mode);
       } else {
         await fs.mkdir(path.dirname(outputPath), { recursive: true });
         const source = await openEntryStream(zipFile, entry);
@@ -152,23 +155,28 @@ function toManifestEntry(entry: yauzl.Entry): ArchiveManifestEntry {
   assertZipEntryIsReadable(entry);
   const name = normalizeArchiveEntryName(entry.fileName);
   const unixMode = (entry.externalFileAttributes >>> 16) & 0xffff;
-  const directory = isZipDirectory(entry.fileName, unixMode);
-  const fallback = directory ? 0o755 : 0o644;
+  const kind = isZipDirectory(entry.fileName, unixMode) ? 'directory' : 'file';
   return {
     name,
-    kind: directory ? 'directory' : 'file',
-    size: directory ? 0 : entry.uncompressedSize,
-    mode: unixMode & 0o777 || fallback,
+    kind,
+    size: kind === 'directory' ? 0 : entry.uncompressedSize,
+    mode: extractedEntryMode(kind, unixMode === 0 ? undefined : unixMode),
   };
 }
 
 function assertZipEntryIsReadable(entry: yauzl.Entry): void {
   if (entry.isEncrypted()) {
-    throw archiveError('ARCHIVE_UNSAFE_ENTRY', 'Encrypted archive entries are not supported');
+    throw archiveError(
+      ARCHIVE_REASONS.unsafeEntry.reason,
+      'Encrypted archive entries are not supported',
+    );
   }
   const type = (entry.externalFileAttributes >>> 16) & 0o170000;
   if (type !== 0 && type !== 0o040000 && type !== 0o100000) {
-    throw archiveError('ARCHIVE_UNSAFE_ENTRY', 'Archive contains a link or special entry');
+    throw archiveError(
+      ARCHIVE_REASONS.unsafeEntry.reason,
+      'Archive contains a link or special entry',
+    );
   }
 }
 
@@ -177,5 +185,8 @@ function isZipDirectory(fileName: string, unixMode: number): boolean {
 }
 
 function mismatch(): never {
-  throw archiveError('ARCHIVE_MANIFEST_MISMATCH', 'Archive contents changed after inspection');
+  throw archiveError(
+    ARCHIVE_REASONS.manifestMismatch.reason,
+    'Archive contents changed after inspection',
+  );
 }

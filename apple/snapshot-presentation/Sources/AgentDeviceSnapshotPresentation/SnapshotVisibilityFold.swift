@@ -100,7 +100,7 @@ public enum SnapshotVisibilityFold {
   public static func traversalDecision(
     for node: RawAXNode,
     parent: TraversalState,
-    viewport: CGRect,
+    viewport: SnapshotViewport,
     interactiveOnly: Bool,
     hasChildren: Bool,
     policy: Policy
@@ -151,12 +151,17 @@ public enum SnapshotVisibilityFold {
     )
   }
 
+  public struct Result {
+    public let nodes: [SnapshotPresentationNode]
+    public let qualityNotes: [SnapshotQualityNote]
+  }
+
   public static func fold(
     _ nodes: [RawAXNode],
-    viewport: CGRect,
+    viewport: SnapshotViewport,
     interactiveOnly: Bool,
     policy: Policy
-  ) -> [SnapshotPresentationNode] {
+  ) -> Result {
     var hasChildren = [Bool](repeating: false, count: nodes.count)
     for node in nodes {
       if let parentIndex = node.parentIndex, parentIndex >= 0, parentIndex < nodes.count {
@@ -167,6 +172,8 @@ public enum SnapshotVisibilityFold {
     var states = [BranchState?](repeating: nil, count: nodes.count)
     var kept: [SnapshotPresentationNode] = []
     var hints: [Int: (above: Bool, below: Bool)] = [:]
+    var clippedNodeCount = 0
+    var droppedNodeCount = 0
 
     for (offset, node) in nodes.enumerated() {
       let parentState = node.parentIndex.flatMap { states[$0] }
@@ -182,6 +189,14 @@ public enum SnapshotVisibilityFold {
         policy: policy
       )
 
+      if SnapshotGeometry.isPositiveFinite(rect) {
+        if decision.isIncluded && decision.effectiveFrame != rect {
+          clippedNodeCount += 1
+        } else if !decision.isIncluded && !SnapshotGeometry.isPositiveFinite(decision.effectiveFrame) {
+          droppedNodeCount += 1
+        }
+      }
+
       if let hiddenFrame = decision.hiddenContentFrame, let parentAnchor {
         rememberHiddenContentHint(for: hiddenFrame, relativeTo: parentAnchor, hints: &hints)
       }
@@ -191,30 +206,18 @@ public enum SnapshotVisibilityFold {
       if decision.isIncluded {
         let outIndex = kept.count
         let outDepth = keptDepth + 1
+        var projected = node.reindexed(index: outIndex, depth: outDepth, parentIndex: keptIndex)
+        projected.hittable = node.parentIndex == nil
+          ? false
+          : clippedHittability(
+            source: node.hittable,
+            enabled: node.enabled,
+            clippedFrame: decision.effectiveFrame,
+            viewport: viewport
+          )
         kept.append(
           SnapshotPresentationNode(
-            raw: RawAXNode(
-              index: outIndex,
-              type: node.type,
-              label: node.label,
-              identifier: node.identifier,
-              value: node.value,
-              rect: node.rect,
-              enabled: node.enabled,
-              focused: node.focused,
-              selected: node.selected,
-              hittable: node.parentIndex != nil && node.hittable
-                && SnapshotGeometry.isGeometricallyActionable(
-                  enabled: node.enabled,
-                  frame: decision.effectiveFrame,
-                  viewport: viewport
-                ),
-              depth: outDepth,
-              parentIndex: keptIndex,
-              hiddenContentAbove: node.hiddenContentAbove,
-              hiddenContentBelow: node.hiddenContentBelow,
-              actions: node.actions
-            ),
+            raw: projected,
             effectiveRect: SnapshotGeometry.snapshotRect(
               from: decision.effectiveFrame,
               reportedFrame: rect
@@ -236,7 +239,29 @@ public enum SnapshotVisibilityFold {
         keptDepth: keptDepth
       )
     }
-    return applyHiddenContentHints(hints, to: kept)
+    let notes = clippedNodeCount + droppedNodeCount > 0
+      ? [SnapshotQualityNote(clippedNodeCount: clippedNodeCount, droppedNodeCount: droppedNodeCount)]
+      : []
+    return Result(nodes: applyHiddenContentHints(hints, to: kept), qualityNotes: notes)
+  }
+
+  /// The fold's share of the `hittable` policy (#2891). A declared `false` is kept; anything the
+  /// source left undecided is re-decided on the clipped frame: a disabled or degenerate frame —
+  /// including a `visibilityExempt` carrier a scroll anchor clipped to nothing — answers `false`,
+  /// and `nil` stays reserved for the one question the clipped frame cannot answer, containment
+  /// while the capture has no viewport box.
+  private static func clippedHittability(
+    source: Bool?,
+    enabled: Bool,
+    clippedFrame: CGRect,
+    viewport: SnapshotViewport
+  ) -> Bool? {
+    if source == false { return false }
+    return SnapshotGeometry.isGeometricallyActionable(
+      enabled: enabled,
+      frame: clippedFrame,
+      viewport: viewport
+    )
   }
 
 }

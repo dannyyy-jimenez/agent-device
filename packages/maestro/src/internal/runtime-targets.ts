@@ -1,7 +1,8 @@
-import type { Rect, SnapshotNode, SnapshotState } from '@agent-device/kernel/snapshot';
+import type { Rect, SnapshotNode } from '@agent-device/kernel/snapshot';
+import type { SnapshotState } from '@agent-device/contracts/snapshot-model';
 import { createSnapshotVisibility } from '@agent-device/contracts/snapshot';
 import type { MaestroSelector } from './program-ir.ts';
-import type { MaestroPlatform } from './runtime-target-policy.ts';
+import type { MaestroRuntimePlatform } from './runtime-target-policy.ts';
 import {
   matchMaestroCandidatesWithResolver,
   rankMaestroCandidates,
@@ -17,7 +18,7 @@ import { isMaestroNodeVisible } from './snapshot-policy.ts';
 import { hasMaestroRecursiveRelations as hasRecursiveRelations } from './selector-relations.ts';
 import { orderMaestroClickableFirst, resolveMaestroClickability } from './runtime-clickability.ts';
 
-export type MaestroTargetQuery = {
+export type MaestroSnapshotTargetQuery = {
   selector: MaestroSelector;
   allowAtomicSelectorDispatch?: boolean;
 };
@@ -29,6 +30,13 @@ export type MaestroTargetEvidence = {
   candidateCount: number;
   ref?: string;
 };
+
+/** Why a target resolution produced no actionable element, kept distinct from the matched/visible observation outcome. */
+export type MaestroTargetFailureReason =
+  | 'selector-did-not-match'
+  | 'no-visible-match'
+  | 'index-out-of-range'
+  | 'no-usable-geometry';
 
 type MaestroInteractivePresentation = {
   snapshot: SnapshotState;
@@ -44,12 +52,17 @@ export type MaestroTargetResolution =
       dispatchCandidates: number;
       evidence: MaestroTargetEvidence;
     }
-  | { ok: false; message: string; evidence: MaestroTargetEvidence };
+  | {
+      ok: false;
+      message: string;
+      failureReason: MaestroTargetFailureReason;
+      evidence: MaestroTargetEvidence;
+    };
 
 export function resolveMaestroTargetFromSnapshot(
   snapshot: SnapshotState,
-  query: MaestroTargetQuery,
-  platform: MaestroPlatform,
+  query: MaestroSnapshotTargetQuery,
+  platform: MaestroRuntimePlatform,
   options: {
     interactiveBounds?: boolean;
     presentation?: MaestroInteractivePresentation;
@@ -66,6 +79,7 @@ export function resolveMaestroTargetFromSnapshot(
     return {
       ok: false,
       message: 'Maestro childOf parent did not match.',
+      failureReason: 'selector-did-not-match',
       evidence: buildMaestroTargetEvidence(query, candidates.matches, [], undefined),
     };
   }
@@ -84,7 +98,14 @@ export function resolveMaestroTargetFromSnapshot(
   const rect = options.interactiveBounds
     ? (presentedTarget?.rect ?? semanticRect)
     : (semanticRect ?? presentedTarget?.rect);
-  if (!rect) return failedTargetResolution(query, matches, rankedMatches, evidence);
+  if (!rect) {
+    return {
+      ok: false,
+      message: 'Maestro target did not provide usable geometry.',
+      failureReason: 'no-usable-geometry',
+      evidence,
+    };
+  }
 
   return {
     ok: true,
@@ -133,7 +154,7 @@ function createPresentedNodeLookup(presentation: MaestroInteractivePresentation)
 
 function rankPresentedMaestroCandidates(
   snapshot: SnapshotState,
-  query: MaestroTargetQuery,
+  query: MaestroSnapshotTargetQuery,
   presentedNodes: ReturnType<typeof createPresentedNodeLookup>,
 ): MaestroRankedCandidates {
   const clickability = resolveMaestroClickability(snapshot, 'ios');
@@ -159,7 +180,7 @@ function rankPresentedMaestroCandidates(
 }
 
 function failedTargetResolution(
-  query: MaestroTargetQuery,
+  query: MaestroSnapshotTargetQuery,
   matches: SnapshotNode[],
   rankedMatches: SnapshotNode[],
   evidence: MaestroTargetEvidence,
@@ -168,11 +189,35 @@ function failedTargetResolution(
     return {
       ok: false,
       message: `Maestro selector matched ${matches.length} element(s), but none were visible.`,
+      failureReason: 'no-visible-match',
       evidence,
     };
   }
-  const index = query.selector.index === undefined ? '' : ` index ${query.selector.index}`;
-  return { ok: false, message: `Maestro selector did not match${index}.`, evidence };
+  const index = query.selector.index;
+  if (rankedMatches.length > 0) {
+    // Visible matches exist, so the miss comes from applying `index` or from
+    // degenerate candidate geometry rather than from the selector itself.
+    if (index !== undefined && selectMaestroSnapshotNode(rankedMatches, index) === undefined) {
+      return {
+        ok: false,
+        message: `Maestro selector matched ${rankedMatches.length} visible element(s); index ${index} is out of range.`,
+        failureReason: 'index-out-of-range',
+        evidence,
+      };
+    }
+    return {
+      ok: false,
+      message: 'Maestro target did not provide usable geometry.',
+      failureReason: 'no-usable-geometry',
+      evidence,
+    };
+  }
+  return {
+    ok: false,
+    message: 'Maestro selector did not match.',
+    failureReason: 'selector-did-not-match',
+    evidence,
+  };
 }
 
 function countInteractionDispatchCandidates(
@@ -196,7 +241,7 @@ function haveSameTapPoint(left: Rect, right: Rect): boolean {
 }
 
 function buildMaestroTargetEvidence(
-  query: MaestroTargetQuery,
+  query: MaestroSnapshotTargetQuery,
   matches: SnapshotNode[],
   visibleMatches: SnapshotNode[],
   target: SnapshotNode | undefined,

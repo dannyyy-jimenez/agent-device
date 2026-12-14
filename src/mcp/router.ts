@@ -1,4 +1,9 @@
-import { listCommandTools, commandToolExecutor, type ToolResult } from './command-tools.ts';
+import {
+  createCommandToolExecutor,
+  listCommandTools,
+  type CommandToolExecutor,
+  type ToolResult,
+} from './command-tools.ts';
 import type { JsonRpcId, JsonRpcRequestEnvelope } from '@agent-device/kernel/contracts';
 import { AppError } from '@agent-device/kernel/errors';
 import {
@@ -7,7 +12,6 @@ import {
   HELP_TOOL,
   MCP_SERVER_INSTRUCTIONS,
 } from './server-guide.ts';
-import { formatToolErrorText, normalizeToolError } from './tool-error.ts';
 import {
   cacheFields,
   finalizeResult,
@@ -29,7 +33,37 @@ type JsonRpcResponse =
   | { jsonrpc: '2.0'; id: JsonRpcId; result: unknown }
   | { jsonrpc: '2.0'; id: JsonRpcId; error: { code: number; message: string; data?: unknown } };
 
-export async function handleMcpMessage(message: JsonRpcMessage): Promise<JsonRpcResponse | null> {
+type McpMessageContext = { signal?: AbortSignal };
+
+export type McpMessageHandler = (
+  message: JsonRpcMessage,
+  context?: McpMessageContext,
+) => Promise<JsonRpcResponse | null>;
+
+/**
+ * One server's tools and results. Results are text only by default: no tool advertises an
+ * outputSchema and no result carries `structuredContent`, because clients that show the model
+ * `structuredContent` would replace the compact text with JSON. `structured` (`agent-device mcp
+ * --structured`) advertises outputSchemas and returns the `structuredContent` that matches them.
+ */
+export function createMcpMessageHandler(options: { structured: boolean }): McpMessageHandler {
+  const server: McpServer = {
+    structured: options.structured,
+    executor: createCommandToolExecutor(
+      options.structured ? { structuredContent: 'declared' } : {},
+    ),
+  };
+  return async (message, context = {}) => await handleServerMessage(server, message, context);
+}
+
+type McpServer = { structured: boolean; executor: CommandToolExecutor };
+
+/** `signal` aborts a `tools/call` the client cancelled; other methods finish too fast to need it. */
+async function handleServerMessage(
+  server: McpServer,
+  message: JsonRpcMessage,
+  context: McpMessageContext,
+): Promise<JsonRpcResponse | null> {
   if (message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
     return errorResponse(message.id ?? null, -32600, 'Invalid JSON-RPC request.');
   }
@@ -38,7 +72,7 @@ export async function handleMcpMessage(message: JsonRpcMessage): Promise<JsonRpc
 
   try {
     const era = resolveProtocolEra(message.method, message.params);
-    const result = await handleRequest(message.method, message.params, era);
+    const result = await handleRequest(server, message.method, message.params, era, context.signal);
     return successResponse(message.id, finalizeResult(result, era));
   } catch (error) {
     if (error instanceof UnsupportedProtocolVersionError) {
@@ -60,7 +94,13 @@ export async function handleMcpMessage(message: JsonRpcMessage): Promise<JsonRpc
   }
 }
 
-async function handleRequest(method: string, params: unknown, era: ProtocolEra): Promise<unknown> {
+async function handleRequest(
+  server: McpServer,
+  method: string,
+  params: unknown,
+  era: ProtocolEra,
+  signal: AbortSignal | undefined,
+): Promise<unknown> {
   if (isMethodRemovedInEra(method, era)) {
     throw new JsonRpcMethodNotFoundError(
       `${method} was removed in MCP ${MODERN_PROTOCOL_VERSION}.`,
@@ -97,21 +137,25 @@ async function handleRequest(method: string, params: unknown, era: ProtocolEra):
     case 'ping':
       return {};
     case 'tools/list':
-      // Descriptor tools plus the MCP-only guide tool. `listCommandTools()` stays
+      // Descriptor tools plus the MCP-only guide tool. `listCommandTools({ outputSchemas })` stays
       // descriptor-only because the AI SDK surface reuses it; the composition is the
       // router's.
       return {
-        tools: [...listCommandTools(), HELP_TOOL],
+        tools: [...listCommandTools({ outputSchemas: server.structured }), HELP_TOOL],
         ...cacheFields(era, STATIC_RESULT_CACHE_TTL_MS),
       };
     case 'tools/call':
-      return await callTool(params);
+      return await callTool(server.executor, params, signal);
     default:
       throw new JsonRpcMethodNotFoundError(`Unsupported MCP method: ${method}`);
   }
 }
 
-async function callTool(params: unknown): Promise<ToolResult> {
+async function callTool(
+  executor: CommandToolExecutor,
+  params: unknown,
+  signal: AbortSignal | undefined,
+): Promise<ToolResult> {
   const record = asRecord(params);
   const name = stringField(record, 'name');
   try {
@@ -119,17 +163,10 @@ async function callTool(params: unknown): Promise<ToolResult> {
     // Command-level failures are handled (and ref-pinned) by the executor's
     // own catch; this one covers failures outside a resolved command call
     // (unknown tool name, malformed params).
-    return await commandToolExecutor.execute(name, optionalArguments(record.arguments));
+    return await executor.execute(name, optionalArguments(record.arguments), { signal });
   } catch (error) {
-    return textToolResult(formatToolErrorText(normalizeToolError(error)), true);
+    return await executor.errorResult(error);
   }
-}
-
-function textToolResult(text: string, isError = false): ToolResult {
-  return {
-    isError,
-    content: [{ type: 'text', text }],
-  };
 }
 
 function successResponse(id: JsonRpcId, result: unknown): JsonRpcResponse {

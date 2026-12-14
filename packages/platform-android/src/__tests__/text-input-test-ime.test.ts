@@ -1,31 +1,30 @@
 import { afterEach, test, vi } from 'vitest';
 import assert from 'node:assert/strict';
+import type { AppError } from '@agent-device/kernel/errors';
 
-const PACKAGE = 'com.callstack.agentdevice.imehelper';
+import {
+  PACKAGE,
+  CLEAR_ACTION,
+  INPUT_ACTION,
+  androidImeHelperFixtureArtifact,
+  androidInputXml,
+  decodeBroadcastText,
+  dispatchBroadcasts,
+  helperImeInputMethodDump,
+  helperSelected,
+  imeBroadcastAck,
+} from './text-input-test-ime.fixtures.ts';
 
 // Inject a fixture artifact so the tests never read android/ime-helper/dist from disk (which a
 // fresh checkout that hasn't packaged the helper won't have — CI's Coverage job included).
 vi.mock('../ime-helper.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../ime-helper.ts')>();
-  // Lazy: the factory is hoisted above this file's top-level constants.
-  const artifact = () => ({
-    apkPath: '/fixture/helper.apk',
-    manifest: {
-      name: 'android-ime-helper' as const,
-      version: '0.0.0',
-      assetName: 'helper.apk',
-      sha256: 'a'.repeat(64),
-      packageName: PACKAGE,
-      versionCode: 1,
-      serviceComponent: 'com.callstack.agentdevice.imehelper/.TestInputMethodService',
-      broadcastProtocol: 'android-ime-helper-v1' as const,
-    },
-  });
   return {
     ...actual,
-    // Both the bundled resolver and the provider-aware selector answer with this fixture.
-    resolveAndroidImeHelperArtifact: vi.fn(async () => artifact()),
-    selectAndroidImeHelperArtifact: vi.fn(async () => artifact()),
+    // Both the bundled resolver and the provider-aware selector answer with this fixture. The call
+    // is deferred so the factory never runs before the fixture module is evaluated.
+    resolveAndroidImeHelperArtifact: vi.fn(async () => androidImeHelperFixtureArtifact()),
+    selectAndroidImeHelperArtifact: vi.fn(async () => androidImeHelperFixtureArtifact()),
   };
 });
 
@@ -44,9 +43,17 @@ import {
 import { fillAndroid, typeAndroid } from '../text-input.ts';
 import { withAndroidAdbProvider, type AndroidAdbExecutor } from '../adb-executor.ts';
 import {
+  isAndroidTestImeActive,
   resetAndroidTestImeActivationCacheForTests,
+  restoreAndroidTestIme,
   setAndroidTestImeActiveForTests,
 } from '../ime-lifecycle.ts';
+import { fakeImeDeviceAdb, type FakeImeDeviceState } from '../ime-device.fixtures.ts';
+import { getAndroidTestImeOwnership } from '../ime-state.ts';
+import {
+  readAndroidTestImeRecoveryMarkers,
+  writeAndroidTestImeRecoveryMarker,
+} from '../ime-recovery-marker.ts';
 
 afterEach(() => {
   resetAndroidTestImeActivationCacheForTests();
@@ -56,10 +63,13 @@ afterEach(() => {
 
 test('typeAndroid routes non-ASCII text through the test IME broadcast channel when active', async () => {
   setAndroidTestImeActiveForTests(ANDROID_EMULATOR, true);
-  const calls: string[][] = [];
+  const calls: (readonly string[])[] = [];
   await withAndroidAdbProvider(
     async (args) => {
       calls.push(args);
+      if (args[0] === 'shell' && args[1] === 'am' && args[2] === 'broadcast') {
+        return imeBroadcastAck(args, { currentText: '' });
+      }
       return { exitCode: 0, stdout: '', stderr: '' };
     },
     { serial: ANDROID_EMULATOR.id },
@@ -70,17 +80,14 @@ test('typeAndroid routes non-ASCII text through the test IME broadcast channel w
   );
 
   const broadcastCalls = calls.filter((args) => args[0] === 'shell' && args[1] === 'am');
-  assert.ok(broadcastCalls.length > 0, 'expected at least one am broadcast call');
   assert.ok(broadcastCalls.every((args) => args[3] === '-p' && args[4] === PACKAGE));
-  assert.ok(
-    broadcastCalls.some((args) =>
-      args.includes('com.callstack.agentdevice.imehelper.ACTION_INPUT_TEXT_B64'),
-    ),
-  );
-  const textIndex = broadcastCalls[0]?.indexOf('text') ?? -1;
+  const dispatches = dispatchBroadcasts(calls);
+  assert.equal(dispatches.length, 1);
+  assert.ok(dispatches[0]?.includes(INPUT_ACTION));
+  const textIndex = dispatches[0]?.indexOf('text') ?? -1;
   const decoded =
     textIndex >= 0
-      ? Buffer.from(broadcastCalls[0]?.[textIndex + 1] ?? '', 'base64').toString('utf8')
+      ? Buffer.from(dispatches[0]?.[textIndex + 1] ?? '', 'base64').toString('utf8')
       : '';
   assert.equal(decoded, '你好世界 😀');
 
@@ -94,24 +101,17 @@ test('typeAndroid routes non-ASCII text through the test IME broadcast channel w
 test('fillAndroid clears then commits non-ASCII text through the test IME and verifies it', async () => {
   setAndroidTestImeActiveForTests(ANDROID_EMULATOR, true);
   let currentText = '';
-  const calls: string[][] = [];
+  const calls: (readonly string[])[] = [];
+  const state = { currentText };
   const adb: AndroidAdbExecutor = createAndroidSnapshotHelperExecutor({
     exec: async (args) => {
       calls.push(args);
       if (args[0] === 'shell' && args[1] === 'am' && args[2] === 'broadcast') {
-        const action = args[args.indexOf('-a') + 1];
-        if (action === 'com.callstack.agentdevice.imehelper.ACTION_CLEAR_TEXT') {
-          currentText = '';
-        } else if (action === 'com.callstack.agentdevice.imehelper.ACTION_INPUT_TEXT_B64') {
-          const textIndex = args.indexOf('text');
-          const payload = textIndex >= 0 ? args[textIndex + 1] : undefined;
-          currentText += Buffer.from(payload ?? '', 'base64').toString('utf8');
-        }
-        return { exitCode: 0, stdout: '', stderr: '' };
+        return imeBroadcastAck(args, state);
       }
       return { exitCode: 0, stdout: '', stderr: '' };
     },
-    captureXml: () => androidInputXml({ text: currentText }),
+    captureXml: () => androidInputXml({ text: state.currentText }),
   });
 
   await withAndroidAdbProvider(
@@ -121,6 +121,7 @@ test('fillAndroid clears then commits non-ASCII text through the test IME and ve
       await fillAndroid(ANDROID_EMULATOR, 10, 10, 'Café ☕ 🎉 你好');
     },
   );
+  currentText = state.currentText;
 
   assert.equal(currentText, 'Café ☕ 🎉 你好');
   assert.equal(
@@ -140,10 +141,12 @@ test('fillAndroid clears then commits non-ASCII text through the test IME and ve
 // nothing in this process's activation cache — the batch channel is still the right channel there.
 
 test('typeAndroid batches ASCII text when the device is already on the helper IME', async () => {
-  const calls: string[][] = [];
+  const calls: (readonly string[])[] = [];
   await withAndroidAdbProvider(
     async (args) => {
       calls.push(args);
+      if (args[1] === 'am' && args[2] === 'broadcast')
+        return imeBroadcastAck(args, { currentText: '' });
       return {
         exitCode: 0,
         stdout: args.join(' ') === 'shell dumpsys input_method' ? helperImeInputMethodDump() : '',
@@ -156,7 +159,7 @@ test('typeAndroid batches ASCII text when the device is already on the helper IM
     },
   );
 
-  const broadcasts = calls.filter((args) => args[1] === 'am' && args[2] === 'broadcast');
+  const broadcasts = dispatchBroadcasts(calls);
   assert.equal(broadcasts.length, 1, 'the whole string should land in one broadcast');
   assert.deepEqual(broadcasts[0]?.slice(3, 5), ['-p', PACKAGE]);
   const textIndex = broadcasts[0]?.indexOf('text') ?? -1;
@@ -172,20 +175,13 @@ test('typeAndroid batches ASCII text when the device is already on the helper IM
 });
 
 test('fillAndroid batches ASCII text when the device is already on the helper IME', async () => {
-  let currentText = 'stale value';
-  const calls: string[][] = [];
+  const state = { currentText: 'stale value' };
+  const calls: (readonly string[])[] = [];
   const adb: AndroidAdbExecutor = createAndroidSnapshotHelperExecutor({
     exec: async (args) => {
       calls.push(args);
       if (args[1] === 'am' && args[2] === 'broadcast') {
-        const action = args[args.indexOf('-a') + 1];
-        if (action === 'com.callstack.agentdevice.imehelper.ACTION_CLEAR_TEXT') {
-          currentText = '';
-        } else if (action === 'com.callstack.agentdevice.imehelper.ACTION_INPUT_TEXT_B64') {
-          const textIndex = args.indexOf('text');
-          currentText += Buffer.from(args[textIndex + 1] ?? '', 'base64').toString('utf8');
-        }
-        return { exitCode: 0, stdout: '', stderr: '' };
+        return imeBroadcastAck(args, state);
       }
       return {
         exitCode: 0,
@@ -193,7 +189,7 @@ test('fillAndroid batches ASCII text when the device is already on the helper IM
         stderr: '',
       };
     },
-    captureXml: () => androidInputXml({ text: currentText }),
+    captureXml: () => androidInputXml({ text: state.currentText }),
   });
 
   await withAndroidAdbProvider(
@@ -204,7 +200,7 @@ test('fillAndroid batches ASCII text when the device is already on the helper IM
     },
   );
 
-  assert.equal(currentText, 'filed the expense');
+  assert.equal(state.currentText, 'filed the expense');
   assert.equal(
     calls.filter((args) => args[1] === 'input' && args[2] === 'text').length,
     0,
@@ -222,30 +218,71 @@ test('fillAndroid batches ASCII text when the device is already on the helper IM
   );
 });
 
+test('the helper declares the per-broadcast bound that the host chunks under', async () => {
+  const java = await fs.readFile(
+    new URL(
+      '../../../../android/ime-helper/src/main/java/com/callstack/agentdevice/imehelper/TestInputMethodService.java',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  assert.match(java, /MAX_BASE64_LENGTH = 64_000;/);
+  assert.match(java, /MAX_TEXT_BYTES = MAX_BASE64_LENGTH \/ 4 \* 3;/);
+});
+
+// One broadcast carries at most 48,000 UTF-8 bytes. A longer replacement goes out as ordered
+// chunks under that bound, so it is committed whole instead of being refused or cut.
+test.each([
+  { label: 'one UTF-16 unit over one broadcast', text: 'a'.repeat(48_001) },
+  { label: 'multi-byte text over one broadcast', text: '€'.repeat(21_334) },
+])('fillAndroid commits a replacement $label in ordered chunks', async ({ text }) => {
+  setAndroidTestImeActiveForTests(ANDROID_EMULATOR, true);
+  const state = { currentText: 'stale value' };
+  const payloadBytes: number[] = [];
+  const adb: AndroidAdbExecutor = createAndroidSnapshotHelperExecutor({
+    exec: async (args) => {
+      if (args[1] === 'settings' && args[2] === 'get') return helperSelected(args);
+      if (args[1] === 'am' && args[2] === 'broadcast') {
+        if (args[args.indexOf('-a') + 1] === INPUT_ACTION) {
+          payloadBytes.push(Buffer.byteLength(decodeBroadcastText(args), 'utf8'));
+        }
+        return imeBroadcastAck(args, state);
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+    captureXml: () => androidInputXml({ text: state.currentText }),
+  });
+
+  await withAndroidAdbProvider(
+    { exec: adb, snapshotHelperArtifact: ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT },
+    { serial: ANDROID_EMULATOR.id },
+    async () => await fillAndroid(ANDROID_EMULATOR, 10, 10, text),
+  );
+
+  assert.equal(state.currentText, text);
+  assert.equal(payloadBytes.length, 2);
+  assert.ok(payloadBytes.every((bytes) => bytes <= 48_000));
+});
+
 test('fillAndroid re-focuses the target when the first helper attempt fails verification', async () => {
   setAndroidTestImeActiveForTests(ANDROID_EMULATOR, true);
-  let currentText = 'stale value';
+  const state = { currentText: 'stale value' };
   let commits = 0;
-  const calls: string[][] = [];
+  const calls: (readonly string[])[] = [];
   const adb: AndroidAdbExecutor = createAndroidSnapshotHelperExecutor({
     exec: async (args) => {
       calls.push(args);
+      if (args[1] === 'settings' && args[2] === 'get') return helperSelected(args);
       if (args[1] === 'am' && args[2] === 'broadcast') {
-        const action = args[args.indexOf('-a') + 1];
-        if (action === 'com.callstack.agentdevice.imehelper.ACTION_CLEAR_TEXT') {
-          currentText = '';
-        } else if (action === 'com.callstack.agentdevice.imehelper.ACTION_INPUT_TEXT_B64') {
-          commits += 1;
-          currentText += decodeBroadcastText(args);
-        }
-        return { exitCode: 0, stdout: '', stderr: '' };
+        if (args[args.indexOf('-a') + 1] === INPUT_ACTION) commits += 1;
+        return imeBroadcastAck(args, state);
       }
       return { exitCode: 0, stdout: '', stderr: '' };
     },
     // The first commit never lands in the tree — the not-yet-bound InputConnection case the helper
     // retry exists for — so every verification sample keeps showing the stale value until the
     // second attempt's commit.
-    captureXml: () => androidInputXml({ text: commits >= 2 ? currentText : 'stale value' }),
+    captureXml: () => androidInputXml({ text: commits >= 2 ? state.currentText : 'stale value' }),
   });
 
   await withAndroidAdbProvider(
@@ -256,7 +293,12 @@ test('fillAndroid re-focuses the target when the first helper attempt fails veri
     },
   );
 
-  assert.equal(currentText, 'filed the expense');
+  assert.equal(state.currentText, 'filed the expense');
+  assert.deepEqual(
+    calls.filter((args) => args[1] === 'ime').map((args) => args[2]),
+    ['disable', 'enable', 'set'],
+    'a commit that left the field on its old value may have gone to a stale session',
+  );
   assert.equal(
     calls.filter((args) => args[1] === 'input' && args[2] === 'tap').length,
     2,
@@ -270,15 +312,249 @@ test('fillAndroid re-focuses the target when the first helper attempt fails veri
   );
 });
 
+test('fillAndroid rebinds once when the first clear has no input connection', async () => {
+  setAndroidTestImeActiveForTests(ANDROID_EMULATOR, true);
+  const state = { currentText: 'old value' };
+  const calls: (readonly string[])[] = [];
+  let rebound = false;
+  const adb = createAndroidSnapshotHelperExecutor({
+    exec: async (args) => {
+      calls.push(args);
+      if (args[1] === 'settings' && args[2] === 'get') return helperSelected(args);
+      if (args[1] === 'ime' && args[2] === 'set') rebound = true;
+      if (args[1] === 'am' && args[2] === 'broadcast') {
+        if (args.includes(CLEAR_ACTION) && !rebound) {
+          return { exitCode: 0, stdout: 'Broadcast completed: result=3\n', stderr: '' };
+        }
+        return imeBroadcastAck(args, state);
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+    captureXml: () => androidInputXml({ text: state.currentText }),
+  });
+  await withAndroidAdbProvider(
+    { exec: adb, snapshotHelperArtifact: ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT },
+    { serial: ANDROID_EMULATOR.id },
+    async () => await fillAndroid(ANDROID_EMULATOR, 10, 10, 'new value'),
+  );
+  assert.equal(state.currentText, 'new value');
+  assert.deepEqual(
+    calls.filter((args) => args[1] === 'ime').map((args) => args[2]),
+    ['disable', 'enable', 'set'],
+  );
+  assert.equal(calls.filter((args) => args[1] === 'input' && args[2] === 'tap').length, 2);
+  assert.equal(calls.filter((args) => args.includes(CLEAR_ACTION)).length, 2);
+  assert.equal(calls.filter((args) => args.includes(INPUT_ACTION)).length, 1);
+});
+
+test.each([true, false])(
+  'fillAndroid requires a matching readback after clear refusal (match=%s)',
+  async (matches) => {
+    setAndroidTestImeActiveForTests(ANDROID_EMULATOR, true);
+    const state = { currentText: 'existing value' };
+    const requested = matches ? state.currentText : 'replacement';
+    const calls: (readonly string[])[] = [];
+    const adb = createAndroidSnapshotHelperExecutor({
+      exec: async (args) => {
+        calls.push(args);
+        if (args[1] === 'settings' && args[2] === 'get') return helperSelected(args);
+        if (args[1] === 'am' && args[2] === 'broadcast') {
+          if (args.includes(CLEAR_ACTION)) {
+            return {
+              exitCode: 0,
+              stdout: 'Broadcast completed: result=2, data="utf16=0"\n',
+              stderr: '',
+            };
+          }
+          return imeBroadcastAck(args, state);
+        }
+        return { exitCode: 0, stdout: '', stderr: '' };
+      },
+      captureXml: () => androidInputXml({ text: state.currentText }),
+    });
+    const fill = withAndroidAdbProvider(
+      { exec: adb, snapshotHelperArtifact: ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT },
+      { serial: ANDROID_EMULATOR.id },
+      async () => await fillAndroid(ANDROID_EMULATOR, 10, 10, requested),
+    );
+    if (matches) {
+      assert.equal(await fill, undefined);
+    } else {
+      await assert.rejects(fill, (error: AppError) => {
+        assert.equal(error.details?.dispatchKind, 'commit-returned-false');
+        return true;
+      });
+    }
+    assert.equal(calls.filter((args) => args.includes(CLEAR_ACTION)).length, matches ? 1 : 2);
+    assert.equal(state.currentText, 'existing value');
+    assert.equal(calls.filter((args) => args.includes(INPUT_ACTION)).length, 0);
+  },
+);
+
+test.for([
+  { hintShowing: true, resultCode: 1 },
+  { hintShowing: false, resultCode: 1 },
+  { hintShowing: false, resultCode: 2 },
+])(
+  'fillAndroid rebinds after a dropped commit ($hintShowing, code $resultCode)',
+  async ({ hintShowing, resultCode }) => {
+    setAndroidTestImeActiveForTests(ANDROID_EMULATOR, true);
+    let rebound = false;
+    const state = { currentText: 'old name' };
+    const calls: (readonly string[])[] = [];
+    const adb: AndroidAdbExecutor = createAndroidSnapshotHelperExecutor({
+      exec: async (args) => {
+        calls.push(args);
+        if (args[1] === 'settings' && args[2] === 'get') return helperSelected(args);
+        if (args[1] === 'ime' && args[2] === 'set') rebound = true;
+        if (args[1] === 'am' && args[2] === 'broadcast') {
+          const action = args[args.indexOf('-a') + 1];
+          // The clear lands, then the session goes stale and drops the commit until the rebind.
+          if (action === INPUT_ACTION && !rebound) {
+            const text = decodeBroadcastText(args);
+            return {
+              exitCode: 0,
+              stdout: `Broadcast completed: result=${resultCode}, data="utf16=${text.length}"\n`,
+              stderr: '',
+            };
+          }
+          return imeBroadcastAck(args, state);
+        }
+        return { exitCode: 0, stdout: '', stderr: '' };
+      },
+      captureXml: () =>
+        state.currentText
+          ? androidInputXml({ text: state.currentText })
+          : hintShowing
+            ? `<?xml version="1.0" encoding="UTF-8"?><hierarchy><node package="com.example" class="android.widget.EditText" text="e.g. Jane" hint="e.g. Jane" hint-showing="true" focused="true" bounds="[0,0][200,100]"/></hierarchy>`
+            : androidInputXml({ text: '' }),
+    });
+
+    const result = await withAndroidAdbProvider(
+      { exec: adb, snapshotHelperArtifact: ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT },
+      { serial: ANDROID_EMULATOR.id },
+      async () => await fillAndroid(ANDROID_EMULATOR, 10, 10, 'Jane'),
+    );
+
+    assert.equal(result, undefined, 'a verified fill, not unconfirmed evidence');
+    assert.equal(state.currentText, 'Jane');
+    assert.equal(calls.filter((args) => args.includes(INPUT_ACTION)).length, 2);
+    assert.deepEqual(
+      calls.filter((args) => args[1] === 'ime').map((args) => args[2]),
+      ['disable', 'enable', 'set'],
+    );
+    const commands = calls.map((args) => `${args[1]} ${args[2]}`);
+    assert.ok(commands.lastIndexOf('ime set') < commands.lastIndexOf('input tap'));
+  },
+);
+
+test('fillAndroid stops on an unconfirmed rebind and leaves the helper for close-time restore', async () => {
+  const stateDir = await mkdtempForTest('agent-device-ime-rebind-');
+  setAndroidTestImeActiveForTests(ANDROID_EMULATOR, true, stateDir);
+  await writeAndroidTestImeRecoveryMarker(stateDir, ANDROID_EMULATOR.id);
+  const device: FakeImeDeviceState = {
+    settings: new Map([
+      ['default_input_method', 'com.callstack.agentdevice.imehelper/.TestInputMethodService'],
+      ['agent_device_ime_helper_previous_ime', 'com.samsung/.Keyboard'],
+    ]),
+    // `settings get` timing out under load: the rebind cannot read back which IME is selected.
+    inputMethodReadFails: true,
+  };
+  const deviceAdb = fakeImeDeviceAdb(device);
+  let commits = 0;
+  const adb: AndroidAdbExecutor = createAndroidSnapshotHelperExecutor({
+    exec: async (args) => {
+      if (args[1] === 'settings' || args[1] === 'ime') return await deviceAdb(args);
+      if (args[1] === 'am' && args[2] === 'broadcast') {
+        if (args.includes(INPUT_ACTION)) commits += 1;
+        return imeBroadcastAck(args, { currentText: '' });
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+    captureXml: () =>
+      `<?xml version="1.0" encoding="UTF-8"?><hierarchy><node package="com.example" class="android.widget.EditText" text="e.g. Jane" hint="e.g. Jane" hint-showing="true" focused="true" bounds="[0,0][200,100]"/></hierarchy>`,
+  });
+
+  await withAndroidAdbProvider(
+    { exec: adb, snapshotHelperArtifact: ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT },
+    { serial: ANDROID_EMULATOR.id },
+    async () => {
+      await assert.rejects(fillAndroid(ANDROID_EMULATOR, 10, 10, 'Jane'), (error: AppError) => {
+        assert.equal(error.code, 'COMMAND_FAILED');
+        assert.equal(error.details?.reason, 'android_test_ime_rebind_unconfirmed');
+        assert.equal(error.details?.rebindCause, 'read-failed');
+        return true;
+      });
+    },
+  );
+
+  assert.equal(commits, 1, 'no commit goes to an IME the rebind could not confirm');
+  assert.equal(isAndroidTestImeActive(ANDROID_EMULATOR), true, 'ownership stays with restore');
+  assert.equal(
+    device.settings.get('agent_device_ime_helper_previous_ime'),
+    'com.samsung/.Keyboard',
+    'the rebind leaves the durable restore record alone',
+  );
+
+  device.inputMethodReadFails = false;
+  const restored = await withAndroidAdbProvider(
+    { exec: adb, snapshotHelperArtifact: ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT },
+    { serial: ANDROID_EMULATOR.id },
+    async () => await restoreAndroidTestIme(ANDROID_EMULATOR, { stateDir }),
+  );
+
+  assert.equal(restored.reason, 'ok');
+  assert.equal(device.settings.get('default_input_method'), 'com.samsung/.Keyboard');
+  assert.deepEqual(await readAndroidTestImeRecoveryMarkers(stateDir), []);
+});
+
+test('typeAndroid never broadcasts into a helper whose rebind went unconfirmed', async () => {
+  setAndroidTestImeActiveForTests(ANDROID_EMULATOR, true);
+  const ownership = getAndroidTestImeOwnership(ANDROID_EMULATOR);
+  assert.ok(ownership);
+  ownership.rebindUnconfirmed = true;
+  const device: FakeImeDeviceState = {
+    settings: new Map([['default_input_method', 'com.android.inputmethod.latin/.LatinIME']]),
+    imeSetFails: true,
+  };
+  const deviceAdb = fakeImeDeviceAdb(device);
+  const broadcasts: (readonly string[])[] = [];
+
+  await withAndroidAdbProvider(
+    async (args) => {
+      if (args[1] === 'am') {
+        broadcasts.push(args);
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }
+      return await deviceAdb(args);
+    },
+    { serial: ANDROID_EMULATOR.id },
+    async () => {
+      await assert.rejects(
+        typeAndroid(ANDROID_EMULATOR, 'Jane'),
+        (error: { code?: string; details?: { reason?: string } }) =>
+          error.code === 'COMMAND_FAILED' &&
+          error.details?.reason === 'android_test_ime_rebind_unconfirmed',
+      );
+    },
+  );
+
+  assert.deepEqual(broadcasts, []);
+  assert.equal(device.settings.get('agent_device_ime_helper_rebind_displaced'), '1');
+});
+
 // Unicode is only beyond the *shell* path. Refusing it before reading which IME is active denied
 // the broadcast channel to exactly the devices that could serve it: helper active, cache empty.
 
 test('typeAndroid broadcasts Unicode text when the helper IME is active with an empty cache', async () => {
-  const calls: string[][] = [];
+  const calls: (readonly string[])[] = [];
   const diagnostics = await captureTextInjectionDiagnostics(async () => {
     await withAndroidAdbProvider(
       async (args) => {
         calls.push(args);
+        if (args[1] === 'am' && args[2] === 'broadcast') {
+          return imeBroadcastAck(args, { currentText: '' });
+        }
         return {
           exitCode: 0,
           stdout: args.join(' ') === 'shell dumpsys input_method' ? helperImeInputMethodDump() : '',
@@ -292,7 +568,7 @@ test('typeAndroid broadcasts Unicode text when the helper IME is active with an 
     );
   });
 
-  const broadcasts = calls.filter((args) => args[1] === 'am' && args[2] === 'broadcast');
+  const broadcasts = dispatchBroadcasts(calls);
   assert.equal(broadcasts.length, 1, 'the whole Unicode string should land in one broadcast');
   assert.deepEqual(broadcasts[0]?.slice(3, 5), ['-p', PACKAGE]);
   assert.equal(decodeBroadcastText(broadcasts[0]), '你好世界 😀');
@@ -305,19 +581,13 @@ test('typeAndroid broadcasts Unicode text when the helper IME is active with an 
 });
 
 test('fillAndroid broadcasts Unicode text when the helper IME is active with an empty cache', async () => {
-  let currentText = 'stale value';
-  const calls: string[][] = [];
+  const state = { currentText: 'stale value' };
+  const calls: (readonly string[])[] = [];
   const adb: AndroidAdbExecutor = createAndroidSnapshotHelperExecutor({
     exec: async (args) => {
       calls.push(args);
       if (args[1] === 'am' && args[2] === 'broadcast') {
-        const action = args[args.indexOf('-a') + 1];
-        if (action === 'com.callstack.agentdevice.imehelper.ACTION_CLEAR_TEXT') {
-          currentText = '';
-        } else if (action === 'com.callstack.agentdevice.imehelper.ACTION_INPUT_TEXT_B64') {
-          currentText += decodeBroadcastText(args);
-        }
-        return { exitCode: 0, stdout: '', stderr: '' };
+        return imeBroadcastAck(args, state);
       }
       return {
         exitCode: 0,
@@ -325,7 +595,7 @@ test('fillAndroid broadcasts Unicode text when the helper IME is active with an 
         stderr: '',
       };
     },
-    captureXml: () => androidInputXml({ text: currentText }),
+    captureXml: () => androidInputXml({ text: state.currentText }),
   });
 
   const diagnostics = await captureTextInjectionDiagnostics(async () => {
@@ -338,7 +608,7 @@ test('fillAndroid broadcasts Unicode text when the helper IME is active with an 
     );
   });
 
-  assert.equal(currentText, 'Café ☕ 🎉 你好');
+  assert.equal(state.currentText, 'Café ☕ 🎉 你好');
   assert.equal(
     calls.filter((args) => args[1] === 'input' && args[2] === 'text').length,
     0,
@@ -348,7 +618,7 @@ test('fillAndroid broadcasts Unicode text when the helper IME is active with an 
 });
 
 test('a third-party active IME keeps ASCII text on the chunked shell path', async () => {
-  const calls: string[][] = [];
+  const calls: (readonly string[])[] = [];
   await withAndroidAdbProvider(
     async (args) => {
       calls.push(args);
@@ -377,6 +647,174 @@ test('a third-party active IME keeps ASCII text on the chunked shell path', asyn
   assert.equal(calls.filter((args) => args[1] === 'input' && args[2] === 'text').length, 3);
 });
 
+test('typeAndroid splits oversized text into code-point-safe acked chunks instead of truncating', async () => {
+  setAndroidTestImeActiveForTests(ANDROID_EMULATOR, true);
+  const state = { currentText: '' };
+  const calls: (readonly string[])[] = [];
+  await withAndroidAdbProvider(
+    async (args) => {
+      calls.push(args);
+      if (args[0] === 'shell' && args[1] === 'am' && args[2] === 'broadcast') {
+        return imeBroadcastAck(args, state);
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+    { serial: ANDROID_EMULATOR.id },
+    async () => {
+      // 50_000 ASCII chars exceed the helper's declared 48_000-byte per-broadcast bound.
+      await typeAndroid(ANDROID_EMULATOR, 'q'.repeat(50_000) + '😀');
+    },
+  );
+
+  const dispatches = dispatchBroadcasts(calls);
+  assert.equal(
+    dispatches.length,
+    2,
+    'oversized text is dispatched as ordered chunks, not truncated',
+  );
+  const chunkLengths = dispatches.map((args) =>
+    Buffer.byteLength(decodeBroadcastText(args), 'utf8'),
+  );
+  assert.deepEqual(
+    chunkLengths,
+    [48_000, 2_004],
+    'first chunk fills the byte bound; the emoji stays whole',
+  );
+  assert.equal(state.currentText, 'q'.repeat(50_000) + '😀');
+});
+
+test('typeAndroid reports a partial dispatch truthfully when a later chunk is rejected', async () => {
+  setAndroidTestImeActiveForTests(ANDROID_EMULATOR, true);
+  const state = { currentText: '' };
+  let dispatches = 0;
+  await withAndroidAdbProvider(
+    async (args) => {
+      if (args[0] === 'shell' && args[1] === 'am' && args[2] === 'broadcast') {
+        const action = args[args.indexOf('-a') + 1];
+        if (action === INPUT_ACTION) {
+          dispatches += 1;
+          // The second chunk's editor reports no input connection.
+          if (dispatches === 2) {
+            return {
+              exitCode: 0,
+              stdout: 'Broadcast completed: result=3, data="no-input-connection"\n',
+              stderr: '',
+            };
+          }
+          return imeBroadcastAck(args, state);
+        }
+        return imeBroadcastAck(args, state);
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+    { serial: ANDROID_EMULATOR.id },
+    async () => {
+      await assert.rejects(typeAndroid(ANDROID_EMULATOR, 'q'.repeat(50_000)), (error: AppError) => {
+        assert.equal(error.code, 'COMMAND_FAILED');
+        assert.equal(error.details?.reason, 'android_ime_helper_dispatch_rejected');
+        assert.equal(error.details?.dispatchKind, 'no-input-connection');
+        assert.equal(
+          error.details?.dispatchedSteps,
+          1,
+          'partial-dispatch evidence: the first chunk was already dispatched',
+        );
+        return true;
+      });
+    },
+  );
+  assert.equal(dispatches, 2, 'the series stopped at the rejected chunk');
+  assert.equal(state.currentText, 'q'.repeat(48_000), 'only the first chunk landed');
+});
+
+test('typeAndroid refuses to report success when the running helper never acknowledges', async () => {
+  setAndroidTestImeActiveForTests(ANDROID_EMULATOR, true);
+  const calls: (readonly string[])[] = [];
+  await withAndroidAdbProvider(
+    async (args) => {
+      calls.push(args);
+      // A pre-ack (v1) helper or a dead receiver: result=0 for everything.
+      if (args[0] === 'shell' && args[1] === 'am' && args[2] === 'broadcast') {
+        return { exitCode: 0, stdout: 'Broadcast completed: result=0\n', stderr: '' };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+    { serial: ANDROID_EMULATOR.id },
+    async () => {
+      await assert.rejects(
+        typeAndroid(ANDROID_EMULATOR, 'hello'),
+        (error: AppError) =>
+          error.code === 'COMMAND_FAILED' && error.details?.reason === 'android_ime_helper_no_ack',
+      );
+    },
+  );
+  assert.equal(
+    calls.filter((args) => args.includes(INPUT_ACTION)).length,
+    1,
+    'the unacknowledged broadcast is never retried',
+  );
+});
+
+test('typeAndroid fails with no-input-connection when the helper finds no focused editor', async () => {
+  setAndroidTestImeActiveForTests(ANDROID_EMULATOR, true);
+  const calls: (readonly string[])[] = [];
+  await withAndroidAdbProvider(
+    async (args) => {
+      calls.push(args);
+      if (args[0] === 'shell' && args[1] === 'am' && args[2] === 'broadcast') {
+        return {
+          exitCode: 0,
+          stdout: 'Broadcast completed: result=3, data="no-input-connection"\n',
+          stderr: '',
+        };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+    { serial: ANDROID_EMULATOR.id },
+    async () => {
+      await assert.rejects(typeAndroid(ANDROID_EMULATOR, 'hello'), (error: AppError) => {
+        assert.equal(error.code, 'COMMAND_FAILED');
+        assert.equal(error.details?.reason, 'android_ime_helper_dispatch_rejected');
+        assert.equal(error.details?.dispatchKind, 'no-input-connection');
+        return true;
+      });
+    },
+  );
+  assert.equal(
+    calls.filter((args) => args.includes(INPUT_ACTION)).length,
+    1,
+    'type does not retry into a missing editor',
+  );
+});
+
+test('typeAndroid sends KEYCODE_DEL keyevents instead of broadcasting backspaces through the test IME', async () => {
+  setAndroidTestImeActiveForTests(ANDROID_EMULATOR, true);
+  const calls: (readonly string[])[] = [];
+  await withAndroidAdbProvider(
+    async (args) => {
+      calls.push(args);
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+    { serial: ANDROID_EMULATOR.id },
+    async () => {
+      await typeAndroid(ANDROID_EMULATOR, '\b\b\b');
+    },
+  );
+
+  assert.equal(calls.filter((args) => args[1] === 'am' && args[2] === 'broadcast').length, 0);
+  const delCalls = calls.filter(
+    (args) => args[0] === 'shell' && args[1] === 'input' && args[2] === 'keyevent',
+  );
+  assert.equal(delCalls.length, 1);
+  assert.deepEqual(delCalls[0], [
+    'shell',
+    'input',
+    'keyevent',
+    'KEYCODE_DEL',
+    'KEYCODE_DEL',
+    'KEYCODE_DEL',
+  ]);
+});
+
 /** The `android_text_injection` events a run emitted, in order, as `{action, backend}` pairs. */
 async function captureTextInjectionDiagnostics(
   run: () => Promise<void>,
@@ -397,24 +835,4 @@ async function captureTextInjectionDiagnostics(
   } finally {
     process.env.HOME = previousHome;
   }
-}
-
-function decodeBroadcastText(args: string[] | undefined): string {
-  const textIndex = args?.indexOf('text') ?? -1;
-  if (!args || textIndex < 0) return '';
-  return Buffer.from(args[textIndex + 1] ?? '', 'base64').toString('utf8');
-}
-
-function helperImeInputMethodDump(): string {
-  return [
-    'mInputShown=true',
-    `mCurMethodId=${PACKAGE}/.TestInputMethodService`,
-    'packageName=com.example.shop',
-    'resourceId=com.example.shop:id/search',
-    'inputType=0x1',
-  ].join('\n');
-}
-
-function androidInputXml(options: { text: string }): string {
-  return `<?xml version="1.0" encoding="UTF-8"?><hierarchy><node package="com.example" class="android.widget.EditText" text="${options.text}" focused="true" bounds="[0,0][200,100]"/></hierarchy>`;
 }

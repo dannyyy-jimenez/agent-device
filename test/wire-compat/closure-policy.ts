@@ -35,23 +35,27 @@ const WIRE_EXTERNAL_MODULES: Readonly<Record<string, string>> = {
  * cannot change what a skewed peer parses.
  */
 export const WIRE_CLOSURE_WAIVERS: Readonly<Record<string, string>> = {
+  'packages/kernel/src/source-value.ts#HostEnvironment':
+    "The client process's own environment and working directory, read to resolve local paths. It never crosses the wire; only the paths it helps resolve do, and those are digested through the declarations that use them.",
   'packages/kernel/src/errors.ts#AppError':
     'The local error CLASS. Only its projection onto the wire is contractual, and that projection is DaemonError, which is listed.',
   'packages/kernel/src/errors.ts#AppErrorCode':
     'Error-code vocabulary is carried as a plain string in DaemonError.code; adding a code cannot change the envelope a peer parses.',
   'packages/kernel/src/errors.ts#AppErrorDetails':
     'Local detail bag behind AppError; the wire form is DaemonError.details, typed as Record<string, unknown> and listed.',
-  'src/daemon-client/daemon-client-metadata.ts#DaemonInfo':
+  'packages/daemon-client/src/daemon-client-request.ts#DaemonDispatch':
+    'Client-local admission callback. It can allow or refuse an HTTP handoff without changing any request or response fields.',
+  'packages/daemon-client/src/daemon-client-metadata.ts#DaemonInfo':
     'Client-side record of where a daemon is listening (pid, ports, state dir). Never serialized into a request or response.',
-  'src/daemon/daemon-request.ts#DaemonRequest':
+  'packages/daemon/src/core/daemon-request.ts#DaemonRequest':
     'Server-side narrowing of the listed kernel DaemonRequest; the declaration that fixes the shape is packages/kernel/src/contracts.ts#DaemonRequest.',
-  'src/daemon/daemon-request.ts#DaemonResponse':
-    'Re-export alias of the listed kernel DaemonResponse; the shape is fixed by packages/kernel/src/contracts.ts#DaemonResponse.',
-  'src/daemon/daemon-request.ts#DaemonArtifact':
-    'Re-export alias of the listed kernel DaemonArtifact; the shape is fixed by packages/kernel/src/contracts.ts#DaemonArtifact.',
-  'src/remote/upload-stream.ts#UploadStreamProgressOptions':
+  'packages/contracts/src/daemon-wire-request.ts#DaemonWireRequest':
+    'Client-side narrowing of the listed kernel DaemonRequest (token and session required, flags typed as CommandFlags); the declaration that fixes the shape is packages/kernel/src/contracts.ts#DaemonRequest.',
+  'packages/remote/src/script-version-publisher.ts#PublishOutcome':
+    "The CLIENT'S OWN result of one publish attempt: the published path, or a failure plus the local error object behind it. Neither half crosses the wire as this shape: both are transformations into client-local output, the path into the listed `data.savedScript` string, and a failure into the listed packages/kernel/src/contracts.ts#ScriptDeliveryFailure. The `error` member is a local unknown thrown value that never reaches the peer.",
+  'packages/remote/src/upload-stream.ts#UploadStreamProgressOptions':
     'Byte-progress callback options for local upload rendering. The bytes counted are digested through the request/response declarations; these options never cross the wire.',
-  'src/remote/upload-progress.ts#UploadProgressSink':
+  'packages/remote/src/upload-progress.ts#UploadProgressSink':
     'A callback for client-local upload progress rendering. Its events never leave the client, unlike the daemon progress stream, whose envelope and events are listed.',
   'packages/contracts/src/request-progress.ts#RequestProgressSink':
     'A callback type (event) => void. The event it receives is RequestProgressEvent, which is listed; the sink itself never crosses the wire.',
@@ -73,10 +77,10 @@ export const WIRE_CLOSURE_WAIVERS: Readonly<Record<string, string>> = {
   // If a flag ever becomes a typed field on DaemonRequest, that changes
   // DaemonRequest's own digest, and the right fix is to list the type here
   // rather than widen this waiver.
-  'packages/contracts/src/client-request.ts#InternalRequestOptions':
+  'packages/contracts/src/request-envelope.ts#InternalRequestOptions':
     'CLI-side option projection; reaches the peer inside DaemonRequest.input/flags (Record<string, unknown>, both listed), and ADR 0006 calls new flags additive.',
   'packages/contracts/src/command-flags.ts#CommandFlags':
-    'CLI-side flag vocabulary; reaches the peer inside DaemonRequest.flags (Record<string, unknown>, listed), and ADR 0006 calls new flags additive.',
+    'CLI-side flag vocabulary; reaches the peer inside DaemonRequest.flags (Record<string, unknown>, listed), and ADR 0006 calls new flags additive. Removing a flag is covered too: flags travel as an untyped record, so an older peer ignores or rejects an unknown key.',
 };
 
 export function isExternalWireSpecifier(specifier: string): boolean {

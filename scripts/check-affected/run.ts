@@ -8,17 +8,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { runCmdStreaming, runCmdSync } from '@agent-device/host-kit/command';
+import { runCmdSync } from '@agent-device/host-kit/command';
 import {
   checkLockfileInstallSync,
   STALE_NODE_MODULES_MESSAGE,
   type LockfileInstallSyncResult,
 } from './lockfile-install-sync.ts';
+import { runValidation, type ValidationContext } from './execution.ts';
+import { packageEntrySources } from '../build-entries.ts';
 import { parseScriptArgs } from '../lib/cli-args.ts';
 import { runEntrypoint } from '../lib/cli-entrypoint.ts';
 import {
   assertCatalogComplete,
   CHECK_CATALOG,
+  fullCheckPlan,
   getCheckSpec,
   resolveCommand,
   type CheckSpec,
@@ -34,11 +37,19 @@ function ciJobsByCheck(): Map<CheckId, string[]> {
   return owningLanes(loadModel(repoRoot, []));
 }
 
-type Args = { base: string; head: string; json: boolean; run: boolean };
+type Args = {
+  base: string;
+  head: string;
+  json: boolean;
+  run: boolean;
+  verbose?: boolean;
+  full?: boolean;
+};
 
 const repoRoot = runCmdSync('git', ['rev-parse', '--show-toplevel']).stdout.trim();
 
-const USAGE = 'Usage: pnpm check:affected [--base <ref>] [--head <ref>] [--json] [--run]\n';
+const USAGE =
+  'Usage: pnpm check:affected [--base <ref>] [--head <ref>] [--json] [--run] [--verbose] [--full]\n';
 
 function parseArgs(argv: readonly string[]): Args {
   const values = parseScriptArgs(argv, USAGE, {
@@ -46,12 +57,16 @@ function parseArgs(argv: readonly string[]): Args {
     head: { type: 'string', default: 'HEAD' },
     json: { type: 'boolean', default: false },
     run: { type: 'boolean', default: false },
+    verbose: { type: 'boolean', default: false },
+    full: { type: 'boolean', default: false },
   });
   return {
     base: values.base ?? 'origin/main',
     head: values.head ?? 'HEAD',
     json: Boolean(values.json),
     run: Boolean(values.run),
+    verbose: Boolean(values.verbose),
+    full: Boolean(values.full),
   };
 }
 
@@ -91,14 +106,6 @@ type PackageJson = {
 
 function loadPackageJson(): PackageJson {
   return JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as PackageJson;
-}
-
-// Public package surface = the source files behind package.json `exports`.
-function packageEntryFiles(pkg: PackageJson): string[] {
-  return Object.values(pkg.exports ?? {})
-    .map((entry) => entry.import)
-    .filter((target): target is string => typeof target === 'string')
-    .map((target) => target.replace(/^\.\/dist\//, '').replace(/\.js$/, '.ts'));
 }
 
 function printPlanJson(plan: CheckPlan, args: Args): void {
@@ -173,28 +180,19 @@ function printPlanHuman(plan: CheckPlan, args: Args): void {
 // How a resolved command is executed. Injectable so the entrypoint's `--run`
 // propagation (order, skip of GitHub-authoritative checks, stop-on-failure) is
 // testable without spawning real processes.
-export type CommandExecutor = (command: string[], cwd: string) => Promise<number>;
-
-const streamingExecutor: CommandExecutor = async (command, cwd) => {
-  const result = await runCmdStreaming(command[0]!, command.slice(1), {
-    cwd,
-    allowFailure: true,
-    onStdoutChunk: (chunk) => void process.stdout.write(chunk),
-    onStderrChunk: (chunk) => void process.stderr.write(chunk),
-  });
-  return result.exitCode;
-};
+export type CommandExecutor = (command: string[], cwd: string, id: string) => Promise<number>;
 
 export async function runChecks(
   plan: CheckPlan,
   pkg: PackageJson,
-  args: Args,
+  args: { readonly base: string | undefined },
   options: {
     cwd?: string;
-    execute?: CommandExecutor;
+    skip?: ValidationContext['skip'];
+    execute: CommandExecutor;
     changedFiles?: readonly string[];
     checkLockfileSync?: (cwd: string) => LockfileInstallSyncResult;
-  } = {},
+  },
 ): Promise<number> {
   const cwd = options.cwd ?? repoRoot;
   const checkLockfileSync = options.checkLockfileSync ?? checkLockfileInstallSync;
@@ -204,28 +202,38 @@ export async function runChecks(
     reportStaleInstall(lockfileSync.reason, cwd);
     return 1;
   }
-  const execute = options.execute ?? streamingExecutor;
+  const execute = options.execute;
   const runnable = plan.checks.map(getCheckSpec).filter((spec: CheckSpec) => spec.localRunnable);
   const skipped = plan.checks.map(getCheckSpec).filter((spec: CheckSpec) => !spec.localRunnable);
-  const relatedSelected = plan.checks.includes('vitest-related');
+  // A fail-open plan could not narrow the change, so no check may stand in for another.
+  const relatedSelected = !plan.failOpen && plan.checks.includes('vitest-related');
+  // Leaving the unit projects to `unit` stands in for nothing, so fail-open plans do it too.
+  // The run stops at the first failure, so no pass skips the `unit` run.
+  const related = {
+    changedFiles: options.changedFiles ?? [],
+    unitSuiteRuns: runnable.some(
+      (spec) => spec.id === 'unit' && !isCoveredByRelatedTests(spec, relatedSelected),
+    ),
+  };
   const ciJobs = skipped.length > 0 ? ciJobsByCheck() : new Map<CheckId, string[]>();
   for (const spec of skipped) {
-    process.stdout.write(`\n[skip] ${spec.id} — ${describeOwner(spec.id, ciJobs)}\n`);
+    const reason = describeOwner(spec.id, ciJobs);
+    options.skip?.(spec.id, reason, false);
+    process.stderr.write(`[skip] ${spec.id} — ${reason}\n`);
   }
   for (const spec of runnable) {
     if (isCoveredByRelatedTests(spec, relatedSelected)) {
-      process.stdout.write(`\n[dedupe] ${spec.id} — covered by related tests or GitHub CI\n`);
+      options.skip?.(spec.id, 'covered by related tests', true);
       continue;
     }
-    const command = resolveCommand(spec, pkg.scripts, args.base, options.changedFiles ?? []);
-    process.stdout.write(`\n[run] ${spec.id}: ${command.join(' ')}\n`);
-    const exitCode = await execute(command, cwd);
+    const command = resolveCommand(spec, pkg.scripts, args.base, related);
+    const exitCode = await execute(command, cwd, spec.id);
     if (exitCode !== 0) {
       process.stderr.write(`\ncheck:affected: ${spec.id} failed.\n`);
-      return 1;
+      return exitCode;
     }
   }
-  process.stdout.write('\ncheck:affected: all runnable checks passed.\n');
+  process.stderr.write('check:affected: all runnable checks passed.\n');
   return 0;
 }
 
@@ -248,27 +256,68 @@ function describeOwner(id: CheckId, ciJobs: ReadonlyMap<CheckId, string[]>): str
   return `GitHub-authoritative (jobs: ${(ciJobs.get(id) ?? []).join(', ')})`;
 }
 
+// Only provider-integration defers to the related run. `unit` never does: its suite holds gates that
+// read sources as text, which the related module graph cannot select.
 function isCoveredByRelatedTests(spec: CheckSpec, relatedSelected: boolean): boolean {
-  return relatedSelected && (spec.id === 'unit' || spec.id === 'provider-integration');
+  return relatedSelected && spec.id === 'provider-integration';
 }
 
 async function main(argv = process.argv.slice(2)): Promise<number> {
   assertCatalogComplete();
   const args = parseArgs(argv);
+  if (args.full && !args.run) throw new Error('--full requires --run');
   const pkg = loadPackageJson();
   // Validate every catalog command resolves before selecting, so a broken
   // catalog fails loudly rather than silently dropping a gate.
   for (const spec of CHECK_CATALOG) resolveCommand(spec, pkg.scripts, args.base);
-  const changedFiles = readChangedFiles(args.base, args.head);
-  const plan = selectChecks({
-    changedFiles,
-    packageEntryFiles: packageEntryFiles(pkg),
-  });
-
+  const prepare = (base = args.base, currentPackage = pkg) => {
+    const changedFiles = readChangedFiles(base, args.head);
+    return {
+      changedFiles,
+      plan: selectChecks({
+        changedFiles,
+        packageEntryFiles: packageEntrySources(currentPackage.exports),
+      }),
+    };
+  };
+  if (args.run)
+    return await runValidation(repoRoot, args, async ({ receipt, execute, skip }) => {
+      const currentPackage = loadPackageJson();
+      for (const spec of CHECK_CATALOG) resolveCommand(spec, currentPackage.scripts, args.base);
+      const install = checkLockfileInstallSync(repoRoot);
+      if (install.status === 'out-of-sync') {
+        reportStaleInstall(install.reason, repoRoot);
+        receipt.error = `${STALE_NODE_MODULES_MESSAGE}: ${install.reason}`;
+        return 1;
+      }
+      if (args.full) {
+        const plan = fullCheckPlan();
+        receipt.plan = plan;
+        receipt.results = plan.checks.map((id) => ({ id, status: 'not-run' }));
+        return await runChecks(plan, currentPackage, { base: undefined }, { execute, skip });
+      }
+      const { changedFiles, plan } = prepare(receipt.refs.resolvedBase, currentPackage);
+      receipt.changedFiles = changedFiles;
+      receipt.plan = plan;
+      receipt.results = plan.checks.map((id) => ({ id, status: 'not-run' }));
+      process.stderr.write(
+        `Selected ${plan.checks.length} checks${plan.failOpen ? '; FAIL-OPEN: full set (see receipt.plan.failOpenReasons)' : ''}.\n`,
+      );
+      return await runChecks(
+        plan,
+        currentPackage,
+        { ...args, base: receipt.refs.resolvedBase! },
+        { changedFiles, execute, skip },
+      );
+    });
+  const { plan } = prepare();
   if (args.json) printPlanJson(plan, args);
-  else printPlanHuman(plan, args);
-
-  if (args.run) return await runChecks(plan, pkg, args, { changedFiles });
+  else if (args.verbose) printPlanHuman(plan, args);
+  else {
+    writeLine(`Selected ${plan.checks.length} checks: ${plan.checks.join(', ') || 'none'}`);
+    if (plan.failOpen) printFailOpen(plan);
+    writeLine('Use --verbose for selection reasons, --json for the plan, --run for execution.');
+  }
   return 0;
 }
 

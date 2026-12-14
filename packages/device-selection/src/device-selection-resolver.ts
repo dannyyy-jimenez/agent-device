@@ -1,14 +1,23 @@
+import type { DevicePin, DevicePinSelector } from '@agent-device/contracts/device';
 import type {
   DeviceSelectionMetadata,
   DeviceSelectionReason,
   DeviceSelectionSource,
 } from '@agent-device/contracts/client';
 import {
+  deviceCandidateSummary,
   hasExplicitDeviceIdentitySelector,
+  isApplePlatform,
   isIosFamily,
   isSerialAddressablePlatform,
   matchesDeviceSelector,
+  matchesDeviceNameSelector,
+  platformSelectorsConflict,
+  preferredDeviceCandidates,
+  type PlatformSelector,
+  pickNewestBootableDevice,
   resolveDevice,
+  type BootPickPolicy,
   type DeviceInfo,
   type DeviceSelector,
 } from '@agent-device/kernel/device';
@@ -29,7 +38,15 @@ export type InventoryDeviceSelectionParams = {
    * simulators match the selector, the one with the app installed wins.
    */
   appleSimulatorAppTarget?: string;
+  /** Set only by `boot`, the one command that may settle a tie between shut-down local devices. */
+  boot?: BootSelectionIntent;
 };
+
+/** A boot request. `pick` is its `--pick` opt-in; without it, a shut-down tie names the opt-in. */
+export type BootSelectionIntent = { pick?: BootPickPolicy };
+
+const BOOT_PICK_HINT =
+  'To boot one of these shut-down devices, pass --pick newest (pick: "newest" from Node or MCP).';
 
 export async function resolveInventoryDeviceSelection(
   params: InventoryDeviceSelectionParams,
@@ -52,11 +69,24 @@ export async function resolveInventoryDeviceSelection(
   const candidates = devices.filter((device) =>
     matchesDeviceSelector(device, selector, { includeExplicitSelectors: explicitSelector }),
   );
+  const bootPickable =
+    params.boot && source === 'local' && !explicitSelector
+      ? pickNewestBootableDevice(candidates)
+      : undefined;
+  if (bootPickable && params.boot?.pick === 'newest') {
+    return {
+      device: bootPickable,
+      reason: 'newest-bootable-local',
+      source,
+      candidateCount: candidates.length,
+      bootOccurred: false,
+    };
+  }
   try {
     const device = await resolveDevice([...devices], selector);
     return describeSelection(device, candidates, { explicitSelector, source });
   } catch (error) {
-    throw withDeviceRetrySelectors(error, candidates);
+    throw withDeviceRetrySelectors(error, candidates, bootPickable ? BOOT_PICK_HINT : undefined);
   }
 }
 
@@ -71,14 +101,22 @@ export function resolveExistingSessionDeviceSelection(device: DeviceInfo): Devic
 }
 
 /**
- * Open preparation owns lifecycle effects. Once it succeeds, a local virtual
- * target that was stopped at resolution has provided the requested boot event;
- * provider and physical targets never claim a daemon-owned boot.
+ * Classifies the boot obligation for a stopped local virtual target before open dispatch.
+ * An existing session snapshot does not establish a new boot.
  */
 export function markSelectionBootOccurred(
+  selection: DeviceSelectionResult,
+  localPreparation?: boolean,
+): DeviceSelectionResult;
+export function markSelectionBootOccurred(
   selection: DeviceSelectionResult | undefined,
+  localPreparation?: boolean,
+): DeviceSelectionResult | undefined;
+export function markSelectionBootOccurred(
+  selection: DeviceSelectionResult | undefined,
+  localPreparation = selection?.source === 'local',
 ): DeviceSelectionResult | undefined {
-  if (!selection || selection.source !== 'local') return selection;
+  if (!selection || !localPreparation || selection.source !== 'local') return selection;
   const { device } = selection;
   const bootedByThisOpen =
     device.booted !== true && (device.kind === 'simulator' || device.kind === 'emulator');
@@ -139,6 +177,7 @@ async function resolveSingleProviderDevice(
   throw new AppError('AMBIGUOUS_MATCH', 'Multiple provider devices match this request.', {
     ...deviceCandidateDetails(candidates),
     matches: candidates.length,
+    dispatched: 'no',
     hint: 'Select the leased provider device explicitly with --device, --udid, or --serial.',
     retrySelectors: retrySelectorsFor(candidates),
   });
@@ -203,21 +242,30 @@ async function resolveAppInstalledSimulatorSelection(
     {
       appTarget,
       ...deviceCandidateDetails(matches),
+      dispatched: 'no',
       hint: 'Pass --udid to select the intended simulator explicitly.',
       retrySelectors: retrySelectorsFor(matches),
     },
   );
 }
 
-function withDeviceRetrySelectors(error: unknown, candidates: readonly DeviceInfo[]): unknown {
+function withDeviceRetrySelectors(
+  error: unknown,
+  candidates: readonly DeviceInfo[],
+  extraHint?: string,
+): unknown {
   if (!(error instanceof AppError) || error.code !== 'AMBIGUOUS_MATCH') return error;
+  // The kernel refuses only its equally preferred devices; a lower-ranked or shut-down match is
+  // no answer to the tie, so only the tied devices become retry selectors.
+  const tied = preferredDeviceCandidates([...candidates]);
   return new AppError(
     error.code,
     error.message,
     {
       ...(error.details ?? {}),
-      ...deviceCandidateDetails(candidates),
-      retrySelectors: retrySelectorsFor(candidates),
+      ...deviceCandidateDetails(tied),
+      retrySelectors: retrySelectorsFor(tied),
+      ...(extraHint ? { hint: [error.details?.hint, extraHint].filter(Boolean).join(' ') } : {}),
     },
     error,
   );
@@ -226,11 +274,12 @@ function withDeviceRetrySelectors(error: unknown, candidates: readonly DeviceInf
 /**
  * The device-domain candidate list. Keyed `devices`, not `candidates`: the find
  * handler's element matches own that key with an incompatible shape
- * (@agent-device/kernel/errors).
+ * (@agent-device/kernel/errors). Each entry is the kernel's candidate summary
+ * (id, name, boot state), so both refusal sites print one shape.
  */
 function deviceCandidateDetails(devices: readonly DeviceInfo[]) {
   return {
-    devices: devices.slice(0, 10).map((device) => ({ id: device.id, name: device.name })),
+    devices: devices.slice(0, 10).map(deviceCandidateSummary),
   };
 }
 
@@ -244,4 +293,132 @@ function retrySelectorsFor(devices: readonly DeviceInfo[]) {
     },
     { flag: '--device' as const, value: device.name },
   ]);
+}
+
+type PinConflict = {
+  key: keyof DevicePinSelector;
+  pinnedKey?: keyof DevicePinSelector;
+  pinned: string;
+  requested: string;
+  step?: number;
+};
+
+function devicePinSourceLabel(source: DevicePin['source']): string {
+  return `${source.kind === 'project' ? 'project ' : ''}config file ${source.path}`;
+}
+
+export function effectiveDevicePinSelector(
+  pin: DevicePin,
+  requested: DevicePinSelector,
+): DevicePinSelector {
+  const platform = requested.platform;
+  return {
+    platform: platform && platform !== 'apple' ? platform : (pin.selector.platform ?? platform),
+    device: requested.device ?? pin.selector.device,
+    udid: requested.udid ?? pin.selector.udid,
+    serial: requested.serial ?? pin.selector.serial,
+  };
+}
+
+export function assertRequestHonorsDevicePin(
+  pin: DevicePin,
+  request: {
+    flags?: Readonly<Record<string, unknown>> & {
+      batchSteps?: ReadonlyArray<{ flags?: Readonly<Record<string, unknown>> }>;
+    };
+  },
+): void {
+  const conflicts: PinConflict[] = [];
+  const collect = (flags: Readonly<Record<string, unknown>> | undefined, step?: number) => {
+    const location = step === undefined ? {} : { step };
+    for (const pinnedKey of Object.keys(pin.selector) as Array<keyof DevicePinSelector>) {
+      const pinned = pin.selector[pinnedKey];
+      if (pinned === undefined) continue;
+      for (const key of ['platform', 'device', 'udid', 'serial'] as const) {
+        const requested = flags?.[key];
+        if (
+          typeof requested === 'string' &&
+          pinSelectorsConflict(pinnedKey, pinned, key, requested)
+        ) {
+          conflicts.push({
+            key,
+            pinned,
+            requested,
+            ...(key === pinnedKey ? {} : { pinnedKey }),
+            ...location,
+          });
+        }
+      }
+    }
+  };
+  collect(request.flags);
+  request.flags?.batchSteps?.forEach((step, index) => collect(step.flags, index + 1));
+  if (conflicts.length) throwPinConflict(pin, conflicts);
+}
+
+function pinSelectorsConflict(
+  pinnedKey: keyof DevicePinSelector,
+  pinned: string,
+  key: keyof DevicePinSelector,
+  requested: string,
+): boolean {
+  if (pinnedKey === key) {
+    if (key === 'device') return !matchesDeviceNameSelector({ name: pinned }, requested);
+    if (key === 'platform')
+      return platformSelectorsConflict(requested as PlatformSelector, pinned as PlatformSelector);
+    return requested !== pinned;
+  }
+  if (pinnedKey === 'platform') return !selectorSupportsPlatform(key, pinned as PlatformSelector);
+  if (key === 'platform')
+    return !selectorSupportsPlatform(pinnedKey, requested as PlatformSelector);
+  return (pinnedKey === 'udid' && key === 'serial') || (pinnedKey === 'serial' && key === 'udid');
+}
+
+function selectorSupportsPlatform(
+  key: keyof DevicePinSelector,
+  platform: PlatformSelector,
+): boolean {
+  if (key === 'udid') return isApplePlatform(platform);
+  if (key === 'serial') return isSerialAddressablePlatform(platform);
+  return true;
+}
+
+export function assertDeviceHonorsPin(
+  pin: DevicePin,
+  device: DeviceInfo,
+  requested: DevicePinSelector = {},
+): void {
+  const matches = (selector: DevicePinSelector) =>
+    matchesDeviceSelector(
+      device,
+      { ...selector, deviceName: selector.device },
+      { includeExplicitSelectors: true },
+    );
+  if (matches(pin.selector) && matches(requested)) return;
+  throwPinConflict(pin, [], { id: device.id, name: device.name });
+}
+
+function throwPinConflict(
+  pin: DevicePin,
+  conflicts: PinConflict[],
+  device?: { id: string; name: string },
+): never {
+  const first = conflicts[0];
+  const where = first?.step === undefined ? '' : `Batch step ${first.step}: `;
+  const requested = first
+    ? `${first.key} ${JSON.stringify(first.requested)}`
+    : `Device selection ${JSON.stringify(device?.name)} (${device?.id})`;
+  const source = devicePinSourceLabel(pin.source);
+  throw new AppError(
+    'INVALID_ARGS',
+    `${where}${requested} conflicts with the device pin from ${source}.`,
+    {
+      reason: 'device_pin_conflict',
+      pin: { ...pin.selector },
+      pinSource: source,
+      conflicts,
+      ...(device ? { device } : {}),
+      hint: `Use a device matching ${JSON.stringify(pin.selector)}, or edit or remove devicePin in ${pin.source.path}.`,
+    },
+  );
 }

@@ -1,52 +1,117 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
+import fs from 'node:fs';
+import { mkdtempForTestSync } from '@agent-device/test-kit';
+import { runCmdSync } from '@agent-device/host-kit/command';
 import { fileURLToPath } from 'node:url';
 import { KERNEL_MODULES } from './modules.ts';
 import {
   derivedAffectedModules,
+  importedBy,
   isTestFile,
   mutatedSources,
+  mutationTestFiles,
   ownedTestFiles,
   ownershipDeriver,
-  reachableFrom,
 } from './ownership.ts';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 test('a kernel is owned by the mirrored test that imports it directly', () => {
   const deriver = ownershipDeriver(repoRoot);
-  assert.deepEqual(deriver.ownersOf('src/__tests__/kernel/errors-code-policy.test.ts'), [
+  assert.deepEqual(deriver.ownersOf('packages/kernel/src/errors-code-policy.test.ts'), [
     'kernel-errors',
   ]);
   assert.ok(
-    deriver.ownersOf('src/daemon/__tests__/ref-frame.test.ts').includes('daemon-ref-frame'),
+    deriver
+      .ownersOf('packages/daemon/src/core/__tests__/ref-frame.test.ts')
+      .includes('daemon-ref-frame'),
   );
   assert.ok(
     deriver
-      .ownersOf('src/commands/interaction/runtime/settle.test.ts')
+      .ownersOf('packages/command-runtime/src/commands/interaction/runtime/settle.test.ts')
       .includes('interaction-settle'),
   );
 });
 
-// The omission that hand-listed ownership could not see: this test asserts over
-// normalizeError without importing packages/kernel/src/errors.ts itself.
-test('a kernel is owned by tests that reach it indirectly', () => {
-  const deriver = ownershipDeriver(repoRoot);
+// Reach is not ownership: nearly every test reaches the error kernel, and a
+// reach-based scope is the whole suite. This test exercises edge detection only
+// through the back runtime, so it does not measure scroll-edge-state.
+test('a test that only reaches a kernel through other modules does not own it', () => {
+  const testFile = 'packages/daemon/src/execution/__tests__/back-runtime.test.ts';
+  assert.ok(!ownershipDeriver(repoRoot).ownersOf(testFile).includes('scroll-edge-state'));
+  assert.ok(!mutationTestFiles(['scroll-edge-state'], repoRoot).includes(testFile));
+});
+
+test('a file absent from the tracked graph imports nothing', () => {
+  assert.deepEqual([...importedBy('src/untracked-fixture.ts', repoRoot)], []);
+});
+
+test('a mutation scope holds no test another Vitest project owns', () => {
+  // The apple-runner suites need that project's host setup, which Stryker's run does not install.
   assert.ok(
-    deriver.ownersOf('src/__tests__/daemon-error.test.ts').includes('kernel-errors'),
-    'daemon-error.test.ts exercises normalizeError but does not own kernel-errors',
+    !mutationTestFiles(['kernel-errors'], repoRoot).some((file) =>
+      file.startsWith('packages/apple-runner/src/'),
+    ),
   );
+  assert.ok(!isTestFile('packages/apple-runner/src/__tests__/index-dispatch-disclosure.test.ts'));
+});
+
+test('a test that takes a kernel through a barrel re-export owns it', () => {
+  // `@agent-device/ad-script` re-exports the codec this test exercises.
   assert.ok(
-    deriver
-      .ownersOf('src/commands/interaction/runtime/gestures.test.ts')
-      .includes('scroll-edge-state'),
+    mutationTestFiles(['target-annotation-serde'], repoRoot).includes(
+      'packages/selectors/src/target-evidence.test.ts',
+    ),
   );
 });
 
-test('ownership is complete: every test reaching a kernel owns it', () => {
+test('a test that runs a kernel through its test support code owns it', () => {
+  // `capture()` in scroll-edge-state-fixtures.ts calls the kernel; this test imports only it.
+  const testFile =
+    'packages/capture-kit/src/snapshot/__tests__/scroll-edge-state-target-resolution.test.ts';
+  assert.ok(ownershipDeriver(repoRoot).ownersOf(testFile).includes('scroll-edge-state'));
+  assert.ok(mutationTestFiles(['scroll-edge-state'], repoRoot).includes(testFile));
+});
+
+test('barrel re-exports reach the module each imported name comes from, and only that one', () => {
+  const root = fs.realpathSync(mkdtempForTestSync('mutation-barrels-'));
+  try {
+    runCmdSync('git', ['init', '--quiet', root]);
+    const write = (file: string, source: string) => {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), source);
+    };
+    write('package.json', JSON.stringify({ name: 'barrel-fixture', type: 'module' }));
+    write('src/kernel.ts', 'export const value = 1;');
+    write('src/other.ts', 'export const unrelated = 2;');
+    write('src/renamed.ts', "export { value as renamed } from './kernel.ts';");
+    write('src/star.ts', "export * from './other.ts';\nexport * from './kernel.ts';");
+    write('src/forwarded.ts', "import { value } from './kernel.ts';\nexport { value };");
+    write(
+      'src/__tests__/helper.ts',
+      "import { value } from '../kernel.ts';\nexport const run = () => value;",
+    );
+    write('src/renamed.test.ts', "import { renamed } from './renamed.ts';");
+    write('src/star.test.ts', "import { value } from './star.ts';");
+    write('src/star-other.test.ts', "import { unrelated } from './star.ts';");
+    write('src/forwarded.test.ts', "import { value } from './forwarded.ts';");
+    write('src/helper.test.ts', "import { run } from './__tests__/helper.ts';");
+    runCmdSync('git', ['add', '.'], { cwd: root });
+    const reaches = (testFile: string) => importedBy(testFile, root).has('src/kernel.ts');
+    assert.equal(reaches('src/renamed.test.ts'), true, 'export { a as b } from');
+    assert.equal(reaches('src/star.test.ts'), true, 'export * from');
+    assert.equal(reaches('src/star-other.test.ts'), false, 'export * of a name the kernel lacks');
+    assert.equal(reaches('src/forwarded.test.ts'), true, 'import then export');
+    assert.equal(reaches('src/helper.test.ts'), true, 'test support code');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('ownership is complete: every test importing a kernel owns it', () => {
   const owned = ownedTestFiles(repoRoot);
-  const cache = new Map<string, string[]>();
   for (const module of KERNEL_MODULES) {
     const sources = mutatedSources(module, repoRoot);
     assert.ok(sources.length > 0, `${module.id} mutates nothing`);
@@ -56,10 +121,10 @@ test('ownership is complete: every test reaching a kernel owns it', () => {
       `${module.id} has no owning tests — its score cannot be attributed`,
     );
     for (const testFile of files) {
-      const reachable = reachableFrom(testFile, repoRoot, cache);
+      const imported = importedBy(testFile, repoRoot);
       assert.ok(
-        sources.some((source) => reachable.has(source)),
-        `${testFile} owns ${module.id} without reaching it`,
+        sources.some((source) => imported.has(source)),
+        `${testFile} owns ${module.id} without importing it`,
       );
     }
     // The converse: a diff to an owning test selects the module on a PR.
@@ -77,16 +142,16 @@ test('non-kernel sources and non-tests are not owned', () => {
   );
   assert.ok(!isTestFile('packages/kernel/src/errors.ts'));
   assert.ok(!isTestFile('scripts/mutation/ownership.test.ts'));
-  assert.ok(isTestFile('src/__tests__/kernel/errors-code-policy.test.ts'));
+  assert.ok(isTestFile('packages/kernel/src/errors-code-policy.test.ts'));
 });
 
-test('derived selection unions source ownership with test reachability', () => {
+test('derived selection unions source ownership with test imports', () => {
   assert.deepEqual(
     derivedAffectedModules(
       [
         'packages/selectors/src/internal/parse.ts',
-        'src/daemon/__tests__/ref-frame.test.ts',
-        'docs/agents/testing.md',
+        'packages/daemon/src/core/__tests__/ref-frame.test.ts',
+        'docs/agents/review.md',
       ],
       repoRoot,
     ).filter((id) => id === 'selectors' || id === 'daemon-ref-frame'),

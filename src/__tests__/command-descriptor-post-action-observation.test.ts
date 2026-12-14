@@ -3,17 +3,17 @@ import assert from 'node:assert/strict';
 import type { CliFlags } from '@agent-device/contracts/command';
 import type { SessionAction } from '@agent-device/contracts/session';
 import { PUBLIC_COMMANDS } from '@agent-device/command-registry/catalog';
-import type { AgentDeviceClient } from '../agent-device-client.ts';
-import { findCommandMetadata, type CommandName } from '../commands/command-metadata.ts';
-import { readInputFromCli } from '../commands/cli-grammar/registry.ts';
 import {
-  listCommandFamilyCliOutputFormatters,
-  listCommandFamilyDefinitions,
-} from '../commands/family/registry.ts';
+  COMMAND_OUTPUT_SCHEMAS,
+  findCommandMetadata,
+  getCliCommandSchema,
+  readInputFromCli,
+  runCommand,
+  type AgentDeviceClient,
+  type CommandName,
+} from '@agent-device/command-surface';
 import type { SettleCapableClientOptionCommands } from '../commands/post-action-observation-client-options.ts';
-import { getCliCommandSchema } from '../cli-schema/command-schema.ts';
 import { buildActionDetails } from '@agent-device/session-journal/session-event-action';
-import { COMMAND_OUTPUT_SCHEMAS } from '../mcp/command-output-schemas.ts';
 import {
   commandDescriptors,
   commandSupportsSettleObservation,
@@ -36,7 +36,7 @@ import {
  * | Contracts option types     | compile error (`post-action-observation-client-options`)|
  * | Session safe-flag specs    | below                                                  |
  * | MCP output schemas         | below — grafted in `command-output-schemas.ts`         |
- * | CLI output formatters      | below — wrapped in `settle-output.ts`                  |
+ * | CLI output formatters      | `packages/command-output/src/settle-output.test.ts`     |
  * | MCP ref-pinning            | derived in `mcp/tool-ref-pins.ts`                      |
  */
 
@@ -47,6 +47,8 @@ const SETTLE_OBSERVATION_COMMANDS = [
   PUBLIC_COMMANDS.hover,
   PUBLIC_COMMANDS.press,
   PUBLIC_COMMANDS.scroll,
+  PUBLIC_COMMANDS.swipe,
+  PUBLIC_COMMANDS.gesture,
   PUBLIC_COMMANDS.back,
 ] as const;
 
@@ -65,6 +67,8 @@ const SETTLE_READER_POSITIONALS: Record<string, string[]> = {
   [PUBLIC_COMMANDS.hover]: ['10', '20'],
   [PUBLIC_COMMANDS.fill]: ['10', '20', 'hello'],
   [PUBLIC_COMMANDS.scroll]: ['down'],
+  [PUBLIC_COMMANDS.swipe]: ['30', '40', '50', '60'],
+  [PUBLIC_COMMANDS.gesture]: ['swipe', 'left'],
   [PUBLIC_COMMANDS.back]: [],
 };
 
@@ -143,7 +147,6 @@ test('post-action observation CLI reader input follows descriptor traits', () =>
   const nonSettleReaders: Array<[CommandName, string[]]> = [
     [PUBLIC_COMMANDS.home, []],
     [PUBLIC_COMMANDS.type, ['hi']],
-    [PUBLIC_COMMANDS.swipe, ['30', '40', '50', '60']],
   ];
   for (const [command, positionals] of nonSettleReaders) {
     const input = readInputFromCli(command, positionals, SETTLE_FLAGS_SNAPSHOT);
@@ -169,13 +172,11 @@ function recordingClient(calls: Array<Record<string, unknown>>): AgentDeviceClie
 }
 
 test('post-action observation client options follow descriptor traits', async () => {
-  const definitions = listCommandFamilyDefinitions();
   for (const [command, positionals] of Object.entries(SETTLE_READER_POSITIONALS)) {
-    const definition = definitions.find((entry) => entry.name === command);
-    assert.ok(definition, `${command}: missing executable definition`);
     const calls: Array<Record<string, unknown>> = [];
-    await definition.invoke(
+    await runCommand(
       recordingClient(calls),
+      command as CommandName,
       readInputFromCli(command as CommandName, positionals, SETTLE_FLAGS_SNAPSHOT),
     );
     assert.equal(calls.length, 1, `${command}: expected exactly one client call`);
@@ -210,7 +211,7 @@ test('post-action observation session-event safe flags follow descriptor traits'
       `${command}: session event must disclose the settle quiet window`,
     );
   }
-  for (const command of [PUBLIC_COMMANDS.type, PUBLIC_COMMANDS.swipe]) {
+  for (const command of [PUBLIC_COMMANDS.type, PUBLIC_COMMANDS.home]) {
     const details = buildActionDetails(actionWithSettleFlags(command));
     const flags = (details.flags ?? {}) as Record<string, unknown>;
     assert.equal(
@@ -257,35 +258,6 @@ test('post-action observation MCP output schemas follow descriptor traits', () =
   }
 });
 
-test('post-action observation CLI output formatters follow descriptor traits', async () => {
-  const formatters = listCommandFamilyCliOutputFormatters();
-  for (const command of SETTLE_OBSERVATION_COMMANDS) {
-    assert.ok(formatters[command], `${command}: missing CLI output formatter`);
-  }
-  const settledResult = { message: 'ok', settle: { settled: true, waitedMs: 12 } };
-  for (const [command, format] of Object.entries(formatters)) {
-    let text: string;
-    try {
-      text = String((await format({ input: {}, result: settledResult })).text ?? '');
-    } catch {
-      // Formatters expecting a differently-shaped result (device lists) are
-      // orthogonal to settle rendering — but a settle-capable formatter must
-      // cope with a settled response.
-      assert.equal(
-        commandSupportsSettleObservation(command),
-        false,
-        `${command}: settle-capable formatter must render the settled result`,
-      );
-      continue;
-    }
-    assert.equal(
-      text.includes('settled after'),
-      commandSupportsSettleObservation(command),
-      `${command}: settle rendering must match descriptor trait`,
-    );
-  }
-});
-
 // The compile-time cells live in post-action-observation-client-options.ts:
 // a missing or extra cell, or a dropped `& SettleCommandOptions` intersection,
 // fails the build. Pin the declared set to the descriptor trait here so the
@@ -297,6 +269,8 @@ const COMPILE_TIME_CLIENT_OPTION_COVERAGE: SettleCapableClientOptionCommands = [
   'hover',
   'fill',
   'scroll',
+  'swipe',
+  'gesture',
   'back',
 ];
 

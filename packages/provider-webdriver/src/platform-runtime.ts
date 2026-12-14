@@ -9,11 +9,11 @@ import {
   availableApplicationLifecycleOperations,
 } from '@agent-device/contracts/application-lifecycle-runtime';
 import { backRuntimeOperationFacts } from '@agent-device/contracts/back-runtime';
+import { keyboardRuntimeOperationFacts } from '@agent-device/contracts/keyboard-runtime';
 import {
   bindProviderFocusInteractor,
   focusRuntimeOperationFacts,
 } from '@agent-device/contracts/focus-runtime';
-import { PHYSICAL_IOS_MULTI_TOUCH_UNSUPPORTED_HINT } from '@agent-device/contracts/gesture-admission';
 import {
   bindProviderGestureInteractor,
   gestureRuntimeOperationFacts,
@@ -22,14 +22,13 @@ import {
   bindProviderScrollInteractor,
   scrollRuntimeOperationFacts,
 } from '@agent-device/contracts/scroll-runtime';
-import { homeRuntimeOperationFacts } from '@agent-device/contracts/home-runtime';
-import { bindAdmittedProviderInteractorOperations } from '@agent-device/contracts/interactor-operation-catalog';
+import { bindAdmittedProviderInteractorOperations } from '@agent-device/contracts/interactor-operation-binding';
+import { INTERACTOR_OPERATIONS } from '@agent-device/contracts/interactor-operation-catalog';
 import { appEventRuntimeOperationFacts } from '@agent-device/contracts/app-event-runtime';
 import { alertRuntimeOperationFacts } from '@agent-device/contracts/alert-runtime';
 import { settingsRuntimeOperationFacts } from '@agent-device/contracts/settings-runtime';
-import { appSwitcherRuntimeOperationFacts } from '@agent-device/contracts/app-switcher-runtime';
+import { systemButtonRuntimeOperationFacts } from '@agent-device/contracts/system-button-runtime';
 import { clipboardRuntimeOperationFacts } from '@agent-device/contracts/clipboard-runtime';
-import { keyboardRuntimeOperationFacts } from '@agent-device/contracts/keyboard-runtime';
 import { orientationRuntimeOperationFacts } from '@agent-device/contracts/orientation-runtime';
 import { tvRemoteRuntimeOperationFacts } from '@agent-device/contracts/tv-remote-runtime';
 import {
@@ -39,17 +38,23 @@ import {
   type RuntimeOperationUnavailability,
   type RuntimeOwnerRef,
   sameRuntimeOwner,
+  unavailableFact,
   whenAdmitted,
+  PLATFORM_RUNTIME_REASONS,
 } from '@agent-device/contracts/platform-runtime';
 import type {
   PlatformRuntimeHost,
   PlatformRuntimeOperations,
   PlatformRuntimeOwner,
 } from '@agent-device/contracts/platform-runtime-operations';
-import { createUnavailablePlatformRuntimeFacts } from '@agent-device/contracts/platform-runtime-unavailable';
+import {
+  createFullyUnavailablePlatformRuntimeFacts,
+  createUnavailablePlatformRuntimeFacts,
+} from '@agent-device/contracts/platform-runtime-unavailable';
 import {
   bindProviderScreenshotInteractor,
   screenshotRuntimeOperationFacts,
+  defaultCaptureOnly,
 } from '@agent-device/contracts/screenshot-runtime';
 import {
   bindProviderSnapshotInteractor,
@@ -65,10 +70,9 @@ import {
 } from '@agent-device/contracts/touch-runtime';
 import { viewportRuntimeOperationFacts } from '@agent-device/contracts/viewport-runtime';
 import type { Interactor, RunnerContext } from '@agent-device/contracts/interactor-types';
-import { readRecentNetworkTrafficFromText } from '@agent-device/capture-kit';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { AppError } from '@agent-device/kernel/errors';
-import type { WebDriverDeploymentRuntime } from './runtime-deployment.ts';
+import { type WebDriverDeploymentRuntime, webDriverInactiveSession } from './runtime-deployment.ts';
 import { bindWebDriverApplicationLifecycle } from './lifecycle.ts';
 import {
   capabilitySupported,
@@ -83,60 +87,54 @@ type WebDriverPlatformDeploymentRuntime = Pick<
 >;
 
 const available = Object.freeze({ available: true } as const);
-const appLogUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-} as const);
-const recordingUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'WebDriver provider runtimes do not expose screen recording.',
-} as const);
-const headlessUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Headless boot is unavailable for provider-owned devices.',
-} as const);
-const appsUnavailable = Object.freeze({
-  available: false,
-  reason: 'owner-capability-missing' as const,
-  hint: 'WebDriver provider runtimes do not expose app inventory.',
-});
-const deploymentUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'This WebDriver provider runtime does not expose app deployment.',
-} as const);
-const pushUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Push notifications are unavailable for WebDriver provider-owned devices.',
-} as const);
-const inactiveSession = Object.freeze({
-  available: false,
-  reason: 'owner-capability-missing',
-  hint: 'The WebDriver provider session is no longer active for this device.',
-} as const);
-const snapshotUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'This WebDriver provider runtime does not expose snapshot capture for this device.',
-} as const);
-const screenshotUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'This WebDriver provider runtime does not expose screenshot capture for this device.',
-} as const);
-const snapshotCustomActionsUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'WebDriver provider runtimes do not expose iOS simulator custom snapshot actions.',
-} as const);
-const viewportUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'WebDriver provider runtimes do not expose viewport resizing.',
-} as const);
+const appLogUnavailable = unavailableFact(PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason);
+/**
+ * A live `network dump` needs a source the session can read. A hosted provider keeps traffic on its
+ * own side: whatever the provider captures at all, it publishes only once its session ends, through
+ * the provider's own dashboard or session records. Nothing is readable live, and the runtime must
+ * not answer with an empty dump that looks like "no traffic".
+ */
+const networkCaptureUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.networkCapturePostSession.reason,
+  'The provider publishes any network capture only after its session ends, on the provider dashboard.',
+);
+const recordingUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'WebDriver provider runtimes do not expose screen recording.',
+);
+const headlessUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Headless boot is unavailable for provider-owned devices.',
+);
+const appsUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.ownerCapabilityMissing.reason,
+  'WebDriver provider runtimes do not expose app inventory.',
+);
+const deploymentUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'This WebDriver provider runtime does not expose app deployment.',
+);
+const pushUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Push notifications are unavailable for WebDriver provider-owned devices.',
+);
+const inactiveSession = webDriverInactiveSession;
+const snapshotUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'This WebDriver provider runtime does not expose snapshot capture for this device.',
+);
+const screenshotUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'This WebDriver provider runtime does not expose screenshot capture for this device.',
+);
+const snapshotCustomActionsUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'WebDriver provider runtimes do not expose iOS simulator custom snapshot actions.',
+);
+const viewportUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'WebDriver provider runtimes do not expose viewport resizing.',
+);
 
 /**
  * A point read is a local-tool operation (adb uiautomator, the XCUITest runner, the macOS
@@ -144,69 +142,58 @@ const viewportUnavailable = Object.freeze({
  * read and `get` answers from the captured tree; provider ownership never borrows the local
  * family read.
  */
-const focusUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'This WebDriver provider runtime does not expose focus for this device.',
-} as const);
-const typeUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'This WebDriver provider runtime does not expose text entry for this device.',
-} as const);
-const gestureUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'This WebDriver provider runtime does not expose gestures for this device.',
-} as const);
-const scrollUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'This WebDriver provider runtime does not expose scrolling for this device.',
-} as const);
-const physicalIosMultiTouchUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: PHYSICAL_IOS_MULTI_TOUCH_UNSUPPORTED_HINT,
-} as const);
-const elementTextUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'WebDriver provider runtimes read element text from the captured tree only.',
-} as const);
-const backUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'This WebDriver provider runtime does not expose back for this device.',
-} as const);
-const homeUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'This WebDriver provider runtime does not expose home for this device.',
-} as const);
-const orientationUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'This WebDriver provider runtime does not expose orientation for this device.',
-} as const);
+const focusUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'This WebDriver provider runtime does not expose focus for this device.',
+);
+const typeUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'This WebDriver provider runtime does not expose text entry for this device.',
+);
+const gestureUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'This WebDriver provider runtime does not expose gestures for this device.',
+);
+const scrollUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'This WebDriver provider runtime does not expose scrolling for this device.',
+);
+const iosMultiTouchUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Two-finger gesture synthesis is not available on iOS devices reached through a WebDriver provider.',
+);
+const elementTextUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'WebDriver provider runtimes read element text from the captured tree only.',
+);
+const backUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'This WebDriver provider runtime does not expose back for this device.',
+);
+const homeUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'This WebDriver provider runtime does not expose home for this device.',
+);
+const orientationUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'This WebDriver provider runtime does not expose orientation for this device.',
+);
 /** The WebDriver interactor's own `tvRemote` always throws unsupported (no capability declares
  * it), so this cell is unavailable unconditionally rather than gated by interactor reachability. */
-const tvRemoteUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'WebDriver provider runtimes do not expose tv-remote.',
-} as const);
+const tvRemoteUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'WebDriver provider runtimes do not expose tv-remote.',
+);
 /**
- * The retired leaf never routed `keyboard` through provider resolution at all — it dispatched
- * directly by device platform, bypassing the interactor/provider seam entirely. Restating that as
- * a fact means declaring it honestly unavailable here rather than guessing at untested provider
- * behavior; see the unit record for the narrowing this states explicitly.
+ * `keyboardEnter`/`keyboardDismiss` call `requireSupport('keyboard')` inside the interactor, so a
+ * provider whose declared capability map refuses them still refuses at call time; this cell states
+ * whether the runtime has a reachable interactor to ask at all. `keyboardStatus` is iOS's gap:
+ * the probe's result shape is Android's.
  */
-const keyboardUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'WebDriver provider runtimes do not expose keyboard actions.',
-} as const);
+const keyboardUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'This WebDriver provider runtime does not expose this keyboard action for this device.',
+);
 
 /**
  * The interactor's own `readClipboard`/`writeClipboard` call `requireSupport('clipboard.read')` /
@@ -214,86 +201,113 @@ const keyboardUnavailable = Object.freeze({
  * refuses at call time. This cell states the seam the same way `back`/`home` do: what the fact
  * answers is whether this runtime has a reachable interactor to ask at all.
  */
-const clipboardUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'This WebDriver provider runtime does not expose clipboard access for this device.',
-} as const);
+const clipboardUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'This WebDriver provider runtime does not expose clipboard access for this device.',
+);
 
 /**
  * `appSwitcher` calls `requireSupport('appSwitcher')` inside the interactor, so a provider whose
  * declared capability map refuses the button still refuses at call time. This cell states the
  * seam the same way `back`/`home` do: whether this runtime has a reachable interactor to ask.
  */
-const appSwitcherUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'This WebDriver provider runtime does not expose the app switcher for this device.',
-} as const);
+const appSwitcherUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'This WebDriver provider runtime does not expose the app switcher for this device.',
+);
+
+/**
+ * The Action Button is the one system button this family still denies outright: no WebDriver
+ * `mobile:` script presses hardware such as the iPhone Action Button, so there is deliberately no
+ * capability key for it, which would advertise a button this provider can never press. The
+ * hardware-button keys below are the family's declared-capability cells instead.
+ */
+const systemButtonUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'No WebDriver backend presses this system button.',
+);
+
+/**
+ * The hardware-button legs ride `mobile: pressButton` / `mobile: pressKey`, so the cell reads the
+ * seam the same way `home` does: a reachable interactor plus the provider's declaration. The
+ * declaration carries the platform split — the iOS capability map marks `power` and the extended
+ * keys unsupported, the Android map does not — so nothing here restates it as a device-kind rule.
+ */
+const hardwareButtonUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'This WebDriver provider runtime does not expose hardware-button for this device.',
+);
+
+/** No WebDriver `mobile:` script poses a foldable hinge; the refusal is unconditional like the Action Button's. */
+const foldUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'fold runs a HID helper through simctl spawn inside a foldable iPhone simulator on the daemon host; a WebDriver backend has no such simulator.',
+);
+
+const shakeUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  "shake goes through simctl or the Android emulator console on the daemon host; agent-device does not drive a WebDriver backend's own shake.",
+);
+
+const telephonyUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  "telephony sends calls and SMS to an Android emulator's console through local adb; agent-device does not drive a WebDriver backend's own call or SMS simulation.",
+);
+
+/**
+ * The WebDriver interactor supplies no alert members at all: ADR 0019 keeps a stub that throws
+ * `unsupported` out of an interactor, and the provider's capability map declares
+ * `alert: unsupported`, so this cell is unavailable unconditionally rather than gated by
+ * interactor reachability.
+ */
+const alertUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'WebDriver provider runtimes do not expose native alert handling.',
+);
 
 /**
  * The WebDriver interactor's own `setSetting` always throws unsupported (its capability map
  * declares `settings: unsupported`), so this cell is unavailable unconditionally rather than
  * gated by interactor reachability — the same shape `tvRemote` takes.
  */
-/**
- * Same shape as `settings`: the WebDriver interactor's own alert legs always throw unsupported
- * (its capability map declares `alert: unsupported`), so this cell is unavailable unconditionally
- * rather than gated by interactor reachability.
- */
-const alertUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'WebDriver provider runtimes do not expose native alert handling.',
-} as const);
+const settingsUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'WebDriver provider runtimes do not expose device settings.',
+);
 
-const settingsUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'WebDriver provider runtimes do not expose device settings.',
-} as const);
+const appEventUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'This WebDriver provider runtime does not expose app-event delivery for this device.',
+);
 
-const appEventUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'This WebDriver provider runtime does not expose app-event delivery for this device.',
-} as const);
-
-const appStateUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'WebDriver provider runtimes do not expose a foreground app-state operation.',
-} as const);
-const audioProbeUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'This WebDriver provider runtime does not expose the audio probe.',
-} as const);
-const prepareUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Apple runner preparation is unavailable for WebDriver-owned devices.',
-} as const);
-const openTargetUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'WebDriver open is supported only for its owned iOS or Android mobile-device sessions.',
-} as const);
-const closeTargetUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'WebDriver close is supported only for its owned iOS or Android mobile-device sessions.',
-} as const);
-const runtimeHintsUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Runtime hints are not applied to provider-owned devices.',
-} as const);
-const portReverseUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'WebDriver provider runtimes do not expose port reverse.',
-} as const);
+const appStateUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'WebDriver provider runtimes do not expose a foreground app-state operation.',
+);
+const audioProbeUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'This WebDriver provider runtime does not expose the audio probe.',
+);
+const prepareUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Apple runner preparation is unavailable for WebDriver-owned devices.',
+);
+const openTargetUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'WebDriver open is supported only for its owned iOS or Android mobile-device sessions.',
+);
+const closeTargetUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'WebDriver close is supported only for its owned iOS or Android mobile-device sessions.',
+);
+const runtimeHintsUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Runtime hints are not applied to provider-owned devices.',
+);
+const portReverseUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'WebDriver provider runtimes do not expose port reverse.',
+);
 
 function webDriverLifecycleFacts(device: DeviceInfo) {
   const selectedMobileDevice =
@@ -383,13 +397,19 @@ function webDriverInteractionOperations(
   return {
     ...(facts.operations.captureSnapshot.available ? bindProviderSnapshotInteractor(resolver) : {}),
     ...(facts.operations.captureScreenshot.available
-      ? bindProviderScreenshotInteractor(resolver)
+      ? bindProviderScreenshotInteractor({
+          ...resolver,
+          captureCapabilities: defaultCaptureOnly(
+            'a WebDriver session captures through its provider',
+          ),
+        })
       : {}),
     ...(facts.operations.focusPoint.available ? bindProviderFocusInteractor(resolver) : {}),
     ...(facts.operations.typeText.available ? bindProviderTypeTextInteractor(resolver) : {}),
     ...bindProviderGestureInteractor({ ...resolver, facts: facts.operations }),
     ...(facts.operations.scrollDirection.available ? bindProviderScrollInteractor(resolver) : {}),
     ...bindAdmittedProviderInteractorOperations({
+      operations: INTERACTOR_OPERATIONS,
       ...resolver,
       facts: facts.operations,
     }),
@@ -408,7 +428,6 @@ function bindWebDriverPlatformRuntime(
   device: DeviceInfo,
   signal: AbortSignal,
 ): DeviceBinding<PlatformRuntimeOperations> {
-  const backend = device.platform === 'apple' ? 'ios-device' : 'android';
   const facts = webDriverFacts(options, device);
   const deploy = facts.operations.deployApp;
   const operations: DeviceBinding<PlatformRuntimeOperations>['operations'] = Object.freeze({
@@ -423,26 +442,6 @@ function bindWebDriverPlatformRuntime(
       facts.operations,
     ),
     ...webDriverInteractionOperations(options, device, signal, facts),
-    networkDump: async (input) => {
-      const recent = await options.host.appLogs.readRecent(input.sessionId, input.maxScanLines);
-      const dump = readRecentNetworkTrafficFromText(recent.text, {
-        ...input,
-        path: recent.path,
-        exists: recent.exists,
-        lineNumberOffset: recent.skippedLines,
-        backend,
-      });
-      return Object.freeze({
-        source: 'app-log' as const,
-        backend,
-        dump,
-        notes: Object.freeze(
-          dump.entries.length === 0
-            ? ['No HTTP(s) entries were found in recent session app logs.']
-            : [],
-        ),
-      });
-    },
     ...(deploy.available && options.deployment
       ? {
           deployApp: async (input: AppDeploymentInput) =>
@@ -490,11 +489,10 @@ function declaredCapabilityCell(
 ): RuntimeOperationFact {
   if (!params.reachable) return params.whenUnreachable;
   if (capabilitySupported(params.capabilities, params.operation)) return available;
-  return Object.freeze({
-    available: false,
-    reason: 'owner-capability-missing',
-    hint: unsupportedCapabilityMessage(params.capabilities, params.operation),
-  } as const);
+  return unavailableFact(
+    PLATFORM_RUNTIME_REASONS.ownerCapabilityMissing.reason,
+    unsupportedCapabilityMessage(params.capabilities, params.operation),
+  );
 }
 
 function webDriverFacts(
@@ -503,48 +501,9 @@ function webDriverFacts(
 ): RuntimeFacts<PlatformRuntimeOperations> {
   if (!webDriverSessionActive(options, device)) {
     return createUnavailablePlatformRuntimeFacts(device, options.owner, {
-      appLog: inactiveSession,
-      appDeployment: inactiveSession,
-      network: inactiveSession,
-      screenRecording: inactiveSession,
-      screenshot: inactiveSession,
-      viewport: inactiveSession,
-      focus: inactiveSession,
-      gesture: inactiveSession,
-      scroll: inactiveSession,
-      typeText: inactiveSession,
-      touch: inactiveSession,
-      elementText: inactiveSession,
-      back: inactiveSession,
-      home: inactiveSession,
-      orientation: inactiveSession,
-      tvRemote: inactiveSession,
-      keyboardStatus: inactiveSession,
-      keyboardDismiss: inactiveSession,
-      keyboardEnter: inactiveSession,
-      readClipboard: inactiveSession,
-      writeClipboard: inactiveSession,
-      appSwitcher: inactiveSession,
-      triggerAppEvent: inactiveSession,
-      setSetting: inactiveSession,
-      readAlert: inactiveSession,
-      awaitAlert: inactiveSession,
-      acceptAlert: inactiveSession,
-      dismissAlert: inactiveSession,
-      audioProbeCapture: inactiveSession,
-      audioProbeQuery: inactiveSession,
-      perf: inactiveSession,
-      lifecycle: applicationLifecycleOperationFacts({
-        resolveOpenTarget: inactiveSession,
-        prepareApplicationOpen: inactiveSession,
-        openApplication: inactiveSession,
-        applyRuntimeHints: inactiveSession,
-        clearRuntimeHints: inactiveSession,
-        closeApplication: inactiveSession,
-        finalizeApplicationClose: inactiveSession,
-        prepareAppleRunner: inactiveSession,
-        configureProviderPortReverse: inactiveSession,
-      }),
+      ...createFullyUnavailablePlatformRuntimeFacts(inactiveSession),
+      fold: foldUnavailable,
+      telephony: telephonyUnavailable,
     });
   }
   const deployment = options.deployment?.fact(device) ?? deploymentUnavailable;
@@ -562,17 +521,15 @@ function webDriverFacts(
     touch: typeUnavailable,
     elementText: elementTextUnavailable,
     back: backUnavailable,
-    home: homeUnavailable,
     orientation: orientationUnavailable,
     tvRemote: tvRemoteUnavailable,
-    keyboardStatus: keyboardUnavailable,
-    keyboardDismiss: keyboardUnavailable,
-    keyboardEnter: keyboardUnavailable,
-    readClipboard: clipboardUnavailable,
-    writeClipboard: clipboardUnavailable,
-    appSwitcher: appSwitcherUnavailable,
+    keyboard: keyboardUnavailable,
+    clipboard: clipboardUnavailable,
+    systemButton: systemButtonUnavailable,
+    fold: foldUnavailable,
+    telephony: telephonyUnavailable,
     triggerAppEvent: appEventUnavailable,
-    setSetting: settingsUnavailable,
+    settings: settingsUnavailable,
     readAlert: alertUnavailable,
     awaitAlert: alertUnavailable,
     acceptAlert: alertUnavailable,
@@ -609,7 +566,6 @@ function webDriverFacts(
       deployMaterializedApp: deployment,
       sendPushNotification: pushUnavailable,
       appState: appStateUnavailable,
-      networkDump: available,
       ...snapshotRuntimeOperationFacts({
         capture: snapshotCell,
         customActions: snapshotCustomActionsUnavailable,
@@ -629,29 +585,42 @@ function webDriverFacts(
         fillRef: typeUnavailable,
       }),
       // Gestures and scrolling ride the same provider interactor the captures do, so they need the
-      // same reachability. The one extra gate is the retired multi-touch policy: this provider only
-      // ever owns physical devices, and two-finger synthesis on a physical iOS device was refused
-      // before this migration exactly as it is refused here.
+      // same reachability. The one extra gate is multi-touch: this provider reaches iOS only through
+      // its own WebDriver interactor, which has no two-finger synthesis, not the Apple runner.
       ...gestureRuntimeOperationFacts({
+        unsupported: gestureUnavailable,
         plan: interactorCell(reachable, gestureUnavailable),
         directionalFling: interactorCell(reachable, gestureUnavailable),
         multiTouch: webDriverMultiTouchCell(device, reachable),
         targetAuthoredDrag: interactorCell(reachable, gestureUnavailable),
         viewport: interactorCell(reachable, gestureUnavailable),
+        // UiAutomator2 reports the display density; XCUITest has no dp to convert to.
+        ...(device.platform === 'android'
+          ? { displayDensity: interactorCell(reachable, gestureUnavailable) }
+          : {}),
       }),
       ...scrollRuntimeOperationFacts({ scroll: declared('scroll', scrollUnavailable) }),
       // `back`/`home`/`orientation` ride the same reachable interactor; `tvRemote` always throws
       // unsupported in this interactor regardless of reachability (no capability declares it).
       ...backRuntimeOperationFacts({ back: declared('back', backUnavailable) }),
-      ...homeRuntimeOperationFacts({ home: declared('home', homeUnavailable) }),
       ...orientationRuntimeOperationFacts({
         orientation: declared('orientation', orientationUnavailable),
       }),
       ...tvRemoteRuntimeOperationFacts({ tvRemote: tvRemoteUnavailable }),
+      // Dismiss rides the same reachable interactor `back`/`home` do, over the driver's
+      // hide-keyboard route. Status is the Appium keyboard probe, whose result shape is Android's
+      // IME probe, so only an Android device serves it.
       ...keyboardRuntimeOperationFacts({
-        status: keyboardUnavailable,
-        dismiss: keyboardUnavailable,
-        enter: keyboardUnavailable,
+        unsupported: keyboardUnavailable,
+        dismiss: declared('keyboard', keyboardUnavailable),
+        // Enter is proven on Android only: the newline-through-`/keys` route is written for
+        // XCUITest but has not run against it, so an iOS device refuses until it has.
+        ...(device.platform === 'android'
+          ? {
+              enter: declared('keyboard', keyboardUnavailable),
+              status: declared('keyboard', keyboardUnavailable),
+            }
+          : {}),
       }),
       // Clipboard rides the same reachable interactor `back`/`home` do; the declared-capability
       // gate stays inside the interactor, where it already lives.
@@ -662,18 +631,42 @@ function webDriverFacts(
       // Appium — which does expose the clipboard extension. The refusal moves to where it can be
       // true: the interactor, per session.
       ...clipboardRuntimeOperationFacts({
+        unsupported: clipboardUnavailable,
         read: declared('clipboard.read', clipboardUnavailable),
         write: declared('clipboard.write', clipboardUnavailable),
       }),
-      ...appSwitcherRuntimeOperationFacts({
+      ...systemButtonRuntimeOperationFacts({
+        unsupported: systemButtonUnavailable,
+        home: declared('home', homeUnavailable),
         appSwitcher: declared('appSwitcher', appSwitcherUnavailable),
+        shake: shakeUnavailable,
+        // Volume and power ride the backend's own hardware-key route and read the same
+        // declared-capability seam `home` uses; the iOS platform map declares power and the
+        // extended keys unsupported, so the declaration — not a device-kind guess — refuses them.
+        volumeUp: declared('volumeUp', hardwareButtonUnavailable),
+        volumeDown: declared('volumeDown', hardwareButtonUnavailable),
+        power: declared('power', hardwareButtonUnavailable),
+        mute: declared('mute', hardwareButtonUnavailable),
+        sleep: declared('sleep', hardwareButtonUnavailable),
+        wake: declared('wake', hardwareButtonUnavailable),
+        mediaPlayPause: declared('mediaPlayPause', hardwareButtonUnavailable),
+        mediaNext: declared('mediaNext', hardwareButtonUnavailable),
+        mediaPrevious: declared('mediaPrevious', hardwareButtonUnavailable),
+        mediaRewind: declared('mediaRewind', hardwareButtonUnavailable),
+        mediaFastForward: declared('mediaFastForward', hardwareButtonUnavailable),
       }),
+      setFoldPose: foldUnavailable,
+      sendTelephonyEvent: telephonyUnavailable,
       // The deep link opens through the same reachable interactor `open` every lifecycle command
       // drives on this provider.
       ...appEventRuntimeOperationFacts({
         triggerAppEvent: interactorCell(reachable, appEventUnavailable),
       }),
-      ...settingsRuntimeOperationFacts({ setSetting: settingsUnavailable }),
+      ...settingsRuntimeOperationFacts({
+        target: settingsUnavailable,
+        unsupported: settingsUnavailable,
+        write: {},
+      }),
       // R59 cell delta, deliberate: the retired `supportsAlertSurface` closure ADMITTED `alert` on
       // a provider-owned physical iOS device (it keyed on `appleOs === 'ios'` alone), and the
       // handler then drove the LOCAL XCTest runner against a device living in someone else's
@@ -690,19 +683,22 @@ function webDriverFacts(
       bootTarget: available,
       bootTargetHeadless: headlessUnavailable,
       listApps: appsUnavailable,
-      shutdownTarget: {
-        available: false,
-        reason: 'unsupported-provider-mode',
-        hint: 'WebDriver owns the target lifecycle for provider-owned devices.',
-      },
+      // Stated here rather than through the `network` cell: `network` is the fallback the shared
+      // hub gives every optional cell this owner leaves unclassified, so putting the network-capture
+      // reason there would report it for unrelated reads. Only this cell refuses post-session.
+      networkDump: networkCaptureUnavailable,
+      shutdownTarget: unavailableFact(
+        PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+        'WebDriver owns the target lifecycle for provider-owned devices.',
+      ),
     },
   });
 }
 
-/** Two-finger synthesis is iOS-simulator only, and this provider owns no simulators. */
+/** Two-finger synthesis is an Apple runner capability, and this provider never uses the runner. */
 function webDriverMultiTouchCell(device: DeviceInfo, reachable: boolean): RuntimeOperationFact {
   if (!reachable) return gestureUnavailable;
-  return device.platform === 'apple' ? physicalIosMultiTouchUnavailable : available;
+  return device.platform === 'apple' ? iosMultiTouchUnavailable : available;
 }
 
 /** The device shapes this provider can reach at all through its own WebDriver interactor. */

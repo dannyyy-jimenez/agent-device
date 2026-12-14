@@ -3,14 +3,29 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { assertCatalogComplete, CHECK_CATALOG, resolveCommand } from './checks.ts';
-import { DEFAULT_VITEST_MAX_WORKERS } from '../lib/vitest-concurrency.ts';
+import {
+  assertCatalogComplete,
+  CHECK_CATALOG,
+  fullCheckPlan,
+  getCheckSpec,
+  resolveCommand,
+} from './checks.ts';
 import { ALL_CHECKS, selectChecks, type CheckId, type SelectInput } from './model.ts';
+import { packageEntrySources } from '../build-entries.ts';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const PACKAGE_ENTRY_FILES = packageEntrySources(
+  (
+    JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as {
+      exports: Record<string, { import?: string }>;
+    }
+  ).exports,
+);
 
 function plan(changedFiles: string[], extra: Partial<SelectInput> = {}) {
   return selectChecks({
     changedFiles,
-    packageEntryFiles: ['src/index.ts', 'packages/selectors/src/index.ts'],
+    packageEntryFiles: PACKAGE_ENTRY_FILES,
     ...extra,
   });
 }
@@ -19,7 +34,7 @@ function ids(changedFiles: string[]): CheckId[] {
   return plan(changedFiles).checks;
 }
 
-test('production source selects static/build gates and delegates tests to Vitest', () => {
+test('production source selects static/build gates, related tests, and the full unit suite', () => {
   const result = plan(['packages/selectors/src/index.ts']);
   assert.equal(result.failOpen, false);
   for (const id of [
@@ -29,6 +44,7 @@ test('production source selects static/build gates and delegates tests to Vitest
     'layering',
     'build',
     'vitest-related',
+    'unit',
   ] as const) {
     assert.ok(result.checks.includes(id), `expected ${id}`);
   }
@@ -36,6 +52,22 @@ test('production source selects static/build gates and delegates tests to Vitest
   // Every selected check documents why it was chosen.
   for (const id of result.checks) {
     assert.ok(result.reasons.some((reason) => reason.check === id));
+  }
+});
+
+test('any production source selects the unit suite whose gates read sources as text', () => {
+  for (const file of [
+    'src/cli.ts',
+    'packages/daemon/src/index.ts',
+    'packages/kernel/src/errors.ts',
+  ]) {
+    const result = plan([file]);
+    assert.ok(
+      result.reasons.some(
+        (reason) => reason.check === 'unit' && reason.rule === 'own:unit-text-gates',
+      ),
+      file,
+    );
   }
 });
 
@@ -47,7 +79,7 @@ test('platform package source additionally selects provider-integration', () => 
 });
 
 test('unit test files delegate affected-test discovery to Vitest', () => {
-  const result = ids(['src/daemon/selectors.test.ts']);
+  const result = ids(['packages/daemon/src/selectors.test.ts']);
   assert.ok(result.includes('vitest-related'));
   assert.ok(!result.includes('unit'));
   assert.ok(!result.includes('provider-integration'));
@@ -84,12 +116,17 @@ test('android-adb stub test delegates project ownership to Vitest', () => {
   assert.ok(result.includes('vitest-related'));
 });
 
-test('Swift runner change selects both XCUITest platform builds', () => {
-  // Each platform build is its own gate in its own lane, so a Swift change owns both.
+test('Swift runner change selects every XCUITest platform build', () => {
+  // Each platform build is its own gate in its own lane, so a Swift change owns all five.
   // (The Apple device lanes ride along: the runner is what those lanes boot — device-lanes.ts.)
   assert.deepEqual(ids(['apple/runner/Sources/Runner/Main.swift']), [
+    'native-dupes',
     'swift-runner-ios',
     'swift-runner-macos',
+    'swift-runner-tvos',
+    'swift-runner-visionos',
+    'swift-runner-watchos',
+    'packaged-runner-swift',
     'replay-ios',
     'replay-ios-device',
     'replay-macos',
@@ -104,9 +141,14 @@ test('a runner XCTest source also selects the test-list and package-source check
   assert.deepEqual(
     ids(['apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests/RunnerTests+Alert.swift']),
     [
+      'native-dupes',
       'swift-runner-ios',
       'swift-runner-macos',
+      'swift-runner-tvos',
+      'swift-runner-visionos',
+      'swift-runner-watchos',
       'xctest-selection',
+      'packaged-runner-swift',
       'replay-ios',
       'replay-ios-device',
       'replay-macos',
@@ -122,12 +164,61 @@ test('a runner XCTest source also selects the test-list and package-source check
   assert.ok(!ids(['apple/runner/Sources/Runner/Main.swift']).includes('xctest-selection'));
 });
 
+test('each input of the generated runner error-code enums selects the drift check', () => {
+  for (const file of [
+    'apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests/RunnerErrorCodes.swift',
+    'packages/apple-runner/src/runner-contract.ts',
+    'scripts/generate-runner-error-codes.ts',
+  ]) {
+    assert.ok(ids([file]).includes('runner-error-codes'), file);
+  }
+  assert.ok(
+    !ids(['apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests/RunnerTests.swift']).includes(
+      'runner-error-codes',
+    ),
+  );
+});
+
+test('runner sources and their packaging scripts select the packaged-source check', () => {
+  for (const file of [
+    'apple/runner/Sources/Runner/Main.swift',
+    'apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests/RunnerAXSnapshotBridge.m',
+    'apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests/RunnerAXSnapshotBridge.h',
+    'scripts/package-apple-runner-source.mjs',
+    'scripts/strip-swift-comments.mjs',
+    'scripts/lib/packaged-runner-source.ts',
+    'scripts/lib/shipped-test-code.ts',
+  ]) {
+    assert.ok(ids([file]).includes('packaged-runner-swift'), file);
+  }
+});
+
+test('the shared foreground geometry header selects the Apple runner builds', () => {
+  // The runner's event bridge includes this bridge header by relative path, so its bytes change
+  // the compiled runner on every platform lane; a change nothing builds cannot be reviewed safely.
+  for (const check of [
+    'swift-runner-ios',
+    'swift-runner-macos',
+    'swift-runner-tvos',
+    'swift-runner-visionos',
+    'swift-runner-watchos',
+    'packaged-runner-swift',
+  ] as const) {
+    assert.ok(
+      ids(['apple/snapshot-bridge/ForegroundApplicationGeometry.h']).includes(check),
+      check,
+    );
+  }
+});
+
 test('Android helper change selects the android-helpers build', () => {
   assert.deepEqual(ids(['android/snapshot-helper/src/Main.kt']), [
+    'native-dupes',
     'android-helpers',
     'replay-android',
   ]);
   assert.deepEqual(ids(['android/ime-helper/AndroidManifest.xml']), [
+    'native-dupes',
     'android-helpers',
     'replay-android',
   ]);
@@ -146,38 +237,103 @@ test('Android package test fixture selects the unit suite instead of failing ope
         check: 'unit',
         path: fixture,
         rule: 'own:android-package-test-fixture',
-        detail: 'the Android package test fixture is consumed by the unit suite',
+        detail: 'Android package test fixtures are consumed by the unit suite',
       },
     ],
   );
 });
 
-test('MCP metadata change selects the mcp-metadata check', () => {
-  assert.deepEqual(ids(['server.json']), ['mcp-metadata']);
+test('colocated Android binary fixtures select the unit suite instead of failing open', () => {
+  const fixtures = [
+    'packages/platform-android/src/fixtures/android-manifest-binary.fixture',
+    'packages/platform-android/src/fixtures/android-manifest-apk.apk',
+  ];
+  const result = plan(fixtures);
+  assert.equal(result.failOpen, false);
+  assert.deepEqual(result.checks, ['unit']);
+  assert.deepEqual(
+    result.reasons.map((reason) => reason.path),
+    fixtures,
+  );
+  // The rule is scoped to the Android package: the same shape elsewhere stays unowned.
+  assert.equal(
+    plan(['packages/platform-harmonyos/src/fixtures/android-manifest-binary.fixture']).failOpen,
+    true,
+  );
+});
+
+test('MCP metadata change selects the mcp-metadata check and the site build that serves it', () => {
+  assert.deepEqual(ids(['server.json']), ['mcp-metadata', 'docs-links']);
+});
+
+test('every package export maps to an existing build entry source', () => {
+  assert.ok(PACKAGE_ENTRY_FILES.includes('src/sdk/index.ts'));
+  for (const file of PACKAGE_ENTRY_FILES) {
+    assert.ok(fs.existsSync(path.join(repoRoot, file)), `${file} does not exist`);
+  }
 });
 
 test('public package surface change selects the build and the published-package gate via exports', () => {
-  const result = ids(['src/index.ts']);
+  const result = ids(['src/sdk/index.ts']);
   assert.ok(result.includes('build'));
   // A public entry is the one surface a consumer resolves by name, so building it is not enough:
   // check:package proves it still imports from an install with no workspace links.
   assert.ok(result.includes('package'));
-  assert.ok(ids(['packages/selectors/src/index.ts']).includes('package'));
+  assert.ok(ids(['src/sdk/plugins.ts']).includes('package'));
 });
 
 test('docs-only change selects no checks and records the docs paths', () => {
-  const result = plan(['docs/adr/0011.md', 'README.md', 'website/page.mdx.md']);
+  const result = plan(['docs/adr/README.md', 'LICENSE', 'website/page.mdx.md']);
   assert.equal(result.failOpen, false);
   assert.deepEqual(result.checks, []);
   assert.equal(result.docsOnlyPaths.length, 3);
 });
 
+test('user docs pages and README select the docs-links and docs-prose checks', () => {
+  for (const file of [
+    'README.md',
+    'website/docs/index.md',
+    'website/docs/docs/sessions.md',
+    'website/docs/404.mdx',
+  ]) {
+    const result = plan([file]);
+    assert.deepEqual(result.checks, ['docs-links', 'docs-prose'], file);
+    assert.deepEqual(result.docsOnlyPaths, []);
+  }
+  for (const file of [
+    'website/package.json',
+    'website/astro.config.mjs',
+    'website/src/content.config.ts',
+  ]) {
+    assert.deepEqual(plan([file]).checks, ['docs-links'], file);
+  }
+  assert.deepEqual(plan(['website/docs/docs/commands.md']).checks, [
+    'command-docs',
+    'docs-links',
+    'docs-prose',
+  ]);
+  // The capabilities page carries generated facts as well as prose, so it owns the
+  // drift gate on top of the prose and link gates.
+  assert.deepEqual(plan(['website/docs/docs/capabilities.md']).checks, [
+    'capabilities-matrix',
+    'docs-links',
+    'docs-prose',
+  ]);
+  assert.deepEqual(plan(['website/docs/public/logo.svg']).checks, []);
+});
+
 test('agent guidance owns its focused contract instead of disappearing as docs-only', () => {
-  for (const file of ['AGENTS.md', 'CONTEXT.md', 'docs/agents/testing.md']) {
+  for (const file of ['AGENTS.md', 'docs/agents/review.md', 'docs/adr/FORMAT.md']) {
     const result = plan([file]);
     assert.deepEqual(result.checks, ['agent-guidance']);
     assert.deepEqual(result.docsOnlyPaths, []);
   }
+});
+
+test('an ADR record owns the citation guard instead of disappearing as docs-only', () => {
+  const result = plan(['docs/adr/0011-interactive-replay.md']);
+  assert.deepEqual(result.checks, ['adr-citations']);
+  assert.deepEqual(result.docsOnlyPaths, []);
 });
 
 test('test app source selects root lint and format plus its isolated typecheck', () => {
@@ -214,6 +370,23 @@ test('unknown path fails open to the full check set', () => {
   assert.equal(result.failOpen, true);
   assert.deepEqual(result.checks, [...ALL_CHECKS]);
   assert.equal(result.failOpenReasons[0]?.rule, 'unknown-path');
+});
+
+test('a payload capture inside a package selects the unit lane', () => {
+  // Recorded tool responses checked in beside the module that parses them (#2683). Before this rule
+  // a capture edit failed the gate open, which punished adding evidence rather than the absence of it.
+  for (const file of [
+    'packages/platform-apple/src/core/__tests__/fixtures/ios-device-info-details.json',
+    'packages/platform-apple/src/snapshot-source/fixtures/wire-vocabulary.json',
+  ]) {
+    const result = plan([file]);
+    assert.equal(result.failOpen, false, file);
+    assert.ok(result.checks.includes('unit'), file);
+    assert.ok(
+      result.reasons.some((reason) => reason.rule === 'own:package-capture'),
+      file,
+    );
+  }
 });
 
 test('a non-.ts fixture under an owned root fails open (format alone is not ownership)', () => {
@@ -281,7 +454,7 @@ test('workflow/tooling and selector implementation changes fail open', () => {
     plan(['scripts/check-affected/model.ts']).failOpenReasons[0]?.rule,
     'selector-owning',
   );
-  assert.deepEqual(plan(['docs/agents/testing.md']).checks, ['agent-guidance']);
+  assert.deepEqual(plan(['docs/agents/review.md']).checks, ['agent-guidance']);
 });
 
 test('a fail-open path in a mixed changeset forces the full set', () => {
@@ -319,6 +492,21 @@ test('every catalog command resolves against the real package scripts', () => {
     '--base',
     'origin/dev',
   ]);
+  assert.deepEqual(resolveCommand(fallow, scripts, undefined), ['pnpm', 'run', 'check:fallow']);
+});
+
+test('the full plan is the catalog without vitest-related, host-locked suites last', () => {
+  const { checks, failOpen } = fullCheckPlan();
+  assert.equal(failOpen, false);
+  assert.deepEqual(
+    [...checks].sort(),
+    CHECK_CATALOG.map((spec) => spec.id)
+      .filter((id) => id !== 'vitest-related')
+      .sort(),
+  );
+  const firstLocked = checks.findIndex((id) => getCheckSpec(id).hostLocked);
+  assert.ok(firstLocked > 0);
+  assert.ok(checks.slice(firstLocked).every((id) => getCheckSpec(id).hostLocked));
 });
 
 test('a missing package script makes command resolution throw', () => {
@@ -340,34 +528,98 @@ test('unit and coverage checks preserve their package-script owners', () => {
 
 test('vitest-related delegates changed paths to Vitest instead of modeling projects', () => {
   const related = CHECK_CATALOG.find((entry) => entry.id === 'vitest-related')!;
-  assert.deepEqual(resolveCommand(related, {}, 'origin/main', ['src/a.ts', 'test/fixture.ts']), [
-    'pnpm',
-    'exec',
-    'vitest',
-    'related',
-    '--run',
-    '--passWithNoTests',
-    `--maxWorkers=${DEFAULT_VITEST_MAX_WORKERS}`,
-    'src/a.ts',
-    'test/fixture.ts',
-  ]);
+  assert.deepEqual(
+    resolveCommand(related, {}, 'origin/main', {
+      changedFiles: ['src/a.ts', 'test/fixture.ts'],
+      unitSuiteRuns: false,
+    }),
+    [
+      'pnpm',
+      'exec',
+      'vitest',
+      'related',
+      '--run',
+      '--passWithNoTests',
+      'src/a.ts',
+      'test/fixture.ts',
+    ],
+  );
+  assert.equal(
+    resolveCommand(related, {}, 'origin/main', {
+      changedFiles: ['src/a.ts'],
+      unitSuiteRuns: true,
+    }).some((arg) => arg.startsWith('--maxWorkers=')),
+    false,
+    'worker sizing belongs to vitest.config.ts',
+  );
 });
 
-// Guards the catalog against reality, not fixtures: the self-test above uses a
-// hand-built scripts map, so this resolves every catalog entry against the real
-// package.json. A renamed/removed script fails here instead of
-// leaving `pnpm check:affected` broken on the exact command the docs advertise.
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+test('every configured scan root selects native duplication regardless of extension', () => {
+  const config: { path: string[] } = JSON.parse(
+    fs.readFileSync(path.join(repoRoot, '.jscpd-native.json'), 'utf8'),
+  );
+  for (const root of config.path) {
+    for (const extension of ['mm', 'future']) {
+      const file = path.posix.join(root, 'duplication-probe', `Source.${extension}`);
+      assert.ok(
+        plan([file]).reasons.some(
+          (entry) => entry.check === 'native-dupes' && entry.rule === 'own:native-dupes',
+        ),
+        file,
+      );
+    }
+    const neighbor = path.posix.join(`${root}-neighbor`, 'Source.mm');
+    assert.ok(!plan([neighbor]).reasons.some((entry) => entry.rule === 'own:native-dupes'));
+  }
+  assert.ok(!ids(['packages/platform-apple/src/core/app-resolution.ts']).includes('native-dupes'));
+  for (const file of ['.jscpd-native.json', 'native-dupes-baseline.json']) {
+    assert.equal(plan([file]).failOpen, true);
+    assert.ok(ids([file]).includes('native-dupes-model'), file);
+  }
+});
 
-test('catalog resolves against the real package.json', () => {
-  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as {
-    scripts?: Record<string, string>;
-  };
-  const scripts = pkg.scripts ?? {};
-  for (const spec of CHECK_CATALOG) {
-    assert.doesNotThrow(
-      () => resolveCommand(spec, scripts, 'origin/main'),
-      `catalog entry "${spec.id}" must resolve against the real package.json`,
-    );
+test('managed engine and loading changes retain every Maestro oracle lane', () => {
+  for (const file of [
+    'packages/maestro/src/plugin.ts',
+    'packages/plugins/src/registry.ts',
+    'packages/plugins/src/replay-backend.ts',
+    'packages/plugins/src/store.ts',
+    'packages/plugins/src/discovery.ts',
+    'packages/plugins/src/validate.ts',
+    'packages/replay-port/src/daemon-port/replay-backend-registry.ts',
+  ]) {
+    const result = plan([file]);
+    assert.equal(result.failOpen, false, file);
+    assert.ok(result.checks.includes('maestro-conformance'), file);
+    assert.ok(result.checks.includes('maestro-differential'), file);
+  }
+});
+
+test('Maestro conformance Vitest inputs retain their registered unit runner', () => {
+  for (const file of [
+    'packages/maestro/test/conformance/conformance-selector-projection.test.ts',
+    'packages/maestro/test/conformance/conformance-selector-projection.ts',
+    'packages/maestro/test/conformance/conformance-normalize.ts',
+  ]) {
+    assert.ok(fs.existsSync(path.join(repoRoot, file)), file);
+    const result = plan([file]);
+    assert.equal(result.failOpen, false, file);
+    assert.ok(result.checks.includes('unit'), `unit must run for ${file}`);
+  }
+});
+
+test('managed engine non-source inputs retain conservative full selection', () => {
+  for (const file of [
+    'packages/maestro/package.json',
+    'build/maestro/tsdown.config.ts',
+    'packages/maestro/test/package-artifact.test.mjs',
+    'packages/replay-port/package.json',
+    'packages/replay-port/test/artifact.test.mjs',
+  ]) {
+    const result = plan([file]);
+    assert.equal(result.failOpen, true, file);
+    assert.ok(result.checks.includes('build'), file);
+    assert.ok(result.checks.includes('typecheck'), file);
+    assert.ok(result.checks.includes('package'), file);
   }
 });

@@ -3,29 +3,38 @@
  * Simulator snapshot; importing this facet keeps the platform package's startup surface inert.
  */
 export type {
-  SnapshotSourceFailure,
-  SnapshotSourceFailureKind,
   SnapshotSourceLimits,
-  SnapshotSourceOutcome,
   SnapshotSourceRequest,
   SnapshotSourceTarget,
 } from './snapshot-source/types.ts';
 
-import type { SnapshotSourceOutcome, SnapshotSourceRequest } from './snapshot-source/types.ts';
+import type { SnapshotSourceOutcome } from '@agent-device/capture-kit/snapshot-source-channel';
+import type { HostEnvironment } from '@agent-device/kernel/source-value';
+
+import type { SnapshotSourceRequest } from './snapshot-source/types.ts';
 
 export type SimulatorSnapshotSource = Readonly<{
   acquire(request: SnapshotSourceRequest): Promise<SnapshotSourceOutcome>;
+  /**
+   * Names the primary foreground owner; throws its typed `SnapshotSourceError` on failure. Only the
+   * snapshot-first owner capture reads it, so a source without it makes that capture refuse.
+   */
+  readForegroundOwner?(
+    request: import('./snapshot-source/adapter.ts').SimulatorForegroundOwnerRequest,
+  ): Promise<import('./snapshot-source/protocol.ts').SnapshotBridgeForegroundOwner>;
   close(): Promise<void>;
 }>;
 
-export function createSimulatorSnapshotSource(): SimulatorSnapshotSource {
+export function createSimulatorSnapshotSource(host: HostEnvironment): SimulatorSnapshotSource {
   let implementation:
-    | Promise<import('./snapshot-source/adapter.ts').SimulatorSnapshotSource>
+    | Promise<import('./snapshot-source/adapter.ts').SimulatorBridgeSnapshotSource>
     | undefined;
   let closed = false;
   const load = async () => {
-    implementation ??= import('./snapshot-source/adapter.ts').then(
-      ({ createSimulatorSnapshotSource: create }) => create(),
+    implementation ??= import('./snapshot-source/host.ts').then(({ createSnapshotSourceHost }) =>
+      import('./snapshot-source/adapter.ts').then(({ createSimulatorSnapshotSource: create }) =>
+        create({ host: createSnapshotSourceHost(host) }),
+      ),
     );
     return await implementation;
   };
@@ -38,6 +47,13 @@ export function createSimulatorSnapshotSource(): SimulatorSnapshotSource {
         };
       }
       return await (await load()).acquire(request);
+    },
+    readForegroundOwner: async (request) => {
+      if (closed) {
+        const { snapshotSourceError } = await import('./snapshot-source/errors.ts');
+        throw snapshotSourceError('unsupported', 'source-closed');
+      }
+      return await (await load()).readForegroundOwner(request);
     },
     close: async () => {
       closed = true;

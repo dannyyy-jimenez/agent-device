@@ -1,45 +1,435 @@
+import fs from 'node:fs';
 import {
   type DeviceBinding,
-  type DeviceBindingIntent,
-  type RuntimeProviderMode,
   localRuntimeOwner,
-  managedBindingFence,
-  managedLocalRuntimeOwner,
   providerRuntimeOwner,
 } from '@agent-device/contracts/platform-runtime';
 import type {
   PlatformRuntimeHost,
   PlatformRuntimeOperations,
   PlatformRuntimeOwner,
-  PlatformRuntimeProviderModule,
 } from '@agent-device/contracts/platform-runtime-operations';
 import { applicationLifecycleOperationFacts } from '@agent-device/contracts/application-lifecycle-runtime';
 import { createUnavailablePlatformRuntimeFacts } from '@agent-device/contracts/platform-runtime-unavailable';
 import { screenshotRuntimeOperationFacts } from '@agent-device/contracts/screenshot-runtime';
 import { viewportRuntimeOperationFacts } from '@agent-device/contracts/viewport-runtime';
 import type { DeviceInfo } from '@agent-device/kernel/device';
-import { createLimrunRuntime } from '@agent-device/provider-limrun';
-import { describe, expect, test, vi } from 'vitest';
-import { handleSessionStateCommands } from './daemon/handlers/session-state.ts';
-import { createRequestRuntimeBindings } from './daemon/request-runtime-binding.ts';
-import { makeSessionStore } from './__tests__/test-utils/store-factory.ts';
-import { withTestDeviceInventory } from './__tests__/test-utils/device-inventory-gateways.ts';
+import { AppError, normalizeError } from '@agent-device/kernel/errors';
+import { withDiagnosticsScope } from '@agent-device/host-kit/diagnostics';
+import { createLimrunRuntime } from '@agent-device/limrun/runtime';
+import { describe, expect, expectTypeOf, test, vi } from 'vitest';
+import type { AgentDeviceHost } from './sdk/host-types.ts';
+import { resolveDaemonPaths } from '@agent-device/daemon-contracts/daemon-resolution';
+import { createTestHostEnvironment, mkdtempForTestSync } from '@agent-device/test-kit';
+import { startDaemonRuntime } from '@agent-device/daemon';
+import { composeDaemonRuntimeDeps } from './daemon-composition.ts';
 import { createComposedPlatformRuntimeGateway } from './platform-runtime-gateway.ts';
 import {
   gatewayFixture as gateway,
+  runtimeModuleRegistryFixture as moduleRegistry,
   gatewayFixtureDevice as device,
   gatewayFixtureScope as scope,
   LIFECYCLE_FACETS,
   limrunTestDependencies,
-  localFamilyRuntimeFixture,
-  REVIEWED_MANAGED_OPERATION,
-  managedGatewayScope,
   providerLifecycleOwnerFixture as providerLifecycleOwner,
   providerRuntimeFixture as providerRuntime,
   runtimeOwnerFixture as runtimeOwner,
 } from './platform-runtime-gateway.fixtures.ts';
 
 describe('composed platform runtime gateway', () => {
+  test('the SDK close report exposes each platform owner outcome', () => {
+    expectTypeOf<Awaited<ReturnType<AgentDeviceHost['close']>>['platformOwners']>().toEqualTypeOf<
+      'closed' | 'pending' | 'failed'
+    >();
+  });
+
+  test.each(['bind', 'inspectFacts'] as const)(
+    'shutdown settles a loading owner without starting its suspended %s',
+    async (operation) => {
+      const ref = providerRuntimeOwner('limrun', 'loading');
+      const shutdown = vi.fn(async () => {});
+      const owner = runtimeOwner({ ref });
+      const bind = vi.fn(owner.bind);
+      const inspectFacts = vi.fn(owner.inspectFacts);
+      let finishLoad!: () => void;
+      const loadReady = new Promise<void>((resolve) => {
+        finishLoad = resolve;
+      });
+      const registration = providerRuntime({
+        ref,
+        load: async () => {
+          await loadReady;
+          return { ...owner, bind, inspectFacts, shutdown };
+        },
+      });
+      const runtimeGateway = gateway([registration]);
+      const pending =
+        operation === 'bind'
+          ? runtimeGateway.bind({
+              device,
+              intent: { kind: 'exact-owner', owner: ref, fence: { token: 'fence', generation: 1 } },
+              scope,
+            })
+          : runtimeGateway.inspectFacts(device);
+      const refused = expect(pending).rejects.toMatchObject({
+        code: 'COMMAND_FAILED',
+        details: { reason: 'runtime-gateway-shut-down' },
+      });
+      const closing = runtimeGateway.shutdown();
+      finishLoad();
+      await refused;
+      await closing;
+      expect(bind).not.toHaveBeenCalled();
+      expect(inspectFacts).not.toHaveBeenCalled();
+      expect(shutdown).toHaveBeenCalledOnce();
+    },
+  );
+  test('an unfinished owner load does not delay shutdown of a loaded owner', async () => {
+    const readyRef = providerRuntimeOwner('limrun', 'ready');
+    const loadingRef = providerRuntimeOwner('limrun', 'loading');
+    const readyShutdown = vi.fn(async () => {});
+    const lateShutdown = vi.fn(async () => {});
+    let finishLoad!: () => void;
+    const loadReady = new Promise<void>((resolve) => {
+      finishLoad = resolve;
+    });
+    const runtimeGateway = gateway([
+      providerRuntime({
+        ref: readyRef,
+        load: async () => ({ ...runtimeOwner({ ref: readyRef }), shutdown: readyShutdown }),
+      }),
+      providerRuntime({
+        ref: loadingRef,
+        load: async () => {
+          await loadReady;
+          return { ...runtimeOwner({ ref: loadingRef }), shutdown: lateShutdown };
+        },
+      }),
+    ]);
+    await runtimeGateway.bind({
+      device,
+      intent: { kind: 'exact-owner', owner: readyRef, fence: { token: 'ready', generation: 1 } },
+      scope,
+    });
+    const loading = runtimeGateway.bind({
+      device,
+      intent: {
+        kind: 'exact-owner',
+        owner: loadingRef,
+        fence: { token: 'loading', generation: 1 },
+      },
+      scope,
+    });
+    const refused = expect(loading).rejects.toMatchObject({
+      details: { reason: 'runtime-gateway-shut-down' },
+    });
+    const closing = runtimeGateway.shutdown();
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(readyShutdown).toHaveBeenCalledOnce();
+      expect(lateShutdown).not.toHaveBeenCalled();
+    } finally {
+      finishLoad();
+      await refused;
+      await closing;
+    }
+    expect(readyShutdown).toHaveBeenCalledOnce();
+    expect(lateShutdown).toHaveBeenCalledOnce();
+  });
+  test('records a known owner failure while another owner load remains pending', async () => {
+    const failedRef = providerRuntimeOwner('limrun', 'failed');
+    const loadingRef = providerRuntimeOwner('limrun', 'loading');
+    const failedShutdown = vi.fn(async () => {
+      throw new AppError('COMMAND_FAILED', 'owner refused', {
+        reason: 'owner-test-refusal',
+        observedAtNs: 9_007_199_254_740_993n,
+      });
+    });
+    const lateShutdown = vi.fn(async () => {});
+    let finishLoad!: () => void;
+    const loadReady = new Promise<void>((resolve) => {
+      finishLoad = resolve;
+    });
+    const runtimeGateway = gateway([
+      providerRuntime({
+        ref: failedRef,
+        load: async () => ({ ...runtimeOwner({ ref: failedRef }), shutdown: failedShutdown }),
+      }),
+      providerRuntime({
+        ref: loadingRef,
+        load: async () => {
+          await loadReady;
+          return { ...runtimeOwner({ ref: loadingRef }), shutdown: lateShutdown };
+        },
+      }),
+    ]);
+    await runtimeGateway.bind({
+      device,
+      intent: { kind: 'exact-owner', owner: failedRef, fence: { token: 'failed', generation: 1 } },
+      scope,
+    });
+    const loading = runtimeGateway.bind({
+      device,
+      intent: {
+        kind: 'exact-owner',
+        owner: loadingRef,
+        fence: { token: 'loading', generation: 1 },
+      },
+      scope,
+    });
+    const refused = expect(loading).rejects.toMatchObject({
+      details: { reason: 'runtime-gateway-shut-down' },
+    });
+    const logPath = `${mkdtempForTestSync('gateway-partial-close-')}/events.ndjson`;
+    await withDiagnosticsScope({ debug: true, logPath }, async () => {
+      const closing = runtimeGateway.shutdown();
+      let settled = false;
+      void closing.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      const rejected = expect(closing).rejects.toMatchObject({
+        details: { reason: 'platform-owner-shutdown-failed' },
+      });
+      try {
+        await vi.waitFor(() => {
+          expect(fs.existsSync(logPath)).toBe(true);
+          const rows = fs
+            .readFileSync(logPath, 'utf8')
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line));
+          expect(rows).toContainEqual(
+            expect.objectContaining({
+              phase: 'platform_runtime_owner_shutdown_failed',
+              data: {
+                owner: failedRef,
+                error: expect.objectContaining({
+                  code: 'COMMAND_FAILED',
+                  details: { reason: 'owner-test-refusal', observedAtNs: '9007199254740993' },
+                }),
+              },
+            }),
+          );
+        });
+        expect(settled).toBe(false);
+        expect(failedShutdown).toHaveBeenCalledOnce();
+        expect(lateShutdown).not.toHaveBeenCalled();
+      } finally {
+        finishLoad();
+        await refused;
+        await rejected;
+      }
+    });
+    expect(lateShutdown).toHaveBeenCalledOnce();
+  });
+  test('daemon reports a composed owner failure with bigint details and completes cleanup', async () => {
+    const ref = providerRuntimeOwner('limrun', 'failed');
+    const shutdown = vi.fn(async () => {
+      throw new AppError('COMMAND_FAILED', 'owner refused', {
+        reason: 'owner-test-refusal',
+        hint: 'Inspect the original owner failure.',
+        observedAtNs: 9_007_199_254_740_993n,
+      });
+    });
+    const registration = providerRuntime({
+      ref,
+      load: async () => ({ ...runtimeOwner({ ref }), shutdown }),
+    });
+    const composed = gateway([registration]);
+    await composed.bind({
+      device,
+      intent: { kind: 'exact-owner', owner: ref, fence: { token: 'fence', generation: 1 } },
+      scope,
+    });
+    const stateDir = mkdtempForTestSync('agent-device-owner-failure-');
+    const paths = resolveDaemonPaths(stateDir);
+    const finalize = vi.fn(async () => ['runner']);
+    const pluginClose = vi.fn(async () => []);
+    const clearLock = vi.fn(async () => {});
+    const runtime = await startDaemonRuntime({
+      host: createTestHostEnvironment({
+        env: {
+          ...process.env,
+          AGENT_DEVICE_STATE_DIR: stateDir,
+          AGENT_DEVICE_DAEMON_IDLE_TIMEOUT_MS: '0',
+          AGENT_DEVICE_DAEMON_SERVER_MODE: 'http',
+        },
+      }),
+      stderr: { write: () => {} },
+      stdout: { write: () => {} },
+      composeDeps: async (input) => {
+        const deps = await composeDaemonRuntimeDeps(input, []);
+        const applicationLifecycle = deps.deviceRuntimeGateway.applicationLifecycle;
+        if (!applicationLifecycle)
+          throw new Error('Root composition must supply application lifecycle');
+        return {
+          ...deps,
+          deviceRuntimeGateway: {
+            ...composed,
+            applicationLifecycle: {
+              ...applicationLifecycle,
+              finalizeDaemonShutdown: finalize,
+            },
+          },
+          shutdownProviderRuntimes: pluginClose,
+          ownerLifecycle: { ...deps.ownerLifecycle, clearDaemonLockConfiguration: clearLock },
+        };
+      },
+    });
+    const report = await runtime.close();
+    expect(report.platformOwners).toBe('failed');
+    expect(report.runners.stopped).toEqual(['runner']);
+    const log = fs.readFileSync(paths.logPath, 'utf8');
+    const diagnostics = log
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    const diagnostic = diagnostics.find(
+      ({ phase }) => phase === 'daemon_shutdown_platform_owner_failed',
+    );
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({
+        phase: 'platform_runtime_owner_shutdown_failed',
+        data: expect.objectContaining({ owner: ref }),
+      }),
+    );
+    expect(diagnostic.data.error).toMatchObject({
+      code: 'COMMAND_FAILED',
+      details: {
+        reason: 'platform-owner-shutdown-failed',
+        failures: [{ owner: ref, error: { code: 'COMMAND_FAILED', message: 'owner refused' } }],
+      },
+    });
+    expect(diagnostic.data.error.details.failures[0].error.details.observedAtNs).toBe(
+      '9007199254740993',
+    );
+    expect(diagnostic.data).not.toHaveProperty('failures');
+    expect(log).toContain('daemon_shutdown_platform_owner_failed');
+    expect(log).toContain('owner refused');
+    expect(log).toContain('owner-test-refusal');
+    expect(log).toContain('Inspect the original owner failure.');
+    expect(fs.existsSync(paths.infoPath)).toBe(true);
+    expect(fs.existsSync(paths.lockPath)).toBe(true);
+    expect(clearLock).not.toHaveBeenCalled();
+    expect(pluginClose).toHaveBeenCalledOnce();
+    expect(finalize).toHaveBeenCalledOnce();
+    expect(await runtime.close()).toBe(report);
+    expect(shutdown).toHaveBeenCalledOnce();
+  });
+  test.each([
+    [1, 'owner refused'],
+    [2, 'owner tool missing'],
+  ] as const)(
+    'settles all owners and preserves %i failure(s) across concurrent and repeated shutdown',
+    async (failureCount, expectedFailureMessage) => {
+      const failedRef = providerRuntimeOwner('limrun', 'failed');
+      const secondFailedRef = providerRuntimeOwner('limrun', 'second-failed');
+      const healthyRef = providerRuntimeOwner('limrun', 'healthy');
+      const failure = new Error('owner refused');
+      const failedShutdown = vi.fn(async () => {
+        throw failure;
+      });
+      const secondFailure = new AppError('TOOL_MISSING', 'owner tool missing', {
+        reason: 'owner-tool-missing',
+        hint: 'Inspect owner tooling.',
+        diagnosticId: 'owner-tool-diagnostic',
+      });
+      const secondShutdown = vi.fn(async () => {
+        throw secondFailure;
+      });
+      const healthyShutdown = vi.fn(async () => {});
+      const failed = providerRuntime({
+        ref: failedRef,
+        load: async () => ({ ...runtimeOwner({ ref: failedRef }), shutdown: failedShutdown }),
+      });
+      const healthy = providerRuntime({
+        ref: healthyRef,
+        load: async () => ({ ...runtimeOwner({ ref: healthyRef }), shutdown: healthyShutdown }),
+      });
+      const secondFailed = providerRuntime({
+        ref: secondFailedRef,
+        load: async () => ({ ...runtimeOwner({ ref: secondFailedRef }), shutdown: secondShutdown }),
+      });
+      const runtimeGateway = gateway(
+        failureCount === 1 ? [failed, healthy] : [failed, secondFailed, healthy],
+      );
+      for (const ref of failureCount === 1
+        ? [failedRef, healthyRef]
+        : [failedRef, secondFailedRef, healthyRef]) {
+        await runtimeGateway.bind({
+          device,
+          intent: { kind: 'exact-owner', owner: ref, fence: { token: 'fence', generation: 1 } },
+          scope,
+        });
+      }
+
+      const first = runtimeGateway.shutdown();
+      const second = runtimeGateway.shutdown();
+      const results = await Promise.allSettled([first, second]);
+      for (const result of results) {
+        expect(result.status).toBe('rejected');
+        if (result.status === 'rejected') {
+          expect(result.reason).toBeInstanceOf(AppError);
+          expect(normalizeError(result.reason)).toMatchObject({
+            code: 'COMMAND_FAILED',
+            retriable: false,
+            details: {
+              reason: 'platform-owner-shutdown-failed',
+              failures: [
+                {
+                  owner: failedRef,
+                  error: expect.objectContaining({ code: 'UNKNOWN', message: 'owner refused' }),
+                },
+                ...(failureCount === 2
+                  ? [
+                      {
+                        owner: secondFailedRef,
+                        error: expect.objectContaining({
+                          code: 'TOOL_MISSING',
+                          hint: 'Inspect owner tooling.',
+                          diagnosticId: 'owner-tool-diagnostic',
+                        }),
+                      },
+                    ]
+                  : []),
+              ],
+            },
+          });
+          expect(result.reason.message).toContain('owner refused');
+          expect(result.reason.message).toContain(expectedFailureMessage);
+          expect(normalizeError(result.reason).hint).toContain('Cleanup is unconfirmed');
+          expect(normalizeError(result.reason).hint).toContain('verify claim ownership');
+          if (failureCount === 1) expect(result.reason.cause).toBe(failure);
+          else expect(result.reason.cause.errors).toEqual([failure, secondFailure]);
+        }
+      }
+      await expect(runtimeGateway.shutdown()).rejects.toBe(
+        (results[0] as PromiseRejectedResult).reason,
+      );
+      expect(failedShutdown).toHaveBeenCalledOnce();
+      expect(healthyShutdown).toHaveBeenCalledOnce();
+      expect(secondShutdown).toHaveBeenCalledTimes(failureCount === 2 ? 1 : 0);
+      await expect(
+        runtimeGateway.bind({
+          device,
+          intent: {
+            kind: 'exact-owner',
+            owner: healthyRef,
+            fence: { token: 'fence', generation: 1 },
+          },
+          scope,
+        }),
+      ).rejects.toMatchObject({
+        code: 'COMMAND_FAILED',
+        details: { reason: 'runtime-gateway-shut-down' },
+      });
+    },
+  );
   test('loads only the selected Apple owner for screenshot facts and binding', async () => {
     const appleDevice: DeviceInfo = {
       platform: 'apple',
@@ -63,17 +453,15 @@ describe('composed platform runtime gateway', () => {
       scroll: unavailable,
       typeText: unavailable,
       back: unavailable,
-      home: unavailable,
       orientation: unavailable,
       tvRemote: unavailable,
-      keyboardStatus: unavailable,
-      keyboardDismiss: unavailable,
-      keyboardEnter: unavailable,
-      readClipboard: unavailable,
-      writeClipboard: unavailable,
-      appSwitcher: unavailable,
+      keyboard: unavailable,
+      clipboard: unavailable,
+      systemButton: unavailable,
+      fold: unavailable,
+      telephony: unavailable,
       triggerAppEvent: unavailable,
-      setSetting: unavailable,
+      settings: unavailable,
       readAlert: unavailable,
       awaitAlert: unavailable,
       acceptAlert: unavailable,
@@ -100,7 +488,7 @@ describe('composed platform runtime gateway', () => {
         ...screenshotRuntimeOperationFacts({ capture: { available: true } }),
       },
     };
-    const captureScreenshot = vi.fn(async () => undefined);
+    const captureScreenshot = vi.fn(async () => ({}));
     const binding: DeviceBinding<PlatformRuntimeOperations> = {
       device: appleDevice,
       owner,
@@ -119,9 +507,9 @@ describe('composed platform runtime gateway', () => {
       throw new Error('unselected web runtime must stay lazy');
     });
     const runtimeGateway = createComposedPlatformRuntimeGateway({
-      modules: new Map([
-        ['apple', { family: 'apple', loadRuntime: appleLoad }],
-        ['web', { family: 'web', loadRuntime: webLoad }],
+      modules: moduleRegistry([
+        { family: 'apple', loadRuntime: appleLoad },
+        { family: 'web', loadRuntime: webLoad },
       ]),
       loadHost: async () => ({}) as PlatformRuntimeHost,
     });
@@ -164,17 +552,15 @@ describe('composed platform runtime gateway', () => {
       touch: unavailable,
       elementText: unavailable,
       back: unavailable,
-      home: unavailable,
       orientation: unavailable,
       tvRemote: unavailable,
-      keyboardStatus: unavailable,
-      keyboardDismiss: unavailable,
-      keyboardEnter: unavailable,
-      readClipboard: unavailable,
-      writeClipboard: unavailable,
-      appSwitcher: unavailable,
+      keyboard: unavailable,
+      clipboard: unavailable,
+      systemButton: unavailable,
+      fold: unavailable,
+      telephony: unavailable,
       triggerAppEvent: unavailable,
-      setSetting: unavailable,
+      settings: unavailable,
       readAlert: unavailable,
       awaitAlert: unavailable,
       acceptAlert: unavailable,
@@ -219,9 +605,9 @@ describe('composed platform runtime gateway', () => {
       throw new Error('unselected Apple runtime must stay lazy');
     });
     const runtimeGateway = createComposedPlatformRuntimeGateway({
-      modules: new Map([
-        ['web', { family: 'web', loadRuntime: webLoad }],
-        ['apple', { family: 'apple', loadRuntime: appleLoad }],
+      modules: moduleRegistry([
+        { family: 'web', loadRuntime: webLoad },
+        { family: 'apple', loadRuntime: appleLoad },
       ]),
       loadHost: async () => ({}) as PlatformRuntimeHost,
     });
@@ -256,7 +642,7 @@ describe('composed platform runtime gateway', () => {
     } as unknown as PlatformRuntimeHost;
     const loadHost = vi.fn(async () => host);
     const runtimeGateway = createComposedPlatformRuntimeGateway({
-      modules: new Map(),
+      modules: moduleRegistry(),
       loadHost,
     });
     const lifecycle = runtimeGateway.applicationLifecycle;
@@ -303,7 +689,7 @@ describe('composed platform runtime gateway', () => {
     expect(unrelatedLoad).not.toHaveBeenCalled();
   });
 
-  test('keeps a stale Limrun Android id unavailable through the production handler without binding or local fallback', async () => {
+  test('keeps a stale Limrun Android id unavailable without binding or local fallback', async () => {
     const registration = createLimrunRuntime(
       { apiKey: 'test-key', runtimeInstance: 'test-instance' },
       limrunTestDependencies,
@@ -340,46 +726,23 @@ describe('composed platform runtime gateway', () => {
       throw new Error('stale Limrun identity must not fall back to local Android');
     });
     const runtimeGateway = createComposedPlatformRuntimeGateway({
-      modules: new Map([['android', { family: 'android', loadRuntime: localLoad }]]),
+      modules: moduleRegistry([{ family: 'android', loadRuntime: localLoad }]),
       loadHost: async () => ({}) as PlatformRuntimeHost,
       providerRuntimes: [registration.runtime],
       providerModules: [{ runtime: registration.runtime, module: providerModule }],
     });
 
-    const bindings = createRequestRuntimeBindings({
-      gateway: runtimeGateway,
-      scope,
-      admitDeviceClaim: async () => {},
-    });
     try {
-      const response = await withTestDeviceInventory(
-        { local: async () => [staleDevice] },
-        async () =>
-          await handleSessionStateCommands({
-            req: {
-              token: 't',
-              session: 'default',
-              command: 'appstate',
-              positionals: [],
-              flags: { platform: 'android', device: staleDevice.name },
-            },
-            sessionName: 'default',
-            sessionStore: makeSessionStore('agent-device-stale-limrun-'),
-            inspectFacts: bindings.inspectFacts,
-            bindDevice: bindings.bindDevice,
-          }),
-      );
-
-      expect(response?.ok).toBe(false);
-      if (response && !response.ok) {
-        expect(response.error.code).toBe('UNSUPPORTED_OPERATION');
-        expect(response.error.hint).toMatch(/matching live provider session/i);
-      }
+      const facts = await runtimeGateway.inspectFacts(staleDevice);
+      expect(facts.operations.appState).toMatchObject({
+        available: false,
+        reason: 'owner-capability-missing',
+        hint: 'Limrun requires a matching live provider session for this device.',
+      });
       expect(inspectCount).toBe(1);
       expect(bindCount).toBe(0);
       expect(localLoad).not.toHaveBeenCalled();
     } finally {
-      await bindings[Symbol.asyncDispose]();
       await runtimeGateway.shutdown();
       await registration.runtime.shutdown();
     }
@@ -405,38 +768,6 @@ describe('composed platform runtime gateway', () => {
     });
     expect(binding.owner).toEqual(ref);
     expect(ownsDevice).not.toHaveBeenCalled();
-  });
-
-  test('an exact managed local owner is unavailable until a managed owner registration exists', async () => {
-    const hostLoad = vi.fn(async () => ({}) as PlatformRuntimeHost);
-    const localLoad = vi.fn(async () =>
-      runtimeOwner({ ref: localRuntimeOwner('apple'), providerMode: 'local' }),
-    );
-    const registration = providerRuntime({ ref: providerRuntimeOwner('limrun', 'stable') });
-    const runtimeGateway = createComposedPlatformRuntimeGateway({
-      modules: new Map([['apple', { family: 'apple', loadRuntime: localLoad }]]),
-      loadHost: hostLoad,
-      providerRuntimes: [registration.runtime],
-      providerModules: [registration],
-    });
-
-    await expect(
-      runtimeGateway.bind({
-        device,
-        intent: {
-          kind: 'exact-owner',
-          owner: managedLocalRuntimeOwner('sim-a'),
-          fence: { token: 'fence', generation: 1 },
-        },
-        scope,
-      }),
-    ).rejects.toMatchObject({
-      code: 'UNSUPPORTED_OPERATION',
-      details: { reason: 'owner-unavailable', owner: 'managed:["sim-a"]' },
-    });
-    // Neither the device's local family nor any provider stands in for a managed owner.
-    expect(localLoad).not.toHaveBeenCalled();
-    expect(hostLoad).not.toHaveBeenCalled();
   });
 
   test('rejects ambiguous ordinary provider ownership', async () => {
@@ -487,7 +818,7 @@ describe('composed platform runtime gateway', () => {
       runtimeOwner({ ref: { kind: 'local-family', family: 'apple' } }),
     );
     const runtimeGateway = createComposedPlatformRuntimeGateway({
-      modules: new Map([['apple', { family: 'apple', loadRuntime: localLoad }]]),
+      modules: moduleRegistry([{ family: 'apple', loadRuntime: localLoad }]),
       loadHost: hostLoad,
       providerRuntimes: [
         {
@@ -536,7 +867,7 @@ describe('composed platform runtime gateway', () => {
         load: async () => owner,
       });
       const runtimeGateway = createComposedPlatformRuntimeGateway({
-        modules: new Map([['apple', { family: 'apple', loadRuntime: localLoad }]]),
+        modules: moduleRegistry([{ family: 'apple', loadRuntime: localLoad }]),
         loadHost: async () => ({}) as PlatformRuntimeHost,
         providerRuntimes: [registration.runtime],
         providerModules: [registration],
@@ -563,38 +894,14 @@ describe('composed platform runtime gateway', () => {
     },
   );
 
-  test('rejects a swapped local module before loading host mechanics', async () => {
-    const hostLoad = vi.fn(async () => ({}) as PlatformRuntimeHost);
-    const runtimeGateway = createComposedPlatformRuntimeGateway({
-      modules: new Map([
-        [
-          'apple',
-          {
-            family: 'android',
-            loadRuntime: async () =>
-              runtimeOwner({ ref: { kind: 'local-family', family: 'android' } }),
-          },
-        ],
-      ]),
-      loadHost: hostLoad,
-    });
-    await expect(
-      runtimeGateway.bind({ device, intent: { kind: 'ordinary' }, scope }),
-    ).rejects.toMatchObject({ details: { reason: 'runtime-contract-invalid' } });
-    expect(hostLoad).not.toHaveBeenCalled();
-  });
-
   test('accepts transport-composed facts from the selected local family owner', async () => {
     const ref = { kind: 'local-family', family: 'apple' } as const;
     const runtimeGateway = createComposedPlatformRuntimeGateway({
-      modules: new Map([
-        [
-          'apple',
-          {
-            family: 'apple',
-            loadRuntime: async () => runtimeOwner({ ref, providerMode: 'transport-composed' }),
-          },
-        ],
+      modules: moduleRegistry([
+        {
+          family: 'apple',
+          loadRuntime: async () => runtimeOwner({ ref, providerMode: 'transport-composed' }),
+        },
       ]),
       loadHost: async () => ({}) as PlatformRuntimeHost,
     });
@@ -623,109 +930,4 @@ describe('composed platform runtime gateway', () => {
       expect(disposed).toHaveBeenCalledOnce();
     },
   );
-});
-
-describe('managed local owner registration', () => {
-  const managed = managedLocalRuntimeOwner('sim-a');
-  const fence = managedBindingFence({
-    requesterId: 'requester-a',
-    requestGeneration: 1,
-    identityIncarnationId: 'incarnation-a',
-  });
-  const managedScope = managedGatewayScope(device, managed, fence);
-  const exactly = (owner = managed): DeviceBindingIntent => ({
-    kind: 'exact-owner',
-    owner,
-    fence,
-  });
-
-  function managedGateway(providerMode?: RuntimeProviderMode) {
-    const family = localFamilyRuntimeFixture({ family: 'apple', device, providerMode });
-    const runtimeGateway = createComposedPlatformRuntimeGateway({
-      modules: new Map([['apple', family.module]]),
-      loadHost: async () => ({}) as PlatformRuntimeHost,
-      managedOwners: [managed],
-    });
-    return { family, runtimeGateway };
-  }
-
-  test('binds an exact managed owner through the local family owner under an ordinary intent', async () => {
-    const { family, runtimeGateway } = managedGateway();
-
-    const binding = await runtimeGateway.bind({ device, intent: exactly(), scope: managedScope });
-
-    expect(binding.owner).toEqual(managed);
-    expect(family.requests[0]?.intent).toEqual({ kind: 'ordinary' });
-    expect(binding.facts.operations.bootTarget).toMatchObject({
-      available: false,
-      reason: 'owner-capability-missing',
-    });
-    expect(binding.facts.operations[REVIEWED_MANAGED_OPERATION]).toEqual({ available: true });
-  });
-
-  test('leaves ordinary selection on the local family owner while a managed owner is registered', async () => {
-    const { runtimeGateway } = managedGateway();
-
-    const facts = await runtimeGateway.inspectFacts(device);
-    const binding = await runtimeGateway.bind({ device, intent: { kind: 'ordinary' }, scope });
-
-    expect(binding.owner).toEqual(localRuntimeOwner('apple'));
-    expect(facts.operations.bootTarget).toEqual({ available: true });
-    expect(binding.facts.operations.bootTarget).toEqual({ available: true });
-  });
-
-  test('a managed local owner is not registrable as an ordinary provider module', () => {
-    const managedModule = {
-      // @ts-expect-error `providerModules` pairs one ProviderDeviceRuntime with one
-      // provider-runtime owner, so ordinary selection cannot be handed a managed local owner.
-      owner: managedLocalRuntimeOwner('sim-a'),
-      loadRuntime: async () => runtimeOwner({ ref: managed }),
-    } satisfies PlatformRuntimeProviderModule;
-
-    expect(managedModule.owner).toEqual(managed);
-  });
-
-  // A managed owner delegates to the device's local family owner and inherits its provider mode
-  // verbatim (see the "unlaundered" wrapper test), so it must be admitted the same way an ordinary
-  // local-family binding is: local or transport-composed. Rejecting transport-composed here would
-  // refuse every managed binding over a remote-transport local device (e.g. ADB-over-transport, a
-  // web-provider proxy) as a spurious owner/facts mismatch.
-  test('accepts a managed binding whose local facts report a transport-composed device', async () => {
-    const { runtimeGateway } = managedGateway('transport-composed');
-
-    const binding = await runtimeGateway.bind({ device, intent: exactly(), scope: managedScope });
-
-    expect(binding.owner).toEqual(managed);
-    expect(binding.facts.device.providerMode).toBe('transport-composed');
-  });
-
-  // A second bind resolves only because the managed owner is composed once: a fresh wrapper per
-  // bind would register a second owner under the same key and be refused as a duplicate.
-  test('reuses one managed owner per registered instance and refuses unregistered ones', async () => {
-    const { family, runtimeGateway } = managedGateway();
-
-    const first = await runtimeGateway.bind({ device, intent: exactly(), scope: managedScope });
-    const second = await runtimeGateway.bind({ device, intent: exactly(), scope: managedScope });
-
-    expect(second.owner).toEqual(first.owner);
-    expect(family.calls.loads).toBe(1);
-    await first[Symbol.asyncDispose]();
-    expect(family.calls.disposals).toBe(1);
-    await expect(
-      runtimeGateway.bind({ device, intent: exactly(managedLocalRuntimeOwner('sim-b')), scope }),
-    ).rejects.toMatchObject({
-      code: 'UNSUPPORTED_OPERATION',
-      details: { reason: 'owner-unavailable', owner: 'managed:["sim-b"]' },
-    });
-  });
-
-  test('rejects duplicate managed owner registrations', () => {
-    expect(() =>
-      createComposedPlatformRuntimeGateway({
-        modules: new Map(),
-        loadHost: async () => ({}) as PlatformRuntimeHost,
-        managedOwners: [managed, managedLocalRuntimeOwner('sim-a')],
-      }),
-    ).toThrow('Duplicate platform runtime owner');
-  });
 });

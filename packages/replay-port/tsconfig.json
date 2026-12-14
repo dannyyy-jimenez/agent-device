@@ -1,0 +1,51 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "composite": true,
+    "noEmit": false,
+    "emitDeclarationOnly": true,
+    "declaration": true,
+    "declarationDir": "./dist-types",
+    "rootDir": "./src",
+    "tsBuildInfoFile": "./dist-types/index.tsbuildinfo"
+  },
+  "include": ["src", "../command-registry/src/global.d.ts"],
+  "references": [
+    {
+      "path": "../ad-script"
+    },
+    {
+      "path": "../capture-kit"
+    },
+    {
+      "path": "../command-registry"
+    },
+    {
+      "path": "../contracts"
+    },
+    {
+      "path": "../device-selection"
+    },
+    {
+      "path": "../host-kit"
+    },
+    {
+      "path": "../kernel"
+    },
+    {
+      "path": "../selectors"
+    },
+    {
+      "path": "../session-journal"
+    },
+    {
+      "path": "../test-kit"
+    },
+    {
+      "path": "../plugins"
+    },
+    {
+      "path": "../gestures"
+    }
+  ]
+}

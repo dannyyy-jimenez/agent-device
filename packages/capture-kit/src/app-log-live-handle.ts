@@ -1,4 +1,4 @@
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, DURABLE_RESOURCE_REASONS } from '@agent-device/kernel/errors';
 import type {
   AppLogCompletion,
   AppLogLiveHandle,
@@ -8,6 +8,7 @@ import {
   type CleanupOutcome,
   type FinishOutcome,
   isConfirmedCleanup,
+  createRetryableCleanup,
 } from '@agent-device/contracts/durable-resource';
 
 type AppLogLiveHandleImplementation = Readonly<{
@@ -21,17 +22,10 @@ export function createAppLogLiveHandle(
   implementation: AppLogLiveHandleImplementation,
 ): AppLogLiveHandle {
   let finish: Promise<FinishOutcome<AppLogCompletion>> | undefined;
-  let cleanup: Promise<CleanupOutcome> | undefined;
-  let disposal: Promise<void> | undefined;
-  const forceCleanup = (): Promise<CleanupOutcome> => (cleanup ??= implementation.forceCleanup());
   return Object.freeze({
     inspect: () => implementation.inspect(),
     finish: () => (finish ??= implementation.finish()),
-    forceCleanup,
-    [Symbol.asyncDispose]: async () => {
-      disposal ??= forceCleanup().then(assertConfirmedCleanup);
-      await disposal;
-    },
+    ...createRetryableCleanup(() => implementation.forceCleanup(), assertConfirmedCleanup),
   });
 }
 
@@ -47,25 +41,42 @@ export function createAppLogLiveHandleFromFinish(
     finish: implementation.finish,
     forceCleanup: async () => {
       const outcome = await implementation.finish();
-      return outcome.status === 'completed'
-        ? { status: 'cleaned' }
-        : { status: 'cleanup-pending', reason: outcome.reason, message: outcome.message };
+      return outcome.status === 'cleanup-pending'
+        ? { status: 'cleanup-pending', reason: outcome.reason, message: outcome.message }
+        : { status: 'cleaned' };
     },
   });
 }
 
-function assertConfirmedCleanup(outcome: CleanupOutcome): void {
+function assertConfirmedCleanup(outcome: CleanupOutcome, cause?: unknown): void {
   if (isConfirmedCleanup(outcome)) return;
   throw new AppError(
     'COMMAND_FAILED',
     outcome.message ?? 'Durable resource cleanup could not be confirmed',
     {
       reason: outcome.reason,
-      retriable: outcome.reason !== 'ownership-fence-lost',
+      retriable: outcome.reason !== DURABLE_RESOURCE_REASONS.ownershipFenceLost.reason,
       hint:
-        outcome.reason === 'ownership-fence-lost'
+        outcome.reason === DURABLE_RESOURCE_REASONS.ownershipFenceLost.reason
           ? 'Use the current resource owner or recovery record before retrying cleanup.'
           : 'Keep the recovery record and retry cleanup through the exact runtime owner.',
     },
+    cause,
   );
+}
+
+/** Runs cleanup in order and retains failed steps for retry. */
+export async function settleAppLogCleanupSteps(
+  steps: Set<() => Promise<void>>,
+): Promise<unknown[]> {
+  const failures: unknown[] = [];
+  for (const step of steps) {
+    try {
+      await step();
+      steps.delete(step);
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  return failures;
 }

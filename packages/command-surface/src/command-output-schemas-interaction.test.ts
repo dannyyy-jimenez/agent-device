@@ -1,0 +1,54 @@
+import assert from 'node:assert/strict';
+import { test } from 'vitest';
+import { commandSupportsSettleObservation } from '@agent-device/command-registry/registry';
+import { ownerFilesForCommand } from '@agent-device/command-registry/owner-files';
+import { INTERACTION_COMMAND_OUTPUT_SCHEMAS } from './interaction/index.ts';
+import { COMMAND_OUTPUT_SCHEMAS } from './command-output-schemas.ts';
+
+const INTERACTION_COMMANDS = Object.keys(INTERACTION_COMMAND_OUTPUT_SCHEMAS) as Array<
+  keyof typeof INTERACTION_COMMAND_OUTPUT_SCHEMAS
+>;
+
+test('MCP interaction family output schemas are the family module entries, not copies', () => {
+  for (const command of INTERACTION_COMMANDS) {
+    if (commandSupportsSettleObservation(command)) continue;
+    assert.equal(
+      COMMAND_OUTPUT_SCHEMAS[command],
+      INTERACTION_COMMAND_OUTPUT_SCHEMAS[command],
+      `${command} is not reference-equal to the interaction module's own schema object`,
+    );
+  }
+});
+
+test('a settle-derived interaction entry still grafts onto the module object, not a foreign copy', () => {
+  const modulePress = INTERACTION_COMMAND_OUTPUT_SCHEMAS.press;
+  const derivedPress = COMMAND_OUTPUT_SCHEMAS.press;
+  assert.notEqual(
+    derivedPress,
+    modulePress,
+    'the derivation pass must copy, never mutate in place',
+  );
+  assert.equal(derivedPress.required, modulePress.required, 'required list is not re-derived');
+  assert.equal(
+    derivedPress.properties?.targetKind,
+    modulePress.properties?.targetKind,
+    'a field object nested under the derived copy must still be the module property, not a rebuild',
+  );
+  assert.ok(
+    derivedPress.properties?.settle,
+    'the settle-capable command must carry the grafted observation property',
+  );
+});
+
+test('press and click share the same tap response schema object', () => {
+  assert.equal(INTERACTION_COMMAND_OUTPUT_SCHEMAS.press, INTERACTION_COMMAND_OUTPUT_SCHEMAS.click);
+});
+
+test('the projected family map declares exactly the commands its module owns', () => {
+  for (const command of INTERACTION_COMMANDS) {
+    assert.ok(
+      ownerFilesForCommand(command).includes('packages/command-surface/src/interaction/index.ts'),
+      `${command} projects its output schema from this module but does not name it as its owner`,
+    );
+  }
+});

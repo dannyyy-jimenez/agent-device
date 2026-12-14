@@ -11,10 +11,10 @@ test('a plan served entirely by simctl and the AX bridge needs no runner', () =>
       'captureSnapshot',
       'captureSnapshotWithoutActiveApp',
       'captureScreenshot',
-      'findText',
-      'findSelector',
       'closeApplication',
       'finalizeApplicationClose',
+      // Every Apple leaf refuses this at admission, so its plan never reaches a runner.
+      'unlockOrientation',
     ]),
   ).toBe('none');
 });
@@ -22,9 +22,11 @@ test('a plan served entirely by simctl and the AX bridge needs no runner', () =>
 test.each([
   ['a touch', 'tapPoint'],
   ['a text read', 'readTextAtPoint'],
+  ['a native text observation', 'findText'],
   ['custom actions', 'captureSnapshotWithCustomActions'],
   ['an alert', 'readAlert'],
   ['runner preparation', 'prepareAppleRunner'],
+  ['a clipboard write', 'writeClipboard'],
 ] as const)('a plan containing %s requires the runner', (_name, operation) => {
   expect(resolveAppleSimulatorRunnerDemand(['captureSnapshot', operation])).toBe('required');
 });

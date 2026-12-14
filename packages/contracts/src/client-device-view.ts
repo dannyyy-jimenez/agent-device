@@ -2,6 +2,7 @@
 
 import type {
   AppleOS,
+  BootPickPolicy,
   DeviceKind,
   DeviceTarget,
   PublicPlatform,
@@ -20,6 +21,10 @@ export type AgentDeviceDevice = {
    * Apple devices; `platform` still carries the leaf (`ios`/`macos`).
    */
   appleOs?: AppleOS;
+  /** Hardware model, for example `iPhone 17 Pro` or `Pixel 9`, when discovery reports it. */
+  model?: string;
+  /** OS version, for example `26.1` or `16`, when discovery reports it. */
+  osVersion?: string;
   identifiers: AgentDeviceIdentifiers;
   /**
    * Present when a host-local device claim currently blocks foreign use of
@@ -47,6 +52,7 @@ export type AgentDeviceDevice = {
 export type AgentDeviceCapabilitiesResult = {
   device: AgentDeviceDevice;
   availableCommands: string[];
+  targetReadiness?: { press: 'bounded-geometry' };
 };
 
 export type AgentDeviceSessionDevice = {
@@ -59,6 +65,12 @@ export type AgentDeviceSessionDevice = {
    * Apple devices; `platform` still carries the leaf (`ios`/`macos`).
    */
   appleOs?: AppleOS;
+  /** Simulator/emulator/physical split. Absent only from a daemon older than the field. */
+  kind?: DeviceKind;
+  /** Hardware model, for example `iPhone 17 Pro` or `Pixel 9`, when the host or provider reports it. */
+  model?: string;
+  /** OS version, for example `26.1` or `16`, when the host or provider reports it. Never inferred. */
+  osVersion?: string;
   identifiers: AgentDeviceIdentifiers;
   ios?: {
     udid: string;
@@ -101,6 +113,16 @@ export type StartupPerfSample = {
 
 export type DeviceBootOptions = DeviceCommandBaseOptions & {
   headless?: boolean;
+  /**
+   * When the request names no device and several equally preferred devices match, all shut down,
+   * boot one instead of failing with `AMBIGUOUS_MATCH`. `newest`: mobile over TV, newest OS
+   * version, then the first name in name order, with numbers compared by value; that is not device
+   * age (stopped Android AVDs report no OS version, so the name decides). Several booted matches
+   * still fail. `selection.reason` reports the pick.
+   */
+  pick?: BootPickPolicy;
+  /** Startup budget in milliseconds: bounds the boot wait on a cold Simulator or emulator. */
+  timeoutMs?: number;
 };
 
 export type DeviceShutdownOptions = DeviceCommandBaseOptions;

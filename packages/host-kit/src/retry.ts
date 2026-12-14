@@ -1,2 +1,12 @@
-export { Deadline, isEnvTruthy, retryWithPolicy } from './internal/retry.ts';
-export { sleep } from './internal/timeouts.ts';
+export {
+  Deadline,
+  type DeadlineClock,
+  isEnvTruthy,
+  type Limit,
+  openScope,
+  pollUntilSettled,
+  retryWithPolicy,
+  sleep,
+  RETRY_PHASE,
+  type Scope,
+} from './internal/retry.ts';

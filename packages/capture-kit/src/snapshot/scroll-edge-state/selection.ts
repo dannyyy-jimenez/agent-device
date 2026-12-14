@@ -4,6 +4,7 @@ import {
   isScrollableNodeLike,
   isViewportRootNode,
 } from '@agent-device/contracts/snapshot';
+import { snapshotNodeKind } from '@agent-device/kernel/snapshot';
 import type {
   HiddenContentHint,
   Point,
@@ -31,6 +32,7 @@ export function analyzeScrollEdgeState(
     return {
       canScroll: false,
       emptySnapshot: false,
+      fingerprint: buildVisibleTreeFingerprint(nodes),
     };
   }
 
@@ -38,7 +40,11 @@ export function analyzeScrollEdgeState(
   return {
     canScroll,
     emptySnapshot: false,
+    // Every selection path admits only `isUsableRect` containers, so a resolved container always
+    // has a frame to report and its absence always means no container was resolved.
+    ...(container.rect ? { containerRect: container.rect } : {}),
     scope: buildScrollContainerScope(container, nodes),
+    fingerprint: buildSurfaceFingerprint(container, nodes),
   };
 }
 
@@ -48,6 +54,7 @@ function normalizeSnapshotNodes(
   return nodes.map((node, index) => ({
     ...node,
     ref: 'ref' in node && node.ref ? node.ref : `e${index + 1}`,
+    kind: snapshotNodeKind(node),
   }));
 }
 
@@ -58,12 +65,23 @@ function selectScrollContainer(
   target: ScrollEdgeTarget,
 ): SnapshotNode | null {
   const visibility = createSnapshotVisibility(nodes);
-  const scrollables = nodes.filter((node) => isScrollableNodeLike(node) && isUsableRect(node.rect));
+  const reportsVerticalEdge = (node: SnapshotNode): boolean =>
+    hasHiddenContentAtEdge(node, hiddenHints.get(node.index), 'top') ||
+    hasHiddenContentAtEdge(node, hiddenHints.get(node.index), 'bottom');
+  const edgeContainer = (node: SnapshotNode): SnapshotNode =>
+    sameRectScrollableAncestor(node, visibility.nodeByIndex, reportsVerticalEdge) ?? node;
+  const scrollables = [
+    ...new Set(
+      nodes
+        .filter((node) => isScrollableNodeLike(node) && isUsableRect(node.rect))
+        .map(edgeContainer),
+    ),
+  ];
   if (scrollables.length === 0) return null;
 
   const targetAncestor = findNearestScrollableAncestor(target.nodeIndex, visibility.nodeByIndex);
   if (targetAncestor) {
-    return targetAncestor;
+    return edgeContainer(targetAncestor);
   }
 
   const targetPoint = target.point;
@@ -130,12 +148,14 @@ function findNearestScrollableAncestor(
   byIndex: ReadonlyMap<number, SnapshotNode>,
 ): SnapshotNode | null {
   if (nodeIndex === undefined) return null;
+  const visited = new Set<number>();
   let node = byIndex.get(nodeIndex);
-  while (node) {
+  while (node && !visited.has(node.index)) {
+    visited.add(node.index);
     if (isScrollableNodeLike(node) && isUsableRect(node.rect)) {
       return node;
     }
-    node = node.parentIndex === undefined ? undefined : byIndex.get(node.parentIndex);
+    node = parentOf(node, byIndex);
   }
   return null;
 }
@@ -149,6 +169,54 @@ function hasHiddenContentAtEdge(
     return node.hiddenContentBelow === true || hint?.hiddenContentBelow === true;
   }
   return node.hiddenContentAbove === true || hint?.hiddenContentAbove === true;
+}
+
+/**
+ * The outermost scrollable in an unbroken chain of same-rect, vertically scrolling ancestors, or
+ * undefined when the nearest scrollable ancestor frames different pixels or reports no vertical edge.
+ * Scroll edge selection stands that ancestor in for the nested scroller: Android's Settings
+ * RecyclerView offers scroll-backward even at the top, while the ScrollView framing the same pixels
+ * reports the real position (#3737). Choosing the ancestor also keeps the nested scroller inside the
+ * scoped recapture. Visited indexes stop a cyclic `parentIndex` chain in a malformed tree.
+ *
+ * An identical rect is a geometric heuristic for "these two scrollers move the same content", and
+ * geometry carries no scroll axis. Requiring the ancestor to report a vertical edge hint keeps a
+ * horizontal pager whose page holds a vertical list from standing in for that list; the snapshot
+ * emits vertical edge hints only for vertical scrollers. A vertical ancestor whose content fits in
+ * both directions reports no edge either, and leaves the nested scroller to answer for itself.
+ */
+function sameRectScrollableAncestor(
+  node: SnapshotNode,
+  byIndex: ReadonlyMap<number, SnapshotNode>,
+  reportsVerticalEdge: (candidate: SnapshotNode) => boolean,
+): SnapshotNode | undefined {
+  const visited = new Set<number>([node.index]);
+  let owner: SnapshotNode | undefined;
+  let current = node;
+  let parent = parentOf(current, byIndex);
+  while (parent && !visited.has(parent.index)) {
+    visited.add(parent.index);
+    if (isScrollableNodeLike(parent) && isUsableRect(parent.rect)) {
+      if (!sameRect(parent.rect, current.rect) || !reportsVerticalEdge(parent)) return owner;
+      owner = parent;
+      current = parent;
+    }
+    parent = parentOf(parent, byIndex);
+  }
+  return owner;
+}
+
+function parentOf(
+  node: SnapshotNode,
+  byIndex: ReadonlyMap<number, SnapshotNode>,
+): SnapshotNode | undefined {
+  return node.parentIndex === undefined ? undefined : byIndex.get(node.parentIndex);
+}
+
+function sameRect(a: SnapshotNode['rect'], b: SnapshotNode['rect']): boolean {
+  return Boolean(
+    a && b && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height,
+  );
 }
 
 function buildScrollContainerScope(
@@ -205,4 +273,67 @@ function containsPoint(rect: NonNullable<SnapshotNode['rect']>, point: Point): b
 
 function isUsableRect(rect: SnapshotNode['rect']): rect is NonNullable<SnapshotNode['rect']> {
   return Boolean(rect && rect.width > 0 && rect.height > 0);
+}
+
+/**
+ * A stable signature of the content the container currently shows, built from the container's own
+ * descendants (via the parent chain), each keyed by its identity fields and rounded position.
+ * Scrolling shifts descendant rects, and a recycled cell that keeps its slot while its text changes
+ * re-keys, so a real pass always changes it; a gesture the container ignores leaves it byte-identical.
+ * Descendant scoping — not geometric overlap — is the point: it excludes the keyboard, its typing
+ * predictions, and scroll-indicator overlays, which are not under the scroller and would otherwise
+ * flicker and mask a stuck container. Rounded to whole pixels so layout jitter never fakes movement;
+ * a false "unchanged" only defers to a later pass or the pass limit. An empty string (a container with
+ * no positioned descendants) leaves both loops to their edge/pass signals.
+ */
+function buildSurfaceFingerprint(container: SnapshotNode, nodes: SnapshotNode[]): string {
+  const byIndex = new Map<number, SnapshotNode>();
+  for (const node of nodes) byIndex.set(node.index, node);
+  const descendants: string[] = [];
+  for (const node of nodes) {
+    const rect = node.rect;
+    if (!isUsableRect(rect)) continue;
+    if (node.index === container.index || !isDescendantOf(node, container.index, byIndex)) continue;
+    descendants.push(
+      `${node.type}#${surfaceIdentity(node)}@${Math.round(rect.x)},${Math.round(rect.y)}`,
+    );
+  }
+  if (descendants.length === 0) return '';
+  descendants.sort();
+  return descendants.join(';');
+}
+
+function buildVisibleTreeFingerprint(nodes: SnapshotNode[]): string {
+  const visibility = createSnapshotVisibility(nodes);
+  return nodes
+    .filter((node) => isUsableRect(node.rect) && visibility.isVisibleInEffectiveViewport(node))
+    .map(
+      (node) =>
+        `${node.type}#${surfaceIdentity(node)}@${Math.round(node.rect!.x)},${Math.round(node.rect!.y)}`,
+    )
+    .sort()
+    .join(';');
+}
+
+function surfaceIdentity(node: SnapshotNode): string {
+  // All three content fields, not first-present: a recycled cell keeps its identifier and slot while
+  // its label/value change, and that text change is exactly the progress the signature must register.
+  const identifier = (node.identifier ?? '').trim();
+  const label = (node.label ?? '').trim();
+  const value = (node.value ?? '').trim();
+  return `${identifier} ${label} ${value}`;
+}
+
+function isDescendantOf(
+  node: SnapshotNode,
+  ancestorIndex: number,
+  byIndex: ReadonlyMap<number, SnapshotNode>,
+): boolean {
+  let parentIndex = node.parentIndex;
+  let guard = byIndex.size + 1;
+  while (parentIndex !== undefined && guard-- > 0) {
+    if (parentIndex === ancestorIndex) return true;
+    parentIndex = byIndex.get(parentIndex)?.parentIndex;
+  }
+  return false;
 }

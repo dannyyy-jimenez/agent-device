@@ -1,0 +1,140 @@
+import type { RunnerEndpoint } from './runner-contract.ts';
+import { isMacOs, type DeviceInfo } from '@agent-device/kernel/device';
+import { resolveIosPhysicalDeviceControl } from './host.ts';
+
+const RUNNER_DEVICE_TUNNEL_IP_CACHE_TTL_MS = 30_000;
+
+type DeviceTunnelIpCacheEntry = {
+  ip: string;
+  expiresAt: number;
+};
+
+/**
+ * The one URL a runner command goes to. A simulator or macOS runner listens on this Mac's loopback;
+ * a physical device is reached over usbmux or at its CoreDevice tunnel address, and has no route
+ * (`url: null`) while that address is unknown.
+ */
+export type RunnerCommandRoute =
+  | {
+      kind: 'network';
+      url: string | null;
+      cachedTunnelIp: boolean;
+    }
+  | {
+      kind: 'usbmux';
+      url: string;
+      cachedTunnelIp: false;
+    };
+
+const deviceTunnelIpCache = new Map<string, DeviceTunnelIpCacheEntry>();
+
+/**
+ * Physical iOS devices are reached through usbmux whenever they are attached by
+ * cable (#1403): usbmuxd answers in milliseconds and the connection stays
+ * usable across idle gaps, where the CoreDevice tunnel route re-probes
+ * `devicectl` — seconds per command once its short-lived cache expires.
+ *
+ * A CoreDevice-backed device that usbmuxd cannot carry falls back to the tunnel
+ * route. Two host states put the phone in that position: modern CoreDevice Wi-Fi
+ * runs over `remoted`, which usbmuxd never sees, and Finder's "Show this iPhone
+ * when on Wi-Fi" lists a Network entry whose connections the runner's listener
+ * refuses (#4107). The usbmux transport rejects that entry for a CoreDevice
+ * device and reports it unattached, so both states reach the same fallback here.
+ * The tunnel lookup and its cache therefore only run for devices that genuinely
+ * need them, and cabled devices never pay for them.
+ */
+export function createRunnerCommandRouteResolver(
+  device: DeviceInfo,
+  port: number,
+  http?: RunnerEndpoint['http'],
+) {
+  let requestTunnelIp: string | null | undefined;
+  let usbmuxUnattached = false;
+  return {
+    /**
+     * Records that usbmux cannot reach this device, so the remaining resolves
+     * in this request go straight to the CoreDevice tunnel route.
+     */
+    markUsbmuxUnattached: (): void => {
+      usbmuxUnattached = true;
+    },
+    resolveRoute: async (
+      timeoutBudgetMs?: number,
+      forceRefresh = false,
+    ): Promise<RunnerCommandRoute> => {
+      if (http) return { kind: 'network', url: http.url, cachedTunnelIp: false };
+      if (runsOnThisHost(device)) return buildLoopbackRoute(port);
+      const control = resolveIosPhysicalDeviceControl(device);
+      if (control.backend === 'xctest') return buildUsbmuxRoute(device, port);
+      if (!usbmuxUnattached) return buildUsbmuxRoute(device, port);
+      if (!forceRefresh) {
+        const cached = readDeviceTunnelIpCache(device.id);
+        if (cached) return buildTunnelRoute(port, cached, true);
+        if (requestTunnelIp !== undefined) {
+          return buildTunnelRoute(port, requestTunnelIp, false);
+        }
+      }
+      const { tunnelIp } = await control.resolveTunnel(device, timeoutBudgetMs);
+      requestTunnelIp = tunnelIp;
+      if (tunnelIp) writeDeviceTunnelIpCache(device.id, tunnelIp);
+      return buildTunnelRoute(port, tunnelIp, false);
+    },
+  };
+}
+
+export function invalidateDeviceTunnelIpCache(deviceId: string): void {
+  deviceTunnelIpCache.delete(deviceId);
+}
+
+/**
+ * @internal Test isolation hook for the process-global device tunnel IP cache.
+ */
+export function clearDeviceTunnelIpCache(): void {
+  deviceTunnelIpCache.clear();
+}
+
+function buildUsbmuxRoute(device: DeviceInfo, port: number): RunnerCommandRoute {
+  return {
+    kind: 'usbmux',
+    url: `usbmux://${device.id}:${port}/command`,
+    cachedTunnelIp: false,
+  };
+}
+
+/** A simulator and the macOS host run their runner on this Mac, bound to its loopback. */
+function runsOnThisHost(device: DeviceInfo): boolean {
+  return device.kind !== 'device' || isMacOs(device);
+}
+
+function buildLoopbackRoute(port: number): RunnerCommandRoute {
+  return { kind: 'network', url: `http://127.0.0.1:${port}/command`, cachedTunnelIp: false };
+}
+
+function buildTunnelRoute(
+  port: number,
+  tunnelIp: string | null,
+  cachedTunnelIp: boolean,
+): RunnerCommandRoute {
+  return {
+    kind: 'network',
+    url: tunnelIp ? `http://[${tunnelIp}]:${port}/command` : null,
+    cachedTunnelIp,
+  };
+}
+
+function readDeviceTunnelIpCache(deviceId: string): string | null {
+  const cached = deviceTunnelIpCache.get(deviceId);
+  if (!cached) return null;
+  if (cached.expiresAt <= Date.now()) {
+    deviceTunnelIpCache.delete(deviceId);
+    return null;
+  }
+  return cached.ip;
+}
+
+function writeDeviceTunnelIpCache(deviceId: string, ip: string): void {
+  deviceTunnelIpCache.set(deviceId, {
+    ip,
+    expiresAt: Date.now() + RUNNER_DEVICE_TUNNEL_IP_CACHE_TTL_MS,
+  });
+}

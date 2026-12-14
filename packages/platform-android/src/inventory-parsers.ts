@@ -27,11 +27,39 @@ export function parseAndroidDeviceEntries(rawOutput: string): AndroidDeviceEntry
   return devices;
 }
 
+/** The properties discovery reads for a running device, in the order its probe prints them. */
+export const ANDROID_INVENTORY_PROPS = [
+  'sys.boot_completed',
+  'ro.boot.qemu.avd_name',
+  'persist.sys.avd_name',
+  'ro.product.model',
+  'ro.build.version.release',
+  'ro.build.characteristics',
+] as const;
+
+export type AndroidDeviceProps = Readonly<
+  Partial<Record<(typeof ANDROID_INVENTORY_PROPS)[number], string>>
+>;
+
+/** One line per property in ANDROID_INVENTORY_PROPS order; `getprop` prints an unset one as empty. */
+export function parseAndroidDeviceProps(rawOutput: string): AndroidDeviceProps {
+  const lines = rawOutput.split(/\r?\n/);
+  return Object.fromEntries(
+    ANDROID_INVENTORY_PROPS.flatMap((prop, index) => {
+      const value = lines[index]?.trim();
+      return value ? [[prop, value]] : [];
+    }),
+  );
+}
+
+/** avdmanager restricts AVD names to these characters; other stdout lines are emulator logging. */
+const ANDROID_AVD_NAME = /^[A-Za-z0-9._-]+$/;
+
 export function parseAndroidAvdList(rawOutput: string): string[] {
   return rawOutput
     .split('\n')
     .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+    .filter((line) => ANDROID_AVD_NAME.test(line));
 }
 
 export function parseAndroidEmulatorAvdNameOutput(rawOutput: string): string | undefined {
@@ -48,10 +76,12 @@ export function parseAndroidTargetFromCharacteristics(rawOutput: string): 'tv' |
   return normalized.includes('tv') || normalized.includes('leanback') ? 'tv' : null;
 }
 
-export function parseAndroidFeatureListForTv(rawOutput: string): boolean {
-  return /feature:android\.(software\.leanback(_only)?|hardware\.type\.television)\b/i.test(
-    rawOutput,
-  );
+/** `pm list features` prints one `feature:<name>` or `feature:<name>=<version>` line per feature. */
+export function androidFeatureListDeclares(rawOutput: string, feature: string): boolean {
+  const declared = `feature:${feature}`.toLowerCase();
+  return rawOutput
+    .split(/\r?\n/)
+    .some((line) => line.trim().split('=')[0]?.toLowerCase() === declared);
 }
 
 export function inferAndroidAvdTarget(avdName: string): 'mobile' | 'tv' {

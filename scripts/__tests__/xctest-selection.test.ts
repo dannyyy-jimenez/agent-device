@@ -1,27 +1,28 @@
 // The check that keeps the runner XCTest lanes honest is itself only as good as its
 // parsers, and all of its inputs are files nobody edits with this check in mind. So: the
-// real tree must pass, a planted typo in the real workflow text must fail — in both flag
-// directions, because an unknown `-skip-testing:` entry re-arms a whole-bundle lane's
-// 24-hour hang on `RunnerTests/testCommand` — and a planted guard that compiles a test out
+// real tree must pass, a broken generated PR selector and a planted typo in a whole-bundle
+// `-skip-testing:` flag must fail (the latter re-arms the 24-hour `testCommand` hang), and a
+// planted guard that compiles a test out
 // of every lane must fail as "dark". Synthetic sources cover the shapes the real tree
 // happens not to contain today.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, onTestFinished, test } from 'vitest';
-import { mkdtempForTestSync } from '../../src/__tests__/test-utils/tmp-dir.ts';
+import { mkdtempForTestSync } from '@agent-device/test-kit';
 import {
   buildReport,
   counts,
   ENTRY_POINT_METHOD,
   formatSummary,
   GUARDED_WORKFLOWS,
-  HOST_WORKFLOW_FILE,
+  HOST_XCTEST_SOURCE_FILE,
+  iosPrTestIdentifiers,
   LANES,
   loadReport,
   NIGHTLY_WORKFLOW_FILE,
   parseFlaggedTests,
-  PR_WORKFLOW_FILE,
+  PR_XCTEST_SOURCE_FILE,
   reportFailures,
   runnerPackageSourceFailures,
   type WorkflowSource,
@@ -48,12 +49,18 @@ function realSources() {
   return readSwiftSources(path.join(repoRoot, RUNNER_TESTS_DIR));
 }
 
-/** Workflow texts that skip the entry point on both whole-bundle lanes and list `pr` on the PR lane. */
-function laneWorkflows(pr: readonly string[] = []): WorkflowSource[] {
+/** Workflow texts that skip the entry point and consume the guard-derived PR selection. */
+function laneWorkflows(): WorkflowSource[] {
   return [
-    { workflow: HOST_WORKFLOW_FILE, text: `-skip-testing:${ENTRY_POINT}` },
+    { workflow: HOST_XCTEST_SOURCE_FILE, text: `-skip-testing:${ENTRY_POINT}` },
     { workflow: NIGHTLY_WORKFLOW_FILE, text: `-skip-testing:${ENTRY_POINT}` },
-    { workflow: PR_WORKFLOW_FILE, text: pr.map((id) => `-only-testing:${id}`).join('\n') },
+    {
+      workflow: PR_XCTEST_SOURCE_FILE,
+      text:
+        'node --experimental-strip-types scripts/check-xctest-selection.ts --ios-pr-tests\n' +
+        'IOS_PR_TEST_ARGS+=("-only-testing:$test_id")\n' +
+        'xcodebuild "${IOS_PR_TEST_ARGS[@]}"',
+    },
   ];
 }
 
@@ -69,8 +76,8 @@ describe('the real tree', () => {
     const { declared, host, pr, nightly, dark } = counts(report);
     // Not pinned to today's exact numbers; the invariants are the shape. The host lane
     // (macOS) and the nightly (iOS) both skip only the entry point, so together with the
-    // simulator-only guard they cover everything else; the PR list is a proper subset of
-    // the nightly; and the entry point is the only method outside every lane.
+    // simulator-only guard they cover everything else. The PR lane runs shared methods
+    // with platform-dependent bodies. Only the server entry point stays outside every lane.
     expect(host).toBeGreaterThan(0);
     expect(nightly).toBeGreaterThan(pr);
     expect(pr).toBeGreaterThan(0);
@@ -79,6 +86,25 @@ describe('the real tree', () => {
     expect(reachedAnywhere.size).toBe(declared - 1);
     expect(reachedAnywhere.has(ENTRY_POINT)).toBe(false);
     for (const id of report.reach.pr) expect(report.reach.nightly.has(id)).toBe(true);
+    // The iPad leg is a named selection inside the nightly's whole-bundle reach: every test it
+    // names must exist, compile for iOS, and stay small enough to be a selection, not a suite.
+    expect(report.reach['nightly-ipad'].size).toBeGreaterThan(0);
+    expect(report.reach['nightly-ipad'].size).toBeLessThanOrEqual(5);
+    for (const id of report.reach['nightly-ipad']) expect(report.reach.nightly.has(id)).toBe(true);
+    expect([...report.reach.pr].sort()).toEqual([...report.sharedPlatformBranchIds].sort());
+    expect(iosPrTestIdentifiers(report.declaredTests, report.sharedPlatformBranchIds)).toEqual([
+      ...report.reach.pr,
+    ]);
+    expect(
+      report.reach.pr.has(
+        `${TARGET}/RunnerTests/testSnapshotTraversalIdentityPreservesSameOriginNodesWithDifferentBounds`,
+      ),
+    ).toBe(true);
+    expect(
+      report.reach.pr.has(
+        `${TARGET}/RunnerTests/testApplicationStateRawValuesMatchTheActivationDecoder`,
+      ),
+    ).toBe(true);
   });
 
   test('the whole-bundle lanes skip the runner server entry point, which is not a test', () => {
@@ -105,15 +131,17 @@ describe('the real tree', () => {
     for (const test of simulatorOnly) {
       expect(report.reach.host.has(test.identifier)).toBe(false);
       expect(report.reach.nightly.has(test.identifier)).toBe(true);
+      expect(report.reach.pr.has(test.identifier)).toBe(false);
     }
   });
 
   test('the declared set covers every addressable method in the target directory', () => {
     // Derived independently of the check: the directory is globbed here, with this test's
-    // own regex, because the Xcode project uses a PBXFileSystemSynchronizedRootGroup — every
+    // own loose declaration count, because the Xcode project uses a
+    // PBXFileSystemSynchronizedRootGroup — every
     // .swift file in it is a member. Reusing the check's own file filter would make this
     // tautological, and a name-based filter is exactly the bug it caught
-    // (RunnerTapPointPolicy.swift declares a test and does not start with "RunnerTests").
+    // (RunnerTapPointPolicy.swift declared a test and does not start with "RunnerTests").
     const directory = path.join(repoRoot, RUNNER_TESTS_DIR);
     const countAddressableMethods = (sourceDirectory: string): number =>
       fs.readdirSync(sourceDirectory, { withFileTypes: true }).reduce((total, entry) => {
@@ -121,7 +149,9 @@ describe('the real tree', () => {
         if (entry.isDirectory()) return total + countAddressableMethods(entryPath);
         if (!entry.isFile() || !entry.name.endsWith('.swift')) return total;
         const text = fs.readFileSync(entryPath, 'utf8');
-        return total + (text.match(/^ {2}(?:[\w@]+ )*func test/gm)?.length ?? 0);
+        return (
+          total + (text.match(/^[ \t]*(?:[\w@]+[ \t]+)*func[ \t]+test\w*[ \t]*\(/gm)?.length ?? 0)
+        );
       }, 0);
     const counted = countAddressableMethods(directory);
 
@@ -145,6 +175,12 @@ describe('the real tree', () => {
     const packageManifestPath = path.join(root, 'apple/snapshot-presentation/Package.runner.swift');
     fs.mkdirSync(path.dirname(packageManifestPath), { recursive: true });
     fs.writeFileSync(packageManifestPath, '// fixture package manifest\n');
+    const sharedHeaderPath = path.join(
+      root,
+      'apple/snapshot-bridge/ForegroundApplicationGeometry.h',
+    );
+    fs.mkdirSync(path.dirname(sharedHeaderPath), { recursive: true });
+    fs.writeFileSync(sharedHeaderPath, '#pragma once\n');
     const sourcePath = path.join(
       root,
       'apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests/RunnerTests+Fixture.swift',
@@ -164,29 +200,41 @@ describe('the real tree', () => {
 });
 
 describe('a planted typo', () => {
-  test('a renamed test in the PR `-only-testing:` list is reported with its line', () => {
-    const workflow = fs.readFileSync(path.join(repoRoot, PR_WORKFLOW_FILE), 'utf8');
-    const first = parseFlaggedTests(PR_WORKFLOW_FILE, workflow).find(
-      (entry) => entry.flag === 'only-testing',
-    );
-    if (!first) throw new Error('ios.yml has no -only-testing entries to plant a typo in');
-    const typo = `${first.identifier}Renamed`;
-
+  test('a disconnected PR selector fails the workflow wiring check', () => {
+    const workflow = laneWorkflows().find((entry) => entry.workflow === PR_XCTEST_SOURCE_FILE);
+    if (!workflow?.text) throw new Error('Missing synthetic PR workflow');
     const report = buildReport(
       TARGET,
-      realSources(),
-      realWorkflows({ [PR_WORKFLOW_FILE]: workflow.replace(first.identifier, typo) }),
+      source(
+        `${ENTRY_SOURCE}#if os(iOS)\nextension RunnerTests {\n  func testIosOnly() {}\n}\n#endif\n`,
+      ),
+      laneWorkflows().map((entry) =>
+        entry.workflow === PR_XCTEST_SOURCE_FILE
+          ? { ...entry, text: workflow.text?.replace('--ios-pr-tests', '--wrong-mode') ?? null }
+          : entry,
+      ),
     );
+    expect(reportFailures(report).join('\n')).toContain('does not invoke');
+  });
 
-    expect(report.unknown).toEqual([
-      { workflow: PR_WORKFLOW_FILE, flag: 'only-testing', identifier: typo, line: first.line },
-    ]);
-    expect(reportFailures(report).join('\n')).toContain(typo);
+  test('a handwritten PR identifier cannot silently narrow the generated selection', () => {
+    const report = buildReport(
+      TARGET,
+      source(
+        `${ENTRY_SOURCE}#if os(iOS)\nextension RunnerTests {\n  func testIosOnly() {}\n}\n#endif\n`,
+      ),
+      laneWorkflows().map((entry) =>
+        entry.workflow === PR_XCTEST_SOURCE_FILE
+          ? { ...entry, text: `${entry.text}\n-only-testing:${TARGET}/RunnerTests/testIosOnly` }
+          : entry,
+      ),
+    );
+    expect(reportFailures(report).join('\n')).toContain('hand-maintained XCTest selection');
   });
 
   test.each([
     ['nightly', NIGHTLY_WORKFLOW_FILE],
-    ['host', HOST_WORKFLOW_FILE],
+    ['host', HOST_XCTEST_SOURCE_FILE],
   ])(
     'a renamed `-skip-testing:` entry on the %s lane is reported as unknown AND as the hang it re-arms',
     (laneId, workflow) => {
@@ -209,38 +257,77 @@ describe('a planted typo', () => {
     },
   );
 
-  test('a deleted test is reported even though the surviving list still passes', () => {
-    const kept = `${ENTRY_SOURCE}extension RunnerTests {\n  func testKept() {}\n}\n`;
-    const workflows = laneWorkflows([
-      `${TARGET}/RunnerTests/testKept`,
-      `${TARGET}/RunnerTests/testGone`,
-    ]);
-
-    expect(
-      buildReport(
-        TARGET,
-        source(`${kept}extension RunnerTests {\n  func testGone() {}\n}\n`),
-        workflows,
-      ).unknown,
-    ).toEqual([]);
-    expect(
-      buildReport(TARGET, source(kept), workflows).unknown.map((entry) => entry.identifier),
-    ).toEqual([`${TARGET}/RunnerTests/testGone`]);
+  test('an iOS-only addition enters nightly automatically without expanding the PR lane', () => {
+    const iosMethod = '#if os(iOS)\nextension RunnerTests {\n  func testIosOnly() {}\n}\n#endif\n';
+    const id = `${TARGET}/RunnerTests/testIosOnly`;
+    const report = buildReport(TARGET, source(`${ENTRY_SOURCE}${iosMethod}`), laneWorkflows());
+    expect(report.reach.nightly.has(id)).toBe(true);
+    expect(report.reach.pr.has(id)).toBe(false);
+    expect(buildReport(TARGET, source(ENTRY_SOURCE), laneWorkflows()).reach.pr.has(id)).toBe(false);
   });
 
-  test('a listed test the PR lane platform never compiles is reported, not silently unmatched', () => {
-    // Declared, so the rename check passes — but ios.yml builds for iOS, and an
-    // `os(macOS)` guard means the identifier matches nothing there.
+  test.each(['os(iOS)', 'canImport(UIKit)', 'targetEnvironment(simulator)'])(
+    'a shared method with an in-body %s branch enters the generated PR selection',
+    (condition) => {
+      const report = buildReport(
+        TARGET,
+        source(
+          `${ENTRY_SOURCE}extension RunnerTests {\n  func testSharedBranch() {\n#if ${condition}\n    XCTAssertTrue(true)\n#else\n    XCTAssertFalse(true)\n#endif\n  }\n}\n`,
+        ),
+        laneWorkflows(),
+      );
+      const id = `${TARGET}/RunnerTests/testSharedBranch`;
+      expect(report.declaredTests.find((test) => test.identifier === id)?.platforms).toEqual([
+        'iOS',
+        'macOS',
+        'tvOS',
+      ]);
+      expect(report.sharedPlatformBranchIds).toEqual([id]);
+      expect(report.reach.pr.has(id)).toBe(true);
+      expect(reportFailures(report)).toEqual([]);
+    },
+  );
+
+  test('a platform-neutral in-body compile flag does not duplicate a host test', () => {
     const report = buildReport(
       TARGET,
       source(
-        `${ENTRY_SOURCE}extension RunnerTests {\n#if os(macOS)\n  func testHostOnly() {}\n#endif\n}\n`,
+        `${ENTRY_SOURCE}extension RunnerTests {\n  func testSharedDebug() {\n#if DEBUG\n    XCTAssertTrue(true)\n#endif\n  }\n}\n`,
       ),
-      laneWorkflows([`${TARGET}/RunnerTests/testHostOnly`]),
+      laneWorkflows(),
+    );
+    expect(report.sharedPlatformBranchIds).toEqual([]);
+    expect(report.reach.pr.has(`${TARGET}/RunnerTests/testSharedDebug`)).toBe(false);
+  });
+
+  test('ambiguous shared method names fail closed instead of losing platform branches', () => {
+    const report = buildReport(
+      TARGET,
+      source(
+        `${ENTRY_SOURCE}extension RunnerTests {\n  func testSameName() {}\n}\nfinal class OtherTests: XCTestCase {\n  func testSameName() {}\n}\n`,
+      ),
+      laneWorkflows(),
+    );
+    expect(reportFailures(report).join('\n')).toContain(
+      'ambiguous shared XCTest method testSameName',
+    );
+  });
+
+  test('a skip flag naming a test that its lane cannot compile is reported', () => {
+    const report = buildReport(
+      TARGET,
+      source(
+        `${ENTRY_SOURCE}#if os(iOS)\nextension RunnerTests {\n  func testIosOnly() {}\n}\n#endif\n`,
+      ),
+      laneWorkflows().map((entry) =>
+        entry.workflow === HOST_XCTEST_SOURCE_FILE
+          ? { ...entry, text: `${entry.text}\n-skip-testing:${TARGET}/RunnerTests/testIosOnly` }
+          : entry,
+      ),
     );
     expect(report.unknown).toEqual([]);
     expect(report.uncompiled.map((entry) => entry.identifier)).toEqual([
-      `${TARGET}/RunnerTests/testHostOnly`,
+      `${TARGET}/RunnerTests/testIosOnly`,
     ]);
     expect(reportFailures(report).join('\n')).toContain('never compiles');
   });
@@ -282,17 +369,21 @@ describe('a planted guard', () => {
 
   test('a whole-bundle lane that stops skipping the entry point is reported as reaching it', () => {
     const report = buildReport(TARGET, source(ENTRY_SOURCE), [
-      { workflow: HOST_WORKFLOW_FILE, text: 'run: xcodebuild test-without-building' },
+      { workflow: HOST_XCTEST_SOURCE_FILE, text: 'run: xcodebuild test-without-building' },
       { workflow: NIGHTLY_WORKFLOW_FILE, text: `-skip-testing:${ENTRY_POINT}` },
-      { workflow: PR_WORKFLOW_FILE, text: `-only-testing:${TARGET}/RunnerTests/testOther` },
+      laneWorkflows().find((entry) => entry.workflow === PR_XCTEST_SOURCE_FILE)!,
     ]);
     expect(report.entryPointReachedBy).toEqual(['host']);
     expect(reportFailures(report).join('\n')).toContain('reachable by lane(s): host');
   });
 
-  test('the PR list naming the entry point is reported too', () => {
-    const report = buildReport(TARGET, source(ENTRY_SOURCE), laneWorkflows([ENTRY_POINT]));
-    expect(report.entryPointReachedBy).toEqual(['pr']);
+  test('the generated PR selection excludes the entry point even under an iOS-only guard', () => {
+    const report = buildReport(
+      TARGET,
+      source(`#if os(iOS)\n${ENTRY_SOURCE}#endif\n`),
+      laneWorkflows(),
+    );
+    expect(report.reach.pr.has(ENTRY_POINT)).toBe(false);
   });
 });
 
@@ -300,7 +391,7 @@ describe('the workflow scan', () => {
   test('reads both flags on the multi-line xcodebuild invocation', () => {
     expect(
       parseFlaggedTests(
-        PR_WORKFLOW_FILE,
+        PR_XCTEST_SOURCE_FILE,
         [
           '          xcodebuild test-without-building \\',
           '            -xctestrun "$XCTESTRUN_PATH" \\',
@@ -310,13 +401,13 @@ describe('the workflow scan', () => {
       ),
     ).toEqual([
       {
-        workflow: PR_WORKFLOW_FILE,
+        workflow: PR_XCTEST_SOURCE_FILE,
         flag: 'only-testing',
         identifier: `${TARGET}/RunnerTests/testOne`,
         line: 3,
       },
       {
-        workflow: PR_WORKFLOW_FILE,
+        workflow: PR_XCTEST_SOURCE_FILE,
         flag: 'skip-testing',
         identifier: `${TARGET}/RunnerTests/testTwo`,
         line: 4,
@@ -359,7 +450,9 @@ describe('the workflow scan', () => {
   });
 
   test('a bare flag mention with no identifier after it is not a selection', () => {
-    expect(parseFlaggedTests(PR_WORKFLOW_FILE, 'run: echo "-only-testing: is a flag"')).toEqual([]);
+    expect(
+      parseFlaggedTests(PR_XCTEST_SOURCE_FILE, 'run: echo "-only-testing: is a flag"'),
+    ).toEqual([]);
   });
 
   test('leaves another target alone rather than guessing about sources it cannot see', () => {
@@ -368,10 +461,10 @@ describe('the workflow scan', () => {
       source(`${ENTRY_SOURCE}extension RunnerTests {\n  func testOne() {}\n}\n`),
       [
         {
-          workflow: PR_WORKFLOW_FILE,
+          workflow: PR_XCTEST_SOURCE_FILE,
           text: `-only-testing:SomeOtherTarget/OtherTests/testUnknown\n-only-testing:${TARGET}/RunnerTests/testOne`,
         },
-        { workflow: HOST_WORKFLOW_FILE, text: `-skip-testing:${ENTRY_POINT}` },
+        { workflow: HOST_XCTEST_SOURCE_FILE, text: `-skip-testing:${ENTRY_POINT}` },
         { workflow: NIGHTLY_WORKFLOW_FILE, text: `-skip-testing:${ENTRY_POINT}` },
       ],
     );
@@ -386,9 +479,7 @@ describe('the blind-parse guards', () => {
 
   test('a guarded workflow that no longer exists fails instead of leaving a stale claim', () => {
     const report = buildReport(TARGET, oneTest(), [
-      ...laneWorkflows([`${TARGET}/RunnerTests/testOne`]).filter(
-        (entry) => entry.workflow !== NIGHTLY_WORKFLOW_FILE,
-      ),
+      ...laneWorkflows().filter((entry) => entry.workflow !== NIGHTLY_WORKFLOW_FILE),
       { workflow: NIGHTLY_WORKFLOW_FILE, text: null },
     ]);
     expect(reportFailures(report).join('\n')).toContain(NIGHTLY_WORKFLOW_FILE);
@@ -400,7 +491,7 @@ describe('the blind-parse guards', () => {
   });
 
   test('an empty workflow scan fails instead of reporting a healthy list', () => {
-    const report = buildReport(TARGET, oneTest(), [{ workflow: PR_WORKFLOW_FILE, text: '' }]);
+    const report = buildReport(TARGET, oneTest(), [{ workflow: PR_XCTEST_SOURCE_FILE, text: '' }]);
     expect(reportFailures(report).join('\n')).toContain('stopped filtering');
   });
 });
@@ -408,12 +499,12 @@ describe('the blind-parse guards', () => {
 describe('the summary line', () => {
   test('reports the per-lane reach a reader needs to see the partition', () => {
     const report = loadReport(repoRoot);
-    const { declared, host, pr, nightly, dark } = counts(report);
+    const { declared, host, pr, nightly, nightlyIpad, dark } = counts(report);
     const summary = formatSummary(report);
     expect(summary).toContain(`${declared} declared`);
-    expect(summary).toContain(`reaches ${host}, PR list`);
+    expect(summary).toContain(`reaches ${host}, PR iOS branch lane`);
     expect(summary).toContain(`selects ${pr}, nightly`);
-    expect(summary).toContain(`reaches ${nightly};`);
+    expect(summary).toContain(`reaches ${nightly}, its iPad leg selects ${nightlyIpad};`);
     expect(summary).toContain(`${dark} reachable by no lane`);
   });
 });

@@ -1,3 +1,4 @@
+import { vi } from 'vitest';
 import type {
   MaestroRuntimeOperationContext,
   MaestroRuntimeOperations,
@@ -7,6 +8,7 @@ import type {
   MaestroEngineOptions,
   MaestroEngineResult,
   MaestroRuntimePort,
+  MaestroRuntimeResult,
 } from '../engine-types.ts';
 import type { MaestroProgram } from '../program-ir.ts';
 import { compileMaestroReplayPlan } from '../replay-plan.ts';
@@ -25,13 +27,35 @@ export async function executeMaestroProgram(
   port: MaestroRuntimePort,
   options: MaestroEngineOptions = {},
 ): Promise<MaestroEngineResult> {
-  return await executeMaestroPlan(await compileMaestroReplayPlan(program, options), port, options);
+  return await executeMaestroPlan(
+    await compileMaestroReplayPlan(program, { ...options, baseDir: process.cwd() }),
+    port,
+    options,
+  );
 }
 
 export function createMaestroRuntimePort(operations: MaestroRuntimeOperations): MaestroRuntimePort {
   return {
     execute: async (request) => await executeMaestroRuntimeCommand(request, operations),
     observe: async (request) => await observeMaestroCondition(request, operations),
+  };
+}
+
+export function makePort(overrides: Partial<MaestroRuntimePort> = {}): MaestroRuntimePort {
+  return {
+    execute: vi.fn(async (request): Promise<MaestroRuntimeResult> => {
+      const { command } = request;
+      if (
+        command.kind !== 'takeScreenshot' &&
+        command.kind !== 'runScript' &&
+        command.kind !== 'waitForAnimationToEnd'
+      ) {
+        request.invalidateObservation();
+      }
+      return command.kind === 'takeScreenshot' ? { artifactPaths: [command.path] } : {};
+    }),
+    observe: vi.fn(async ({ generation }) => ({ generation, matched: true })),
+    ...overrides,
   };
 }
 
@@ -59,6 +83,8 @@ export function makeOperations(
     resolveGestureViewport: async () => ({ x: 0, y: 0, width: 402, height: 874 }),
     launchApp: noOp,
     stopApp: noOp,
+    killApp: noOp,
+    setPermissions: noOp,
     clearState: noOp,
     openLink: noOp,
     tapOn: noOp,

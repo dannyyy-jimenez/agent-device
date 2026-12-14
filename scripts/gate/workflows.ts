@@ -22,8 +22,7 @@ export type Lane = {
   readonly gates: readonly CheckId[];
   /**
    * Repo-relative files of the local composite actions this job's steps use, transitively,
-   * plus the workflow file itself: the lane's own machinery. Editing one of these changes what
-   * the lane does, so the lane cannot claim to be unaffected by it (`scripts/gate/routing.ts`).
+   * plus the workflow file itself.
    */
   readonly uses: readonly string[];
   readonly verbatim: readonly string[];
@@ -36,9 +35,10 @@ type RawStep = {
   uses?: string;
   run?: string;
   with?: Record<string, unknown>;
+  parallel?: RawStep[];
 };
 
-type Job = { name?: string; steps?: RawStep[]; uses?: string };
+type Job = { name?: string; steps?: RawStep[]; uses?: string; with?: Record<string, unknown> };
 type WorkflowDoc = {
   name?: string;
   on?: Record<string, never>;
@@ -151,20 +151,62 @@ function workflowLanes(
   >;
   const qualifying = 'pull_request' in on || 'schedule' in on;
   const { paths, pathsIgnore } = triggerPaths(on);
-  return Object.entries(doc.jobs ?? {}).map(([jobId, job]) => ({
-    workflow: file,
-    label: laneLabel(doc.name ?? file, job.name ?? jobId),
-    qualifying,
-    triggers: Object.keys(on),
-    gates: [...new Set(declaredGates(job.steps ?? [], root))],
-    uses: [...new Set([`.github/workflows/${file}`, ...localActionFiles(job.steps ?? [], root)])],
-    verbatim: (job.steps ?? []).flatMap((step) =>
-      typeof step.run === 'string' ? verbatimScripts(step.run, scripts) : [],
-    ),
-    paths,
-    pathsIgnore,
-    unsupported: job.uses ? [`\`uses: ${job.uses}\` (reusable workflow)`] : [],
-  }));
+  return Object.entries(doc.jobs ?? {}).map(([jobId, job]) => {
+    const { steps, inputs, files, unsupported } = jobSteps(job, root);
+    return {
+      workflow: file,
+      label: laneLabel(doc.name ?? file, job.name ?? jobId),
+      qualifying,
+      triggers: Object.keys(on),
+      gates: [...new Set(declaredGates(steps, root, [], inputs))],
+      uses: [...new Set([`.github/workflows/${file}`, ...files, ...localActionFiles(steps, root)])],
+      verbatim: steps.flatMap((step) =>
+        typeof step.run === 'string' ? verbatimScripts(step.run, scripts) : [],
+      ),
+      paths,
+      pathsIgnore,
+      unsupported,
+    };
+  });
+}
+
+/** The jobs of a reusable workflow in this repository, or null when it is elsewhere or jobless. */
+function readLocalWorkflowJobs(uses: string, root: string): Job[] | null {
+  if (!uses.startsWith('./.github/workflows/')) return null;
+  const file = path.join(root, uses.slice(2));
+  if (!fs.existsSync(file)) return null;
+  const jobs = Object.values((parse(fs.readFileSync(file, 'utf8')) as WorkflowDoc).jobs ?? {});
+  return jobs.length > 0 ? jobs : null;
+}
+
+/** Steps a job runs, with each `parallel:` group opened into the steps it runs. */
+export function runnableSteps<S extends { parallel?: readonly S[] }>(steps: readonly S[]): S[] {
+  return steps.flatMap((step) => (step.parallel ? runnableSteps(step.parallel) : [step]));
+}
+
+/** What a job runs, with the caller's `with` inputs that the steps' `${{ inputs.* }}` resolve to. */
+type JobSteps = {
+  steps: RawStep[];
+  inputs: Readonly<Record<string, unknown>>;
+  files: string[];
+  unsupported: string[];
+};
+
+/**
+ * A job's steps, opening a local reusable workflow so the gates it runs stay visible. A remote,
+ * missing, jobless, or nested reusable workflow fails closed as unsupported.
+ */
+function jobSteps(job: Job, root: string): JobSteps {
+  if (!job.uses) {
+    return { steps: runnableSteps(job.steps ?? []), inputs: {}, files: [], unsupported: [] };
+  }
+  const called = readLocalWorkflowJobs(job.uses, root);
+  if (!called || called.some((calledJob) => calledJob.uses)) {
+    const unsupported = [`\`uses: ${job.uses}\` (reusable workflow)`];
+    return { steps: [], inputs: {}, files: [], unsupported };
+  }
+  const steps = called.flatMap((calledJob) => runnableSteps(calledJob.steps ?? []));
+  return { steps, inputs: job.with ?? {}, files: [job.uses.slice(2)], unsupported: [] };
 }
 
 export function loadLanes(
@@ -213,7 +255,9 @@ export function verbatimScripts(
   command: string,
   scripts: Readonly<Record<string, string>>,
 ): string[] {
-  const wanted = commandSegments(command).map((segment) => segment.replaceAll(/\s+/g, ' '));
+  const wanted = [command, ...commandSegments(command)].map((segment) =>
+    segment.replaceAll(/\s+/g, ' '),
+  );
   return Object.entries(scripts)
     .filter(([, body]) => wanted.includes(body.replaceAll(/\s+/g, ' ')))
     .map(([name]) => name);

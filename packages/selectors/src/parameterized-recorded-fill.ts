@@ -3,7 +3,9 @@ import { selectorContainsValue } from './index.ts';
 
 const STRUCTURAL_ROOT_OUTPUT_KEYS = new Set([
   'action',
+  'after',
   'backend',
+  'before',
   'cost',
   'delayMs',
   'evidence',
@@ -19,13 +21,16 @@ const STRUCTURAL_ROOT_OUTPUT_KEYS = new Set([
   'referenceHeight',
   'referenceWidth',
   'refLabel',
+  'requested',
   'resolution',
   'selector',
   'selectorChain',
   'settle',
+  'target',
   'targetHittable',
   'targetKind',
   'text',
+  'verification',
   'warning',
   'x',
   'y',
@@ -39,8 +44,9 @@ const STABLE_ROOT_OUTPUT_STRING_KEYS = new Set([
   'ref',
   'selector',
   'targetKind',
+  'verification',
 ]);
-const STRUCTURED_OUTPUT_KEYS = new Set(['cost', 'evidence', 'resolution', 'settle']);
+const STRUCTURED_OUTPUT_KEYS = new Set(['cost', 'evidence', 'resolution', 'settle', 'target']);
 const STRUCTURAL_KEYS_BY_PATH = new Map<string, ReadonlySet<string>>([
   ['cost', new Set(['nodeCount', 'runnerRoundTrips', 'wallClockMs'])],
   [
@@ -82,6 +88,8 @@ const STRUCTURAL_KEYS_BY_PATH = new Map<string, ReadonlySet<string>>([
   ['settle.diff.summary', new Set(['additions', 'removals', 'unchanged'])],
   ['settle.refs', new Set(['ref'])],
   ['settle.tail', new Set(['label', 'ref', 'role'])],
+  ['target', new Set(['className', 'packageName', 'rect', 'resourceId'])],
+  ['target.rect', new Set(['height', 'width', 'x', 'y'])],
 ]);
 const STABLE_STRUCTURAL_STRING_PATHS = new Set([
   'evidence.digest',
@@ -99,6 +107,7 @@ const STABLE_STRUCTURAL_STRING_PATHS = new Set([
   'settle.refs.ref',
   'settle.tail.ref',
   'settle.tail.role',
+  'target.className',
 ]);
 
 /**
@@ -140,17 +149,32 @@ export function parameterizeRecordedFillPayload<
  * before anything is rewritten. Delegates to `parameterizeAgainstLiteralMap`
  * for the actual substitution, so redacting one literal can never corrupt a
  * placeholder another literal (or an earlier stage) already inserted.
+ * `insertedPlaceholders` holds each placeholder this pass wrote in place of a
+ * literal in a value; a key rewrite and a placeholder the payload already
+ * carried are not counted.
  */
 export function parameterizeRecordedResultEcho<
   TPayload extends Record<string, unknown> | undefined,
->(payload: TPayload, literals: ReadonlyMap<string, string>): TPayload {
-  if (!payload) return payload;
+>(
+  payload: TPayload,
+  literals: ReadonlyMap<string, string>,
+): { payload: TPayload; insertedPlaceholders: ReadonlySet<string> } {
+  const insertedPlaceholders = new Set<string>();
+  if (!payload) return { payload, insertedPlaceholders };
   const pairs = sortedLiteralPairs(literals);
-  return parameterizeBackendOutput(
+  const redacted = parameterizeBackendOutput(
     payload,
-    (value) => parameterizeAgainstLiteralMap(value, pairs),
+    // Only a value rewrite makes its placeholder live: a key-only match must not stop the writer
+    // from escaping a user-typed `${NAME}` elsewhere in the action.
+    (value, position) =>
+      parameterizeAgainstLiteralMap(
+        value,
+        pairs,
+        position === 'value' ? insertedPlaceholders : undefined,
+      ),
     (candidate) => selectorCandidateCarriesAnyLiteral(candidate, literals),
   ) as TPayload;
+  return { payload: redacted, insertedPlaceholders };
 }
 
 /**
@@ -284,7 +308,8 @@ function selectorCandidateCarriesFillValue(candidate: string, literal: string): 
 }
 
 /** A leaf string rewrite rule injected into the shared structural walk below. */
-type LeafTransform = (value: string) => string;
+/** `position` tells an object key apart from a value, so a caller can treat key rewrites differently. */
+type LeafTransform = (value: string, position: 'key' | 'value') => string;
 /** Whether a selector-chain candidate carries whatever this call's leaf transform redacts. */
 type CarriesSensitiveValue = (candidate: string) => boolean;
 
@@ -295,7 +320,7 @@ function parameterizeBackendOutput(
 ): Record<string, unknown> {
   return Object.fromEntries(
     Object.entries(value).map(([key, entry]) => {
-      const outputKey = STRUCTURAL_ROOT_OUTPUT_KEYS.has(key) ? key : transform(key);
+      const outputKey = STRUCTURAL_ROOT_OUTPUT_KEYS.has(key) ? key : transform(key, 'key');
       return [outputKey, parameterizeRootOutputValue(entry, key, transform, carries)];
     }),
   );
@@ -329,7 +354,7 @@ function parameterizeBackendOutputValue(
 ): unknown {
   if (typeof value === 'string') {
     if (structuralPath && STABLE_STRUCTURAL_STRING_PATHS.has(structuralPath)) return value;
-    return transform(value);
+    return transform(value, 'value');
   }
   if (Array.isArray(value)) {
     return value.map((entry) =>
@@ -341,7 +366,7 @@ function parameterizeBackendOutputValue(
   return Object.fromEntries(
     Object.entries(value).map(([nestedKey, entry]) => {
       const isStructural = structuralKeys?.has(nestedKey) === true;
-      const outputKey = isStructural ? nestedKey : transform(nestedKey);
+      const outputKey = isStructural ? nestedKey : transform(nestedKey, 'key');
       return [
         outputKey,
         parameterizeBackendOutputValue(
@@ -362,22 +387,65 @@ function filterSensitiveSelectorCandidates(
   return value.filter((candidate) => !carries(candidate));
 }
 
-function parameterizeSensitiveString(value: string, literal: string, placeholder: string): string {
+export function parameterizeSensitiveString(
+  value: string,
+  literal: string,
+  placeholder: string,
+): string {
   // The empty literal (`fill <target> "" --record-as VAR`, #2063) matches inside every string:
   // it reveals nothing if echoed, so it redacts nothing. Only the fill's own semantic `text`
   // field is force-parameterized, by `parameterizeRecordedFillPayload`, not here.
   if (!literal) return value;
 
   const unparameterizedSegments = placeholder ? value.split(placeholder) : [value];
-  if (unparameterizedSegments.every((segment) => !segment.includes(literal))) return value;
+  if (unparameterizedSegments.every((segment) => !segment.includes(literal))) {
+    return collapseIfLiteralRemains(value, literal, placeholder);
+  }
 
   // Replacing whitespace inline would make every ordinary separator look like
   // authored secret data. Collapse the whole untrusted string/key instead.
   if (!literal.trim()) return placeholder;
 
-  return unparameterizedSegments
-    .map((segment) => segment.replaceAll(literal, placeholder))
-    .join(placeholder);
+  return collapseIfLiteralRemains(
+    unparameterizedSegments
+      .map((segment) => segment.replaceAll(literal, placeholder))
+      .join(placeholder),
+    literal,
+    placeholder,
+  );
+}
+
+/**
+ * The output never carries the literal outside a placeholder. A literal that contains the
+ * placeholder (`abc[REDACTED]xyz`, or `${VAR}` inside a `--record-as VAR` value) or crosses one
+ * spans the segments split on it, so the segment-wise replace above leaves it whole; the whole
+ * string collapses to the placeholder instead. A literal found only inside placeholders (`$` in
+ * `${DOLLAR}`) reveals nothing and stays.
+ */
+function collapseIfLiteralRemains(value: string, literal: string, placeholder: string): string {
+  const placeholderStarts: number[] = [];
+  if (placeholder) {
+    for (
+      let at = value.indexOf(placeholder);
+      at !== -1;
+      at = value.indexOf(placeholder, at + placeholder.length)
+    ) {
+      placeholderStarts.push(at);
+    }
+  }
+  // Placeholders do not overlap, so the first one ending at or after an occurrence of the
+  // literal is the only one that can cover it, and that index only moves forward.
+  let next = 0;
+  for (let at = value.indexOf(literal); at !== -1; at = value.indexOf(literal, at + 1)) {
+    while (
+      next < placeholderStarts.length &&
+      placeholderStarts[next]! + placeholder.length < at + literal.length
+    ) {
+      next += 1;
+    }
+    if (next === placeholderStarts.length || placeholderStarts[next]! > at) return placeholder;
+  }
+  return value;
 }
 
 /**
@@ -430,11 +498,13 @@ function sortedLiteralPairs(
  * `pairs` must already be sorted longest-literal-first (`sortedLiteralPairs`)
  * — this is the hot leaf-level primitive, invoked once per string field
  * during a payload/evidence walk, so the sort happens once at the caller
- * rather than being repeated on every leaf.
+ * rather than being repeated on every leaf. When given, `inserted` receives
+ * each placeholder the pass writes in place of a literal.
  */
 function parameterizeAgainstLiteralMap(
   value: string,
   pairs: readonly (readonly [string, string])[],
+  inserted?: Set<string>,
 ): string {
   if (!value || pairs.length === 0) return value;
 
@@ -444,6 +514,7 @@ function parameterizeAgainstLiteralMap(
     for (const [literal, placeholder] of pairs) {
       if (value.startsWith(literal, index)) {
         result += placeholder;
+        inserted?.add(placeholder);
         index += literal.length;
         continue scan;
       }
@@ -469,4 +540,96 @@ function isStringArray(value: unknown): value is string[] {
 
 function readStringArray(value: unknown): string[] | undefined {
   return isStringArray(value) ? value : undefined;
+}
+
+// A sensitive fill's literal is redacted by exact match, but a backend also reads the field back,
+// and the field may hold a reformatted or partly dropped form of it. The owner that knows the fill
+// is sensitive replaces every read-back value outright instead of matching altered forms.
+type ReadBackRecord = Record<string, unknown>;
+
+/** The fields `FillUnconfirmedVerification` carries as text. A null read-back reveals nothing. */
+const UNCONFIRMED_READ_BACK_FIELDS = ['requested', 'before', 'after'] as const;
+
+/** The text fields of an Android fill failure's `details`, and of its two observed input nodes. */
+const FAILURE_READ_BACK_FIELDS = ['expected', 'actual'] as const;
+const FAILURE_INPUT_NODE_FIELDS = ['targetInput', 'actualInput'] as const;
+
+/**
+ * Replaces the text a sensitive fill's response read back from the field: the unconfirmed
+ * evidence, and the diff lines and tail labels of a `--settle` observation. Refs, counts and
+ * summaries stay. This runs before literal parameterization, so a short literal cannot rewrite
+ * the `verification` discriminator this checks.
+ */
+export function redactFillReadBack<TPayload extends ReadBackRecord | undefined>(
+  payload: TPayload,
+  placeholder: string,
+): TPayload {
+  if (!payload) return payload;
+  const unconfirmed =
+    payload.verification === 'unconfirmed'
+      ? placeholderFields(payload, UNCONFIRMED_READ_BACK_FIELDS, placeholder)
+      : {};
+  return {
+    ...payload,
+    ...unconfirmed,
+    ...(isRecord(payload.settle)
+      ? { settle: redactSettleReadBack(payload.settle, placeholder) }
+      : {}),
+  };
+}
+
+function redactSettleReadBack(settle: ReadBackRecord, placeholder: string): ReadBackRecord {
+  const { diff, tail } = settle;
+  return {
+    ...settle,
+    ...(isRecord(diff) && Array.isArray(diff.lines)
+      ? {
+          diff: {
+            ...diff,
+            lines: diff.lines.map((line) => redactTextField(line, 'text', placeholder)),
+          },
+        }
+      : {}),
+    ...(Array.isArray(tail)
+      ? { tail: tail.map((entry) => redactTextField(entry, 'label', placeholder)) }
+      : {}),
+  };
+}
+
+function redactTextField(entry: unknown, field: string, placeholder: string): unknown {
+  return isRecord(entry) ? { ...entry, ...placeholderFields(entry, [field], placeholder) } : entry;
+}
+
+/** A backend fill failure is typed by `failureReason`; only that shape carries read-back text. */
+export function redactFillFailureReadBack(details: unknown, placeholder: string): unknown {
+  if (!isRecord(details) || typeof details.failureReason !== 'string') return details;
+  const nodes = Object.fromEntries(
+    FAILURE_INPUT_NODE_FIELDS.flatMap((field) => {
+      const node = details[field];
+      return isRecord(node)
+        ? [[field, { ...node, ...placeholderFields(node, ['text'], placeholder) }]]
+        : [];
+    }),
+  );
+  return {
+    ...details,
+    ...placeholderFields(details, FAILURE_READ_BACK_FIELDS, placeholder),
+    ...nodes,
+  };
+}
+
+function placeholderFields(
+  record: ReadBackRecord,
+  fields: readonly string[],
+  placeholder: string,
+): ReadBackRecord {
+  return Object.fromEntries(
+    fields
+      .filter((field) => typeof record[field] === 'string')
+      .map((field) => [field, placeholder]),
+  );
+}
+
+function isRecord(value: unknown): value is ReadBackRecord {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

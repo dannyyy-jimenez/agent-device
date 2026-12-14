@@ -1,23 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { type ChangedFileDiff, parseUnifiedDiff } from '../lib/repo-git.ts';
 import {
   CHANGED_LINE_COVERAGE_THRESHOLD,
   computeChangedCoverage,
   ignoredLineSet,
-  isIncludableSource,
-  isTestFile,
-  normalizePath,
   parseLcov,
-  parseUnifiedDiff,
-  type ChangedFileDiff,
 } from './model.ts';
-
-test('normalizePath strips root, b/ and ./ prefixes and posixifies', () => {
-  assert.equal(normalizePath('/repo/src/a.ts', '/repo'), 'src/a.ts');
-  assert.equal(normalizePath('b/src/a.ts'), 'src/a.ts');
-  assert.equal(normalizePath('./src/a.ts'), 'src/a.ts');
-  assert.equal(normalizePath(String.raw`src\a.ts`), 'src/a.ts');
-});
+import { isInstrumentedPath } from '../coverage-crap/stamp.ts';
+import { COVERAGE_CONFIG } from './fixtures.ts';
 
 test('parseLcov reads DA hits and BRDA taken, treating "-" as not taken', () => {
   const lcov = [
@@ -43,63 +34,24 @@ test('parseLcov reads DA hits and BRDA taken, treating "-" as not taken', () => 
   assert.equal(index.get('src/b.ts')?.lineHits.get(10), 1);
 });
 
-test('parseUnifiedDiff numbers added lines per hunk and ignores deleted lines', () => {
-  const diff = [
-    'diff --git a/src/a.ts b/src/a.ts',
-    '--- a/src/a.ts',
-    '+++ b/src/a.ts',
-    '@@ -1,0 +1,2 @@',
-    '+const a = 1;',
-    '+const b = 2;',
-    '@@ -10,1 +12,1 @@',
-    '-old line',
-    '+new line',
-  ].join('\n');
-  const [file] = parseUnifiedDiff(diff);
-  assert.equal(file.path, 'src/a.ts');
-  assert.equal(file.deleted, false);
-  assert.deepEqual(file.added, [1, 2, 12]);
-});
-
-test('parseUnifiedDiff marks deleted files and keeps rename destinations', () => {
-  const diff = [
-    'diff --git a/src/gone.ts b/src/gone.ts',
-    '--- a/src/gone.ts',
-    '+++ /dev/null',
-    '@@ -1,1 +0,0 @@',
-    '-was here',
-    'diff --git a/src/old.ts b/src/new.ts',
-    'rename from src/old.ts',
-    'rename to src/new.ts',
-    '--- a/src/old.ts',
-    '+++ b/src/new.ts',
-    '@@ -3,0 +4,1 @@',
-    '+added on new path',
-  ].join('\n');
-  const files = parseUnifiedDiff(diff);
-  const gone = files.find((f) => f.path === 'src/gone.ts');
-  assert.equal(gone?.deleted, true);
-  const renamed = files.find((f) => f.path === 'src/new.ts');
-  assert.deepEqual(renamed?.added, [4]);
-});
-
-test('source/test classification matches the coverage include glob', () => {
-  assert.equal(isIncludableSource('src/core/x.ts'), true);
-  assert.equal(isIncludableSource('src/core/x.test.ts'), false);
-  assert.equal(isIncludableSource('src/core/__tests__/x.ts'), false);
-  assert.equal(isIncludableSource('scripts/y.ts'), false);
-  assert.equal(isIncludableSource('src/core/x.tsx'), false);
+test('source/test classification matches the verified stamp selection', () => {
+  assert.equal(isInstrumentedPath('src/core/x.ts', COVERAGE_CONFIG), true);
+  assert.equal(isInstrumentedPath('src/core/x.test.ts', COVERAGE_CONFIG), false);
+  assert.equal(isInstrumentedPath('src/core/__tests__/x.ts', COVERAGE_CONFIG), false);
+  assert.equal(isInstrumentedPath('scripts/y.ts', COVERAGE_CONFIG), false);
+  assert.equal(isInstrumentedPath('src/core/x.tsx', COVERAGE_CONFIG), false);
   // Workspace packages are the second coverage root.
-  assert.equal(isIncludableSource('packages/contracts/src/x.ts'), true);
-  assert.equal(isIncludableSource('packages/contracts/src/deep/x.ts'), true);
-  assert.equal(isIncludableSource('packages/contracts/src/x.test.ts'), false);
-  assert.equal(isIncludableSource('packages/contracts/src/__tests__/x.ts'), false);
-  assert.equal(isIncludableSource('packages/contracts/src/x.tsx'), false);
-  assert.equal(isIncludableSource('packages/contracts/test/x.ts'), false);
-  assert.equal(isIncludableSource('packages/contracts/x.ts'), false);
-  assert.equal(isTestFile('src/a.test.ts'), true);
-  assert.equal(isTestFile('src/__tests__/a.ts'), true);
-  assert.equal(isTestFile('src/a.ts'), false);
+  assert.equal(isInstrumentedPath('packages/contracts/src/x.ts', COVERAGE_CONFIG), true);
+  assert.equal(isInstrumentedPath('packages/contracts/src/deep/x.ts', COVERAGE_CONFIG), true);
+  assert.equal(isInstrumentedPath('packages/contracts/src/x.test.ts', COVERAGE_CONFIG), false);
+  assert.equal(isInstrumentedPath('packages/contracts/src/__tests__/x.ts', COVERAGE_CONFIG), false);
+  assert.equal(isInstrumentedPath('packages/contracts/src/x.tsx', COVERAGE_CONFIG), false);
+  assert.equal(isInstrumentedPath('packages/contracts/test/x.ts', COVERAGE_CONFIG), false);
+  assert.equal(isInstrumentedPath('packages/contracts/x.ts', COVERAGE_CONFIG), false);
+  // What the stamp excludes is out of scope by declaration, not merely unscored.
+  assert.equal(isInstrumentedPath('src/sdk/thing.ts', COVERAGE_CONFIG), false);
+  assert.equal(isInstrumentedPath('src/core/x-types.ts', COVERAGE_CONFIG), false);
+  assert.equal(isInstrumentedPath('src/bin.ts', COVERAGE_CONFIG), false);
 });
 
 test('ignoredLineSet handles next, next N and start/stop ranges', () => {
@@ -135,13 +87,19 @@ const coverage = parseLcov(
 );
 
 function diff(path: string, added: number[], deleted = false): ChangedFileDiff {
-  return { path, added, deleted };
+  return { path, added, deleted, regularFile: true };
+}
+
+/** A changed path whose new side is not a blob (symlink or gitlink); `run.ts` never reads its bytes. */
+function nonBlobDiff(path: string, added: number[]): ChangedFileDiff {
+  return { path, added, deleted: false, regularFile: false };
 }
 
 test('gate fails when changed-line coverage is below threshold and lists offenders', () => {
   const result = computeChangedCoverage({
     diffs: [diff('src/covered.ts', [1, 2, 3])],
     coverage,
+    stamp: COVERAGE_CONFIG,
     fileLines: () => null,
   });
   // lines 1 & 3 covered, line 2 uncovered -> 2/3 = 66.67% < 70.
@@ -162,6 +120,7 @@ test('workspace package source counts toward the gate like root source', () => {
   const result = computeChangedCoverage({
     diffs: [diff('packages/contracts/src/feature.ts', [1, 2])],
     coverage: packageCoverage,
+    stamp: COVERAGE_CONFIG,
     fileLines: () => null,
   });
   // 1/2 = 50% < 70: a package change can now fail the gate on its own.
@@ -176,6 +135,7 @@ test('non-executable added lines (absent from DA) never enter the denominator', 
   const result = computeChangedCoverage({
     diffs: [diff('src/covered.ts', [1, 3, 99])],
     coverage,
+    stamp: COVERAGE_CONFIG,
     fileLines: () => null,
   });
   assert.equal(result.totalLines, 2);
@@ -188,6 +148,7 @@ test('deleted files and docs-only changes are a trivial pass with null pct', () 
   const result = computeChangedCoverage({
     diffs: [diff('src/covered.ts', [1], true), diff('README.md', [1, 2])],
     coverage,
+    stamp: COVERAGE_CONFIG,
     fileLines: () => null,
   });
   assert.equal(result.pct, null);
@@ -199,6 +160,7 @@ test('waiver forces a pass but still reports the numbers', () => {
   const result = computeChangedCoverage({
     diffs: [diff('src/covered.ts', [1, 2, 3])],
     coverage,
+    stamp: COVERAGE_CONFIG,
     waived: true,
     fileLines: () => null,
   });
@@ -207,10 +169,37 @@ test('waiver forces a pass but still reports the numbers', () => {
   assert.equal(result.pct, 66.67);
 });
 
-test('includable source absent from lcov counts as excluded-path code lines', () => {
+test('an instrumented path whose new side is a symlink or gitlink is skipped, not read', () => {
+  // A committed symlink like `tools/helper-tests/Sources -> ../helper/Sources` shows in the
+  // diff as added text (its target), so it reaches this loop by path shape. Its working-tree
+  // entry resolves to a directory, so a content read dies on EISDIR; reading the
+  // object mode is what keeps the file out of both the scored and the excluded tally.
+  const readPaths: string[] = [];
   const result = computeChangedCoverage({
-    diffs: [diff('src/sdk/thing.ts', [1, 2, 3])],
+    diffs: [
+      nonBlobDiff('src/helper-tests/index.ts', [1]),
+      nonBlobDiff('vendor/lib', [1]),
+      diff('src/covered.ts', [1, 2, 3]),
+    ],
     coverage,
+    stamp: COVERAGE_CONFIG,
+    fileLines: (path) => {
+      readPaths.push(path);
+      return null;
+    },
+  });
+  assert.deepEqual(readPaths, ['src/covered.ts']);
+  // 2/3 = 66.67% < 70: the skip leaves the verdict exactly what the scored file alone earns.
+  assert.equal(result.totalLines, 3);
+  assert.equal(result.passed, false);
+  assert.deepEqual(result.excluded.files, []);
+});
+
+test('instrumented source absent from lcov counts as excluded-path code lines', () => {
+  const result = computeChangedCoverage({
+    diffs: [diff('src/missing.ts', [1, 2, 3])],
+    coverage,
+    stamp: COVERAGE_CONFIG,
     fileLines: () => ['const kept = 1;', '', '// a comment'],
   });
   assert.equal(result.totalLines, 0);
@@ -219,11 +208,57 @@ test('includable source absent from lcov counts as excluded-path code lines', ()
   assert.deepEqual(result.excluded.files[0]?.lines, [1]);
 });
 
+test('a path the stamp excludes is tallied as excluded-path, not gated', () => {
+  const result = computeChangedCoverage({
+    diffs: [diff('src/sdk/thing.ts', [1, 2, 3])],
+    coverage,
+    stamp: COVERAGE_CONFIG,
+    fileLines: () => ['const kept = 1;', '', '// a comment'],
+  });
+  assert.equal(result.totalLines, 0);
+  assert.equal(result.excluded.totalLines, 1);
+  assert.equal(result.excluded.files[0]?.reason, 'excluded-path');
+  assert.deepEqual(result.excluded.files[0]?.lines, [1]);
+  assert.equal(result.passed, true);
+});
+
+test('a stamp-excluded test file or a path outside every include root is not tallied', () => {
+  const result = computeChangedCoverage({
+    diffs: [diff('src/sdk/thing.test.ts', [1, 2, 3]), diff('README.md', [1, 2])],
+    coverage,
+    stamp: COVERAGE_CONFIG,
+    fileLines: () => ['const kept = 1;', '', '// a comment'],
+  });
+  assert.equal(result.totalLines, 0);
+  assert.equal(result.excluded.totalLines, 0);
+  assert.deepEqual(result.excluded.files, []);
+  assert.equal(result.passed, true);
+});
+
+test('stamp-excluded test-kit helpers and fixtures files are not tallied', () => {
+  // The fixture mirrors the vitest config's test-material excludes, so they
+  // are test material, not product logic hiding under an exclude entry.
+  const result = computeChangedCoverage({
+    diffs: [
+      diff('packages/test-kit/src/helper.ts', [1, 2, 3]),
+      diff('src/data.fixtures.ts', [1, 2]),
+    ],
+    coverage,
+    stamp: COVERAGE_CONFIG,
+    fileLines: () => ['const kept = 1;', '', '// a comment'],
+  });
+  assert.equal(result.totalLines, 0);
+  assert.equal(result.excluded.totalLines, 0);
+  assert.deepEqual(result.excluded.files, []);
+  assert.equal(result.passed, true);
+});
+
 test('changed line suppressed by an ignore directive is tallied, not gated', () => {
   const cov = parseLcov(['SF:src/x.ts', 'DA:1,1', 'end_of_record'].join('\n'));
   const result = computeChangedCoverage({
     diffs: [diff('src/x.ts', [1, 3])],
     coverage: cov,
+    stamp: COVERAGE_CONFIG,
     fileLines: () => ['const a = 1;', '/* v8 ignore next */', 'const suppressed = 3;'],
   });
   // Line 3 is code-like, dropped from DA by the directive on line 2, and inside
@@ -298,6 +333,7 @@ test('rename-only hunks owe no changed-line coverage; edited moves owe their edi
         uncoveredRecord('src/moved-pure.ts', 30),
       ].join('\n'),
     ),
+    stamp: COVERAGE_CONFIG,
     fileLines: () => null,
   });
   // 2 ordinary edits + 3 edited move lines; the 30-line pure move owes nothing.

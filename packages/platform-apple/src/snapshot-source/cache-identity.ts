@@ -1,102 +1,41 @@
-import { createHash } from 'node:crypto';
-import path from 'node:path';
-import { snapshotSourceError } from './errors.ts';
-import { remainingSnapshotSourceMs, type SnapshotSourceDeadline } from './deadline.ts';
+import {
+  readHostToolchainIdentity,
+  type HostToolchainIdentity,
+} from '../native-build/toolchain-identity.ts';
+import { SHARED_SNAPSHOT_BRIDGE_READER_FILENAMES } from '@agent-device/apple-runner';
+import { fromNativeBuildError, snapshotSourceError } from './errors.ts';
+import type { SnapshotSourceDeadline } from './deadline.ts';
 import type { SnapshotSourceHost } from './types.ts';
 
-export type SnapshotSourceToolchainIdentity = Readonly<{
-  xcode: string;
-  macosProductVersion: string;
-  macosBuild: string;
-  architecture: 'arm64' | 'x86_64';
-  simulatorSdk: string;
-  simulatorRuntime: string;
-}>;
+export type SnapshotSourceToolchainIdentity = HostToolchainIdentity &
+  Readonly<{
+    simulatorRuntime: string;
+  }>;
 
+/** The guest bridge: its socket server plus the reader it shares with the runner. */
 export const SNAPSHOT_BRIDGE_SOURCE_FILENAMES = [
   'SnapshotBridge.m',
-  'SnapshotBridgeRuntime.m',
-  'SnapshotBridgeRuntime.h',
-  'SnapshotBridgeCapture.h',
-  'SnapshotBridgeCapture.m',
+  ...SHARED_SNAPSHOT_BRIDGE_READER_FILENAMES,
 ] as const;
-export const SNAPSHOT_BRIDGE_COMPILE_FILENAMES = [
-  'SnapshotBridge.m',
-  'SnapshotBridgeRuntime.m',
-  'SnapshotBridgeCapture.m',
-] as const;
+// Translation units only: an included header belongs in the fingerprint, not argv.
+export const SNAPSHOT_BRIDGE_COMPILE_FILENAMES = SNAPSHOT_BRIDGE_SOURCE_FILENAMES.filter(
+  (filename) => filename.endsWith('.m'),
+);
 
-export async function fingerprintSnapshotBridgeSource(
-  host: SnapshotSourceHost,
-  root: string,
-  deadline: SnapshotSourceDeadline,
-): Promise<string> {
-  const hash = createHash('sha256');
-  for (const sourceFile of SNAPSHOT_BRIDGE_SOURCE_FILENAMES) {
-    const filePath = path.join(root, sourceFile);
-    remainingSnapshotSourceMs(deadline, 'native-source-fingerprint-deadline');
-    if (!host.exists(filePath)) {
-      throw snapshotSourceError('unsupported', 'native-source-missing', { filePath });
-    }
-    hash.update(sourceFile);
-    hash.update('\0');
-    hash.update(await host.readBinary(filePath));
-    hash.update('\0');
-  }
-  return hash.digest('hex');
-}
-
+/**
+ * The bridge's toolchain identity: the host's shared native-build toolchain identity
+ * (`native-build/toolchain-identity.ts`) plus the simulator runtime the bridge targets, which the
+ * fold helper does not depend on and the shared identity therefore does not carry.
+ */
 export async function readSnapshotSourceToolchain(
   host: SnapshotSourceHost,
   simulatorRuntime: string,
   deadline: SnapshotSourceDeadline,
 ): Promise<SnapshotSourceToolchainIdentity> {
-  const xcode = await toolOutput(host, 'xcodebuild', ['-version'], deadline);
-  const macosProductVersion = await toolOutput(host, 'sw_vers', ['-productVersion'], deadline);
-  const macosBuild = await toolOutput(host, 'sw_vers', ['-buildVersion'], deadline);
-  const architecture = await toolOutput(host, 'uname', ['-m'], deadline);
-  const simulatorSdk = await toolOutput(
-    host,
-    'xcrun',
-    ['--sdk', 'iphonesimulator', '--show-sdk-version'],
-    deadline,
-  );
+  const identity = await readHostToolchainIdentity(host, deadline).catch((error: unknown) => {
+    throw fromNativeBuildError(error);
+  });
   const runtime = simulatorRuntime.trim();
   if (!runtime) throw snapshotSourceError('unsupported', 'simulator-runtime-missing');
-  if (architecture !== 'arm64' && architecture !== 'x86_64') {
-    throw snapshotSourceError('unsupported', 'simulator-architecture-unsupported', {
-      architecture,
-    });
-  }
-  return {
-    xcode,
-    macosProductVersion,
-    macosBuild,
-    architecture,
-    simulatorSdk,
-    simulatorRuntime: runtime,
-  };
-}
-
-async function toolOutput(
-  host: SnapshotSourceHost,
-  command: string,
-  args: string[],
-  deadline: SnapshotSourceDeadline,
-): Promise<string> {
-  const result = await host.run(command, args, {
-    allowFailure: true,
-    signal: deadline.signal,
-    timeoutMs: Math.min(10_000, remainingSnapshotSourceMs(deadline, 'toolchain-probe-deadline')),
-  });
-  if (result.exitCode !== 0) {
-    throw snapshotSourceError('unsupported', 'toolchain-probe-failed', {
-      command,
-      exitCode: result.exitCode,
-      stderr: result.stderr.slice(0, 1024),
-    });
-  }
-  const output = (result.stdout || result.stderr).trim();
-  if (!output) throw snapshotSourceError('unsupported', 'toolchain-probe-empty', { command });
-  return output;
+  return { ...identity, simulatorRuntime: runtime };
 }

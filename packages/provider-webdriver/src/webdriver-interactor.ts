@@ -1,20 +1,25 @@
-import type { DeviceRotation } from '@agent-device/contracts/device';
+import type { DeviceRotation, HardwareButton } from '@agent-device/contracts/device';
 import type { BackMode } from '@agent-device/contracts/back-mode';
 import type {
-  CloudTextEntryReadiness,
   Interactor,
   ScreenshotOptions,
   SnapshotOptions,
   SnapshotResult,
+  KeyboardDismissResult,
+  KeyboardEnterResult,
+  KeyboardStatusResult,
 } from '@agent-device/contracts/interactor-types';
 import type { GesturePlan } from '@agent-device/contracts/gesture-plan-types';
 import {
   type ScrollDirection,
   buildScrollGesturePlan,
+  isSplitViewContactOrigin,
+  splitViewUnavailableError,
 } from '@agent-device/contracts/scroll-gesture';
 import type { TvRemoteButton } from '@agent-device/contracts/tv-remote';
 import type { SettingOptions } from '@agent-device/contracts/settings';
-import { AppError } from '@agent-device/kernel/errors';
+import { snapshotViewportSizeFrom } from '@agent-device/kernel/rect';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
 import { parseAndroidIntentExtras, qualifyAndroidActivity } from './android-intent-extras.ts';
 import {
   capabilitySupported,
@@ -23,12 +28,19 @@ import {
   type CloudWebDriverProviderCapabilities,
 } from './capabilities.ts';
 import type { W3CPointerAction, WebDriverClient, WebDriverWindowRect } from './webdriver-client.ts';
+import { isWebDriverRequestTimeout } from './webdriver-transport.ts';
 import { touchPointer } from './webdriver-gestures.ts';
 import {
   scrollFrameFromAndroidWebDriverSource,
   scrollFrameFromIosWebDriverSource,
 } from './webdriver-scroll-frame.ts';
 import { setWebDriverOrientation } from './webdriver-orientation.ts';
+
+/** Why WebDriver text entry refused. */
+const WEBDRIVER_TEXT_ENTRY_REASONS = {
+  // `fill` has no focused element reference to clear before it types the replacement text.
+  textEntryClearTargetUnavailable: { reason: 'text_entry_clear_target_unavailable' },
+} as const satisfies ReasonTable<'webdriver provider'>;
 
 /**
  * How long a tapped field gets to take text entry focus before `fill` gives up.
@@ -38,11 +50,19 @@ import { setWebDriverOrientation } from './webdriver-orientation.ts';
 const TEXT_ENTRY_READINESS_TIMEOUT_MS = 2_000;
 const TEXT_ENTRY_READINESS_POLL_MS = 100;
 /**
- * One keyboard probe's own transport bound. Well under the readiness budget it
+ * One focused-element probe's own transport bound. Well under the readiness budget it
  * serves, so a single hung probe cannot stretch that budget out toward the
  * WebDriver client's much longer default request timeout.
  */
 const TEXT_ENTRY_PROBE_TIMEOUT_MS = 1_500;
+const SNAPSHOT_KEYBOARD_PROBE_TIMEOUT_MS = 500;
+
+const SNAPSHOT_VIEWPORT_PROBE_TIMEOUT_MS = 500;
+
+/** The Android `KEYCODE_ENTER` the IME's return key sends. */
+const ANDROID_KEYCODE_ENTER = 66;
+/** How a WebDriver dismiss lowers the iOS keyboard: Appium's hide-keyboard route. */
+const WEBDRIVER_DISMISS_MECHANISM = 'appium-hide-keyboard';
 
 /** Global-timer based, so text-entry readiness can be exercised on a fake clock. */
 function sleep(ms: number): Promise<void> {
@@ -65,22 +85,11 @@ function textEntryFocusNotObservedError(x: number, y: number, detail: string): A
   });
 }
 
-/**
- * The driver reports neither which element holds focus nor whether the keyboard
- * is up, so no wait could establish that the tap landed on a text input. A
- * distinct reason from a tap that missed: nothing about the target is wrong,
- * the grid simply cannot answer, and the caller's next move is different.
- */
-function textEntryFocusUnobservableError(x: number, y: number): AppError {
+function textEntryClearTargetUnavailableError(): AppError {
   return new AppError(
-    'COMMAND_FAILED',
-    `fill tapped (${x}, ${y}) but this driver reports neither the focused element nor keyboard state, so the text was not sent`,
-    {
-      reason: 'text_entry_focus_unobservable',
-      x,
-      y,
-      hint: 'This provider cannot confirm a field took focus. Use press <target> followed by type <text> to enter it anyway, accepting that nothing witnesses which field receives the keys.',
-    },
+    'UNSUPPORTED_OPERATION',
+    'fill requires a focused element reference to clear and replace the field',
+    { reason: WEBDRIVER_TEXT_ENTRY_REASONS.textEntryClearTargetUnavailable.reason },
   );
 }
 
@@ -88,22 +97,18 @@ function rectContains(rect: WebDriverWindowRect, x: number, y: number): boolean 
   return x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height;
 }
 
-/**
- * What text entry looked like before the tap. Both readings are only evidence
- * as a change, so both must be captured before the device is touched.
- */
-type TextEntryStateBeforeTap = {
-  keyboard: boolean | 'unsupported';
-  /** `undefined` when nothing was focused, or when the driver cannot say. */
-  focusedElementId: string | undefined;
-};
-
 export type WebDriverInteractorOptions = {
   client: WebDriverClient;
   backend: Extract<SnapshotResult['backend'], 'android' | 'xctest'>;
   capabilities: CloudWebDriverProviderCapabilities;
   targetId?: string;
 };
+
+/** The Android keyevents for the system buttons, as the local Android owner sends them. */
+const ANDROID_SYSTEM_BUTTON_KEYCODES = { home: 3, appSwitcher: 187 } as const;
+
+/** `mobile: deviceInfo` answers in well under a second; this bounds a hub that stalls. */
+const DISPLAY_DENSITY_READ_BUDGET_MS = 5_000;
 
 export function createWebDriverInteractor(options: WebDriverInteractorOptions): Interactor {
   return new WebDriverInteractor(
@@ -143,9 +148,11 @@ class WebDriverInteractor implements Interactor {
       url?: string;
     } = {},
   ): Promise<void> {
-    const { url, appBundleId, launchArgs = [], terminateRunningApp } = options;
-    if (url) {
-      await this.client.executeScript('mobile: deepLink', [{ url, package: app }]);
+    const { appBundleId, launchArgs = [], terminateRunningApp } = options;
+    if (options?.url) {
+      // XCUITest's deep-link extension names the target app `bundleId`; UiAutomator2's `package`.
+      const target = this.backend === 'xctest' ? { bundleId: app } : { package: app };
+      await this.client.executeScript('mobile: deepLink', [{ url: options.url, ...target }]);
       return;
     }
     const appId = appBundleId ?? app;
@@ -200,9 +207,11 @@ class WebDriverInteractor implements Interactor {
     ]);
   }
 
-  async openDevice(): Promise<void> {
-    await this.client.executeScript('mobile: activateApp', [{}]);
-  }
+  /**
+   * A leased cloud session is already the foreground device, so there is nothing to raise. Both
+   * Appium drivers require an app id for `mobile: activateApp`.
+   */
+  async openDevice(): Promise<void> {}
 
   async close(app: string): Promise<void> {
     if (!app) return;
@@ -276,29 +285,16 @@ class WebDriverInteractor implements Interactor {
     _delayMs?: number,
   ): Promise<Record<string, unknown>> {
     this.requireSupport('fill');
-    // This backend's fill is tap + sendKeys: it never clears the existing value, so the
-    // clear-field request (`fill <target> ""`, #2063) has no mechanism here — sending zero keys
-    // and reporting success would claim a clear that never ran.
-    if (text.length === 0) {
-      throw new AppError(
-        'UNSUPPORTED_OPERATION',
-        'fill with empty text (clear field) is not supported on the webdriver backend',
-        {
-          hint: 'Use a visible clear/reset control in the app, or fill the field with the intended replacement text directly.',
-        },
-      );
-    }
-    // #1658: both readings are taken BEFORE the tap, because each is only
-    // evidence as a change. A keyboard that was already up says nothing about
-    // which field owns first responder now, and a focused element is only
-    // proof our tap did something if it differs from the one already focused.
-    // Probe failures throw here, before the tap, so a broken session fails a
-    // fill that has not touched the device rather than typing into the dark.
-    const beforeTap = await this.readTextEntryState();
+    // Capture identity before the tap so post-tap geometry can distinguish a
+    // re-fill from a missed tap that left the previous field focused.
+    const active = await this.client.activeElementReference(TEXT_ENTRY_PROBE_TIMEOUT_MS);
+    if (active === 'unsupported') throw textEntryClearTargetUnavailableError();
+    const focusedBeforeTap = active === 'none' ? undefined : active.id;
     await this.tap(x, y);
-    const textEntryReadiness = await this.awaitTextEntryReadiness(beforeTap, x, y);
-    await this.type(text);
-    return { backend: 'webdriver', x, y, text, textEntryReadiness };
+    const focusedElementId = await this.awaitTextEntryReadiness(focusedBeforeTap, x, y);
+    await this.client.clearElement(focusedElementId);
+    if (text.length > 0) await this.client.sendElementKeys(focusedElementId, text);
+    return { backend: 'webdriver', x, y, text, textEntryReadiness: 'focused-element' };
   }
 
   async scroll(
@@ -337,7 +333,30 @@ class WebDriverInteractor implements Interactor {
     return await this.scrollGestureFrame();
   }
 
+  /**
+   * UiAutomator2's `mobile: deviceInfo` reports the display density in dpi (`displayDensity`), and
+   * Android defines one dp as one pixel at 160 dpi. A hub that answers without it has none.
+   */
+  async readDisplayDensity(options?: { signal?: AbortSignal }): Promise<number | undefined> {
+    if (this.capabilities.platform !== 'android') return undefined;
+    // One budget for the whole read, resends included, so a stalled hub cannot hold the request.
+    const budget = AbortSignal.timeout(DISPLAY_DENSITY_READ_BUDGET_MS);
+    const signal = options?.signal ? AbortSignal.any([options.signal, budget]) : budget;
+    const info = await this.client.executeReadScript('mobile: deviceInfo', [{}], {
+      signal,
+      timeoutMs: DISPLAY_DENSITY_READ_BUDGET_MS,
+    });
+    const dpi =
+      typeof info === 'object' && info !== null && 'displayDensity' in info
+        ? Number(info.displayDensity)
+        : Number.NaN;
+    return Number.isFinite(dpi) && dpi > 0 ? dpi / 160 : undefined;
+  }
+
   async performGesture(plan: GesturePlan): Promise<Record<string, unknown>> {
+    if (plan.topology === 'single' && isSplitViewContactOrigin(plan.contactOrigin)) {
+      throw splitViewUnavailableError('WebDriver providers do not support Split View');
+    }
     this.requireSupport(webDriverOperationForGesture(plan));
     await this.client.performActions(
       plan.pointers.map((pointer) =>
@@ -353,18 +372,91 @@ class WebDriverInteractor implements Interactor {
     await this.client.screenshot(outPath);
   }
 
-  async snapshot(_options?: SnapshotOptions) {
+  async snapshot(options?: SnapshotOptions) {
     this.requireSupport('snapshot');
+    return await this.captureSource(options?.signal);
+  }
+
+  /**
+   * One page-source read, bound to the request that asked for it. Providers answer
+   * commands one at a time, so a read the client merely gave up on is not gone: the
+   * driver keeps walking the tree and every later command queues behind it (#2509).
+   */
+  private async captureSource(signal?: AbortSignal) {
+    const viewportBefore =
+      this.backend === 'android' ? await this.readAndroidSnapshotViewport(signal) : undefined;
+    const source = await this.readSource(signal);
+    signal?.throwIfAborted();
+    const visibility = await this.readSnapshotKeyboardVisibility(signal);
     if (this.backend === 'xctest') {
-      const { captureWebDriverIosSnapshot } = await import('./webdriver-ios-snapshot.ts');
-      return await captureWebDriverIosSnapshot(this.client, this.targetId);
+      const { acquireWebDriverIosSnapshot } = await import('./webdriver-ios-snapshot.ts');
+      return acquireWebDriverIosSnapshot(source, this.targetId, visibility);
     }
-    const { parseWebDriverSourceFacts } = await import('./webdriver-source.ts');
-    return {
-      backend: 'android' as const,
-      producer: 'appium-source' as const,
-      nodes: parseWebDriverSourceFacts(await this.client.source(), 'android').nodes,
-    };
+    const { parseWebDriverAndroidSnapshotNodes } = await import('./webdriver-android-source.ts');
+    const [{ acquireProviderKeyboard }, { stampSnapshotIdentity }] = await Promise.all([
+      import('@agent-device/contracts/tap-keyboard-occlusion'),
+      import('@agent-device/contracts/snapshot-producers'),
+    ]);
+    const nodes = parseWebDriverAndroidSnapshotNodes(source);
+    const viewportAfter =
+      viewportBefore === undefined ? undefined : await this.readAndroidSnapshotViewport(signal);
+    const viewport =
+      viewportBefore !== undefined &&
+      viewportAfter !== undefined &&
+      viewportBefore.width === viewportAfter.width &&
+      viewportBefore.height === viewportAfter.height
+        ? viewportBefore
+        : undefined;
+    return stampSnapshotIdentity(
+      {
+        ...acquireProviderKeyboard({ nodes, viewport: null, visibility }),
+        ...(viewport === undefined ? {} : { viewport }),
+      },
+      { backend: 'android', producer: 'appium-source' },
+    );
+  }
+
+  /**
+   * W3C window rect has no server-side deadline. The transport bound limits client
+   * waiting; Appium can keep its command lock until the downstream read finishes.
+   */
+  private async readAndroidSnapshotViewport(signal?: AbortSignal) {
+    try {
+      const rect = await this.client.windowRect({
+        timeoutMs: SNAPSHOT_VIEWPORT_PROBE_TIMEOUT_MS,
+        retryAttempts: 0,
+        ...(signal === undefined ? {} : { signal }),
+      });
+      return snapshotViewportSizeFrom(rect);
+    } catch {
+      signal?.throwIfAborted();
+      return undefined;
+    }
+  }
+
+  private async readSnapshotKeyboardVisibility(
+    signal?: AbortSignal,
+  ): Promise<boolean | 'unsupported' | 'failed'> {
+    try {
+      const visibility = await this.client.isKeyboardShown(
+        SNAPSHOT_KEYBOARD_PROBE_TIMEOUT_MS,
+        signal,
+      );
+      signal?.throwIfAborted();
+      return visibility;
+    } catch {
+      signal?.throwIfAborted();
+      return 'failed';
+    }
+  }
+
+  private async readSource(signal?: AbortSignal): Promise<string> {
+    try {
+      return await this.client.source(signal === undefined ? {} : { signal });
+    } catch (error) {
+      if (!isWebDriverRequestTimeout(error)) throw error;
+      throw webDriverSourceTimeoutError(error);
+    }
   }
 
   async back(_mode?: BackMode): Promise<void> {
@@ -372,8 +464,19 @@ class WebDriverInteractor implements Interactor {
     await this.client.back();
   }
 
+  /**
+   * UiAutomator2 registers no `mobile: pressButton`, so Android presses KEYCODE_HOME through
+   * `mobile: pressKey`, the keyevent the local Android owner sends. XCUITest presses its `home`
+   * button.
+   */
   async home(): Promise<void> {
     this.requireSupport('home');
+    if (this.backend === 'android') {
+      await this.client.executeScript('mobile: pressKey', [
+        { keycode: ANDROID_SYSTEM_BUTTON_KEYCODES.home },
+      ]);
+      return;
+    }
     await this.client.executeScript('mobile: pressButton', [{ name: 'home' }]);
   }
 
@@ -382,18 +485,191 @@ class WebDriverInteractor implements Interactor {
     await setWebDriverOrientation(this.client, this.backend, orientation);
   }
 
+  /**
+   * Android presses KEYCODE_APP_SWITCH through `mobile: pressKey`. XCUITest `mobile: pressButton`
+   * has no app-switcher button, so the iOS capability map refuses before this leg.
+   */
   async appSwitcher(): Promise<void> {
     this.requireSupport('appSwitcher');
-    await this.client.executeScript('mobile: pressButton', [{ name: 'appSwitch' }]);
+    await this.client.executeScript('mobile: pressKey', [
+      { keycode: ANDROID_SYSTEM_BUTTON_KEYCODES.appSwitcher },
+    ]);
+  }
+
+  /**
+   * The volume legs split by backend because the two drivers expose different routes: XCUITest
+   * answers `mobile: pressButton` with the `volumeup`/`volumedown` names (the only hardware-key
+   * route it exposes), while UiAutomator2 registers no pressButton at all and presses the
+   * KEYCODE_VOLUME_UP/DOWN keycodes through `mobile: pressKey` — the same keyevents the local
+   * Android owner sends. The press lands on the system, which is what the command claims.
+   */
+  async volumeUp(): Promise<void> {
+    await this.pressVolumeKey('volumeUp', 'volumeup');
+  }
+
+  async volumeDown(): Promise<void> {
+    await this.pressVolumeKey('volumeDown', 'volumedown');
+  }
+
+  private async pressVolumeKey(
+    button: 'volumeUp' | 'volumeDown',
+    xcuiButtonName: string,
+  ): Promise<void> {
+    if (this.backend === 'android') {
+      await this.pressAndroidHardwareKey(button);
+      return;
+    }
+    this.requireSupport(button);
+    await this.client.executeScript('mobile: pressButton', [{ name: xcuiButtonName }]);
+  }
+
+  /**
+   * Android presses KEYCODE_POWER through `mobile: pressKey`, the same keycode the local owner
+   * sends through `input keyevent`. iOS has no power press in any Appium route, and its
+   * capability map declares `power` unsupported, so the declaration refuses before this leg.
+   */
+  async power(): Promise<void> {
+    await this.pressAndroidHardwareKey('power');
+  }
+
+  private async pressAndroidHardwareKey(button: HardwareButton): Promise<void> {
+    this.requireSupport(button);
+    const { HARDWARE_BUTTON_NAME_LABELS } = await import('@agent-device/contracts/device');
+    const { toAndroidTvRemoteKeyevent } = await import('@agent-device/contracts/tv-remote');
+    const keycode = Number(toAndroidTvRemoteKeyevent(HARDWARE_BUTTON_NAME_LABELS[button]));
+    await this.client.executeScript('mobile: pressKey', [{ keycode }]);
+  }
+
+  async mute(): Promise<void> {
+    await this.pressAndroidHardwareKey('mute');
+  }
+
+  async sleep(): Promise<void> {
+    await this.pressAndroidHardwareKey('sleep');
+  }
+
+  async wake(): Promise<void> {
+    await this.pressAndroidHardwareKey('wake');
+  }
+
+  async mediaPlayPause(): Promise<void> {
+    await this.pressAndroidHardwareKey('mediaPlayPause');
+  }
+
+  async mediaNext(): Promise<void> {
+    await this.pressAndroidHardwareKey('mediaNext');
+  }
+
+  async mediaPrevious(): Promise<void> {
+    await this.pressAndroidHardwareKey('mediaPrevious');
+  }
+
+  async mediaRewind(): Promise<void> {
+    await this.pressAndroidHardwareKey('mediaRewind');
+  }
+
+  async mediaFastForward(): Promise<void> {
+    await this.pressAndroidHardwareKey('mediaFastForward');
   }
 
   async tvRemote(_button: TvRemoteButton, _durationMs?: number): Promise<void> {
     this.unsupported('tvRemote');
   }
 
+  /** Android only: the Appium keyboard probe is the IME probe this result shape names. */
+  async keyboardStatus(): Promise<KeyboardStatusResult> {
+    this.requireSupport('keyboard');
+    return { kind: 'ime-probe', visible: await this.keyboardVisible() };
+  }
+
+  /**
+   * A keyboard that is not up is left alone: Appium refuses the hide-keyboard route when no soft
+   * keyboard shows, and native dismiss answers an already-hidden keyboard with success. Only a
+   * keyboard seen up, or one the driver cannot report, is asked down.
+   */
+  async keyboardDismiss(): Promise<KeyboardDismissResult> {
+    this.requireSupport('keyboard');
+    const wasVisible = await this.keyboardVisibility();
+    if (wasVisible === false)
+      return this.dismissResult({ wasVisible, visible: false, dismissed: false });
+    await this.client.hideKeyboard();
+    const visible = await this.keyboardVisibilityAfterMutation();
+    return this.dismissResult({
+      ...(wasVisible === undefined ? {} : { wasVisible }),
+      ...(visible === undefined ? {} : { visible, dismissed: wasVisible === true && !visible }),
+    });
+  }
+
+  private dismissResult(echo: {
+    wasVisible?: boolean;
+    visible?: boolean;
+    dismissed?: boolean;
+  }): KeyboardDismissResult {
+    return this.backend === 'android'
+      ? { kind: 'ime-probe', ...echo }
+      : { kind: 'mechanism', mechanism: WEBDRIVER_DISMISS_MECHANISM, ...echo };
+  }
+
+  /**
+   * Android presses the Enter keycode through the driver, the same key the IME's return key
+   * sends. XCUITest exposes no key press, so iOS types a newline into the focused field, which
+   * the return key also does; the keyboard visibility around it is the echo the Apple runner
+   * reports too.
+   */
+  async keyboardEnter(): Promise<KeyboardEnterResult> {
+    this.requireSupport('keyboard');
+    if (this.backend === 'android') {
+      await this.client.executeScript('mobile: pressKey', [{ keycode: ANDROID_KEYCODE_ENTER }]);
+      return { kind: 'android-acknowledged' };
+    }
+    const wasVisible = await this.keyboardVisibility();
+    await this.client.sendKeys('\n');
+    const visible = await this.keyboardVisibilityAfterMutation();
+    return {
+      kind: 'visibility-echo',
+      ...(wasVisible === undefined ? {} : { wasVisible }),
+      ...(visible === undefined ? {} : { visible }),
+    };
+  }
+
+  /**
+   * The echo read after a key press or dismiss landed. A probe that fails there must not turn
+   * the landed mutation into a failure a caller would retry, so it reads as no echo.
+   */
+  private async keyboardVisibilityAfterMutation(): Promise<boolean | undefined> {
+    try {
+      return await this.keyboardVisibility();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The keyboard probe's answer, or `undefined` when this driver has no such route. */
+  private async keyboardVisibility(): Promise<boolean | undefined> {
+    const shown = await this.client.isKeyboardShown(TEXT_ENTRY_PROBE_TIMEOUT_MS);
+    return shown === 'unsupported' ? undefined : shown;
+  }
+
+  /** The keyboard probe's answer where the result shape requires one. */
+  private async keyboardVisible(): Promise<boolean> {
+    const shown = await this.keyboardVisibility();
+    if (shown === undefined) {
+      throw new AppError(
+        'UNSUPPORTED_OPERATION',
+        'This driver does not implement the keyboard visibility route.',
+        {
+          provider: this.capabilities.provider,
+          platform: this.capabilities.platform,
+          operation: 'keyboard',
+        },
+      );
+    }
+    return shown;
+  }
+
   async readClipboard(): Promise<string> {
     this.requireSupport('clipboard.read');
-    const value = await this.client.executeScript('mobile: getClipboard', [{}]);
+    const value = await this.client.executeReadScript('mobile: getClipboard', [{}]);
     return typeof value === 'string' ? value : '';
   }
 
@@ -411,24 +687,6 @@ class WebDriverInteractor implements Interactor {
     this.unsupported('settings');
   }
 
-  // The four alert legs share one declared capability: a driver that cannot read a native alert
-  // cannot press its buttons either, and no provider in this family declares either half.
-  async readAlert(): Promise<Record<string, unknown>> {
-    this.unsupported('alert');
-  }
-
-  async awaitAlert(): Promise<Record<string, unknown>> {
-    this.unsupported('alert');
-  }
-
-  async acceptAlert(): Promise<Record<string, unknown>> {
-    this.unsupported('alert');
-  }
-
-  async dismissAlert(): Promise<Record<string, unknown>> {
-    this.unsupported('alert');
-  }
-
   /**
    * The cloud twin of the local Apple runner's focus -> readiness -> type
    * pipeline (RunnerTests+TextEntry.swift). A WebView input does not take first
@@ -440,13 +698,12 @@ class WebDriverInteractor implements Interactor {
    * only the round trip between them gave the field time to focus.
    */
   private async awaitTextEntryReadiness(
-    beforeTap: TextEntryStateBeforeTap,
+    focusedBeforeTap: string | undefined,
     x: number,
     y: number,
-  ): Promise<CloudTextEntryReadiness> {
-    const keyboardBeforeTap = beforeTap.keyboard;
+  ): Promise<string> {
     const deadline = Date.now() + TEXT_ENTRY_READINESS_TIMEOUT_MS;
-    // Strongest evidence first: the focused element itself. Keyboard visibility
+    // Confirm the focused element itself. Keyboard visibility
     // can only witness that *a* field took focus, never *which* — which is why
     // filling a second field in an already-open form could send its keys to the
     // first one.
@@ -459,61 +716,23 @@ class WebDriverInteractor implements Interactor {
     // still earns its place as the second half of the test — re-filling the
     // field that is ALREADY focused moves nothing, and only geometry can tell
     // that from a tap that missed everything.
-    const focusedBeforeTap = beforeTap.focusedElementId;
+    let focusedElementId: string | undefined;
     const focus = await this.pollWithinBudget(deadline, async (timeoutMs) => {
       const active = await this.client.activeElement(timeoutMs);
       if (active === 'unsupported') return 'abandon';
       if (active === 'none') return 'retry';
       const moved = active.id !== focusedBeforeTap;
-      return moved || rectContains(active.rect, x, y) ? 'satisfied' : 'retry';
+      if (!moved && !rectContains(active.rect, x, y)) return 'retry';
+      focusedElementId = active.id;
+      return 'satisfied';
     });
-    if (focus === 'satisfied') return 'focused-element';
-    if (focus === 'expired') {
-      throw textEntryFocusNotObservedError(
-        x,
-        y,
-        'nothing there took text-entry focus, so the text was not sent',
-      );
-    }
-
-    // No active-element route. Fall back to keyboard evidence, which can still
-    // witness focus arriving when the keyboard was down before our tap.
-    if (keyboardBeforeTap === 'unsupported') {
-      // Neither route: nothing this fill can wait for would mean anything. It
-      // used to settle briefly and type, reporting ordinary success — but
-      // nothing renders `textEntryReadiness`, so that read to a caller exactly
-      // like a fill that worked, which is the #1658 false success this whole
-      // change exists to remove. Refusing is the only honest answer, and it
-      // leaves `press` + `type` as the deliberate way to enter text unwitnessed.
-      throw textEntryFocusUnobservableError(x, y);
-    }
-    if (keyboardBeforeTap) {
-      // Keyboard already up and no way to ask which field owns it: every signal
-      // available here describes the PREVIOUS field. Typing anyway is exactly
-      // #1658's silent misdelivery, so refuse instead.
-      throw textEntryFocusNotObservedError(
-        x,
-        y,
-        'the keyboard was already up and this driver cannot report which field holds focus, so the text was not sent',
-      );
-    }
-    const keyboard = await this.pollWithinBudget(deadline, async (timeoutMs) =>
-      (await this.client.isKeyboardShown(timeoutMs)) === true ? 'satisfied' : 'retry',
+    if (focusedElementId !== undefined) return focusedElementId;
+    if (focus === 'abandon') throw textEntryClearTargetUnavailableError();
+    throw textEntryFocusNotObservedError(
+      x,
+      y,
+      'nothing there took text-entry focus, so the text was not sent',
     );
-    if (keyboard === 'satisfied') return 'keyboard-shown';
-    throw textEntryFocusNotObservedError(x, y, 'no keyboard appeared, so the text was not sent');
-  }
-
-  /** Both pre-tap readings, taken together so neither is charged an extra tap-to-probe gap. */
-  private async readTextEntryState(): Promise<TextEntryStateBeforeTap> {
-    const [keyboard, active] = await Promise.all([
-      this.client.isKeyboardShown(TEXT_ENTRY_PROBE_TIMEOUT_MS),
-      this.client.activeElement(TEXT_ENTRY_PROBE_TIMEOUT_MS),
-    ]);
-    return {
-      keyboard,
-      focusedElementId: active === 'none' || active === 'unsupported' ? undefined : active.id,
-    };
   }
 
   /**
@@ -621,5 +840,35 @@ function webDriverOperationForGesture(plan: GesturePlan): CloudWebDriverOperatio
       return 'pinch';
     case 'rotate':
       return 'rotateGesture';
+    case 'tap':
+      // Two-contact transform support does not prove a provider delivers up to five simultaneous
+      // contacts, so a tap needs its own opt-in.
+      return 'tapGesture';
   }
+}
+
+/**
+ * A source read that ran out of budget is the one WebDriver timeout a caller can
+ * do something about, and #2509 showed it reading as an unexplained hang: the
+ * driver answers this call by walking the live UI tree, so a screen that never
+ * goes idle — looping video, live ticker, continuous animation — gives the walk no
+ * reason to settle. The transport's reason code is kept as-is; what the capture
+ * adds is what the wait was waiting for, and the one thing the caller cannot do,
+ * since this read's budget is the transport's own and no wider than the command's
+ * `--timeout` envelope around it.
+ */
+function webDriverSourceTimeoutError(error: AppError): AppError {
+  return new AppError(
+    'COMMAND_FAILED',
+    'The cloud driver did not finish reading the screen in its budget.',
+    {
+      ...error.details,
+      hint:
+        'A screen that never goes idle (looping video, live ticker, continuous animation) ' +
+        "gives the driver no moment to read the UI tree. This read has the transport's own " +
+        'budget and does not grow with --timeout; take a screenshot, or drive the screen from ' +
+        'refs an earlier snapshot already captured.',
+    },
+    error,
+  );
 }

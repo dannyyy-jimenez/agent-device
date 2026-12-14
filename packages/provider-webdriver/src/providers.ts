@@ -1,15 +1,20 @@
-export const CLOUD_WEBDRIVER_PROVIDERS = {
-  browserStack: 'browserstack',
-  awsDeviceFarm: 'aws-device-farm',
-} as const;
+import type { ConnectionProviderCapabilities } from '@agent-device/contracts/remote';
 
-export type CloudWebDriverKnownProviderName =
-  (typeof CLOUD_WEBDRIVER_PROVIDERS)[keyof typeof CLOUD_WEBDRIVER_PROVIDERS];
+export const HOSTED_WEBDRIVER_CONNECTION: ConnectionProviderCapabilities = {
+  leaseKind: 'direct-device-provider',
+  requiresAppAttachment: false,
+  requiresRemoteDaemon: false,
+  supportsArtifacts: true,
+  supportsDeferredAppSelection: false,
+  supportsDirectPortReverse: false,
+  usesCloudWebDriverLease: true,
+};
 
-const CLOUD_WEBDRIVER_KNOWN_PROVIDERS = new Set<string>(Object.values(CLOUD_WEBDRIVER_PROVIDERS));
-
-export function isCloudWebDriverProviderName(
-  provider: string | undefined,
-): provider is CloudWebDriverKnownProviderName {
-  return provider !== undefined && CLOUD_WEBDRIVER_KNOWN_PROVIDERS.has(provider);
+/**
+ * URI schemes are case-insensitive, but hosted hubs only match the lower-case spelling, so
+ * `BS://id` is returned as `bs://id`. Anything without the lower-case `scheme` returns undefined.
+ */
+export function canonicalSchemeReference(app: string, scheme: string): string | undefined {
+  if (app.slice(0, scheme.length).toLowerCase() !== scheme) return undefined;
+  return `${scheme}${app.slice(scheme.length)}`;
 }

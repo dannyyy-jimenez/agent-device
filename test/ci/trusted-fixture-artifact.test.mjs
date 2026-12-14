@@ -10,6 +10,7 @@ import {
   findTrustedArtifact,
 } from '../../.github/actions/setup-fixture-app/trusted-artifact.mjs';
 import { assertAndroidFixtureSnapshot } from '../scripts/assert-android-fixture-snapshot.mjs';
+import { runnableSteps } from '../../scripts/gate/workflows.ts';
 
 const repository = { default_branch: 'main', id: 42 };
 const trustedRun = {
@@ -48,9 +49,7 @@ test('producer, consumers, upload, and concurrency use the canonical platform-sc
   assert.match(fetchStep.run, /"\$\{\{ inputs\.platform \}\}" "\$DEST"/);
   assert.match(fetchArtifact, /resolve-artifact-name\.sh" "\$PLATFORM"/);
   assert.match(fetchArtifact, /find "\$REPOSITORY" "\$NAME" "\$EXPECTED_HEAD_SHA"/);
-  assert.match(androidBuildToolsStep.run, /build-tools;36\.0\.0/);
-  assert.match(androidBuildToolsStep.run, /apksigner/);
-  assert.match(androidBuildToolsStep.run, /set \+o pipefail/);
+  assert.equal(androidBuildToolsStep.uses, './.github/actions/setup-android-sdk');
   assert.match(androidFallbackStep.if, /inputs\.platform == 'android'/);
   assert.match(androidFallbackStep.run, /expo prebuild --platform android --no-install/);
   assert.match(androidFallbackStep.run, /:app:assembleRelease/);
@@ -147,14 +146,13 @@ test('Android smoke consumes the restored APK through catalog fixture E2E', (t) 
   assert.equal(replayEvidence.workflow, '.github/workflows/android.yml');
   const evidenceJob = workflow.jobs[replayEvidence.job];
   assert.ok(evidenceJob, `missing declared Android replay job: ${replayEvidence.job}`);
-  const smokeStep = evidenceJob.steps.find((step) => step.name === replayEvidence.step);
+  const smokeStep = runnableSteps(evidenceJob.steps).find(
+    (step) => step.name === replayEvidence.step,
+  );
   assert.ok(smokeStep, `missing declared Android replay step: ${replayEvidence.step}`);
-  const restoreStep = workflow.jobs['smoke-android'].steps.find(
-    (step) => step.name === 'Restore fixture APK',
-  );
-  const sourceStep = workflow.jobs['smoke-android'].steps.find(
-    (step) => step.name === 'Report fixture cache source',
-  );
+  const smokeJobSteps = runnableSteps(workflow.jobs['smoke-android'].steps);
+  const restoreStep = smokeJobSteps.find((step) => step.name === 'Restore fixture APK');
+  const sourceStep = smokeJobSteps.find((step) => step.name === 'Report fixture cache source');
   const assertion = fs.readFileSync('test/scripts/assert-android-fixture-snapshot.mjs', 'utf8');
   const packageVersion = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
 
@@ -237,7 +235,7 @@ test('Android APK locator emits an exact APK path and package id, and rejects co
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-android-apk-'));
   t.after(() => fs.rmSync(tempRoot, { force: true, recursive: true }));
   const apkDir = path.join(tempRoot, 'apk');
-  const binDir = path.join(tempRoot, 'build-tools', '36.0.0');
+  const binDir = path.join(tempRoot, 'build-tools', 'test-build-tools');
   const outputPath = path.join(tempRoot, 'output');
   fs.mkdirSync(apkDir);
   fs.mkdirSync(binDir, { recursive: true });
@@ -253,12 +251,13 @@ test('Android APK locator emits an exact APK path and package id, and rejects co
     ].join('\n'),
   );
   fs.chmodSync(path.join(binDir, 'aapt'), 0o755);
-  const runLocator = (packageId, aaptFails = false) =>
+  const runLocator = (packageId, aaptFails = false, buildTools = 'test-build-tools') =>
     spawnSync('bash', ['.github/actions/setup-fixture-app/locate-android-apk.sh', apkDir], {
       cwd: process.cwd(),
       encoding: 'utf8',
       env: {
         ...process.env,
+        AGENT_DEVICE_ANDROID_BUILD_TOOLS: buildTools,
         ANDROID_HOME: tempRoot,
         GITHUB_OUTPUT: outputPath,
         PATH: `${binDir}:${process.env.PATH}`,
@@ -288,12 +287,16 @@ test('Android APK locator emits an exact APK path and package id, and rejects co
   result = runLocator('com.example.fixture', true);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /it may be malformed/);
+
+  result = runLocator('com.example.fixture', false, '');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /AGENT_DEVICE_ANDROID_BUILD_TOOLS must name/);
 });
 
 test('Android APK repack signs the output and preserves its package id', (t) => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-android-repack-'));
   t.after(() => fs.rmSync(tempRoot, { force: true, recursive: true }));
-  const buildTools = path.join(tempRoot, 'build-tools', '36.0.0');
+  const buildTools = path.join(tempRoot, 'build-tools', 'test-build-tools');
   const binDir = path.join(tempRoot, 'bin');
   const source = path.join(tempRoot, 'source.apk');
   const output = path.join(tempRoot, 'output', 'fixture.apk');
@@ -317,7 +320,7 @@ test('Android APK repack signs the output and preserves its package id', (t) => 
       'if [ "${2:-}" = --print-certs ]; then',
       '  digest="$TEST_SOURCE_DIGEST"',
       '  if [ "$3" = "$TEST_REPACK_OUTPUT" ]; then digest="$TEST_OUTPUT_DIGEST"; fi',
-      String.raw`  printf "Signer #1 certificate SHA-256 digest: %s\n" "$digest"`,
+      '  printf "%s certificate SHA-256 digest: %s\\n" "${TEST_SIGNER_LABEL:-Signer #1}" "$digest"',
       'fi',
       '',
     ].join('\n'),
@@ -347,7 +350,7 @@ test('Android APK repack signs the output and preserves its package id', (t) => 
     fs.chmodSync(executable, 0o755);
   }
 
-  const runRepack = (repackOutput, outputDigest = 'source-digest') =>
+  const runRepack = (repackOutput, outputDigest = 'source-digest', buildToolsEnv = {}) =>
     spawnSync(
       'bash',
       ['.github/actions/setup-fixture-app/repack-android-apk.sh', source, repackOutput],
@@ -356,7 +359,10 @@ test('Android APK repack signs the output and preserves its package id', (t) => 
         encoding: 'utf8',
         env: {
           ...process.env,
+          AGENT_DEVICE_ANDROID_BUILD_TOOLS: 'test-build-tools',
           ANDROID_HOME: tempRoot,
+          CI: 'true',
+          ...buildToolsEnv,
           PATH: `${binDir}:${process.env.PATH}`,
           TEST_COMMAND_LOG: commandLog,
           TEST_REPACK_OUTPUT: repackOutput,
@@ -378,6 +384,59 @@ test('Android APK repack signs the output and preserves its package id', (t) => 
   const mismatch = runRepack(mismatchedOutput, 'different-digest');
   assert.notEqual(mismatch.status, 0);
   assert.match(mismatch.stderr, /did not preserve the source signing certificate/);
+
+  // build-tools 37 labels each digest line by the scheme that carried the signer, for example
+  // `V3.0 Signer:`. One repack check must accept both label shapes: it passes on a matching
+  // digest and still fails on a differing one.
+  const schemeLabelMatch = runRepack(
+    path.join(tempRoot, 'output', 'scheme-label.apk'),
+    'source-digest',
+    {
+      TEST_SIGNER_LABEL: 'V3.0 Signer:',
+    },
+  );
+  assert.equal(schemeLabelMatch.status, 0, schemeLabelMatch.stderr);
+  const schemeLabelMismatch = runRepack(
+    path.join(tempRoot, 'output', 'scheme-label-mismatched.apk'),
+    'different-digest',
+    { TEST_SIGNER_LABEL: 'V3.0 Signer:' },
+  );
+  assert.notEqual(schemeLabelMismatch.status, 0);
+  assert.match(schemeLabelMismatch.stderr, /did not preserve the source signing certificate/);
+
+  const unpinned = runRepack(path.join(tempRoot, 'output', 'unpinned.apk'), 'source-digest', {
+    AGENT_DEVICE_ANDROID_BUILD_TOOLS: '',
+  });
+  assert.notEqual(unpinned.status, 0);
+  assert.match(unpinned.stderr, /AGENT_DEVICE_ANDROID_BUILD_TOOLS must name/);
+
+  // A local repack takes the newest installed version by version order, not by name: plain
+  // `sort` would pick 9.0.0. Only the newest directory holds working tools.
+  const localSdk = path.join(tempRoot, 'local-sdk');
+  for (const version of ['9.0.0', '35.0.1']) {
+    const dir = path.join(localSdk, 'build-tools', version);
+    fs.mkdirSync(dir, { recursive: true });
+    for (const tool of ['aapt', 'apksigner']) {
+      fs.writeFileSync(path.join(dir, tool), '#!/bin/sh\nexit 9\n');
+      fs.chmodSync(path.join(dir, tool), 0o755);
+    }
+  }
+  fs.cpSync(buildTools, path.join(localSdk, 'build-tools', '36.0.0'), { recursive: true });
+  const local = runRepack(path.join(tempRoot, 'output', 'local.apk'), 'source-digest', {
+    AGENT_DEVICE_ANDROID_BUILD_TOOLS: '',
+    ANDROID_HOME: localSdk,
+    CI: '',
+  });
+  assert.equal(local.status, 0, local.stderr);
+  assert.match(fs.readFileSync(commandLog, 'utf8'), /build-tools\/36\.0\.0 --js-bundle-only/);
+
+  const missing = runRepack(path.join(tempRoot, 'output', 'missing.apk'), 'source-digest', {
+    AGENT_DEVICE_ANDROID_BUILD_TOOLS: '',
+    ANDROID_HOME: path.join(tempRoot, 'empty-sdk'),
+    CI: '',
+  });
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /Android build tools were not found/);
 });
 
 test('producer maps each platform to its resolved lookup and matrix artifact name, and gates has-work when both are cached', (t) => {

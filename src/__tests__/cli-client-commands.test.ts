@@ -3,19 +3,23 @@ import path from 'node:path';
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { PNG } from '@agent-device/capture-kit/png';
-import { tryRunClientBackedCommand } from '../cli/commands/router.ts';
+import { tryRunClientBackedCommand } from './test-utils/host-bound-commands.ts';
 import { runCliCapture } from './cli-capture.ts';
+import type { AgentDeviceClient } from '@agent-device/command-surface';
 import type {
-  AgentDeviceClient,
   AppInstallFromSourceOptions,
   AppOpenOptions,
-  MetroPrepareOptions,
-  MetroReloadOptions,
-} from '../agent-device-client.ts';
-import type { SettingsUpdateOptions } from '@agent-device/contracts/client';
+  ModeFreePermissionUpdateOptions,
+  SettingsUpdateOptions,
+} from '@agent-device/contracts/client';
+import type { MetroPrepareOptions, MetroReloadOptions } from '@agent-device/contracts/remote';
 import { AppError } from '@agent-device/kernel/errors';
 import { resolveCliOptions } from '../cli/resolve-cli-options.ts';
-import { mkdtempForTestSync } from './test-utils/tmp-dir.ts';
+import {
+  mkdtempForTestSync,
+  withCapturedOutput,
+  withCapturedStdoutAsync,
+} from '@agent-device/test-kit';
 import { createStubClientLeases } from './test-utils/client-lease-fixtures.ts';
 
 // #1802: the replay client reads the script it names, so CLI-level replay cases need a real file.
@@ -69,115 +73,6 @@ test('install-from-source forwards URL and repeated headers to client.apps.insta
   });
 });
 
-test('install-from-source forwards GitHub Actions artifact flag to client.apps.installFromSource', async () => {
-  let observed: AppInstallFromSourceOptions | undefined;
-  const client = createStubClient({
-    installFromSource: async (options) => {
-      observed = options;
-      return {
-        launchTarget: 'com.example.demo',
-        packageName: 'com.example.demo',
-        identifiers: { appId: 'com.example.demo', package: 'com.example.demo' },
-      };
-    },
-  });
-
-  const handled = await tryRunClientBackedCommand({
-    command: 'install-from-source',
-    positionals: [],
-    flags: {
-      json: false,
-      help: false,
-      version: false,
-      platform: 'android',
-      githubActionsArtifact: 'thymikee/RNCLI83:6635342232',
-    },
-    client,
-  });
-
-  assert.equal(handled, true);
-  assert.equal(observed?.platform, 'android');
-  assert.deepEqual(observed?.source, {
-    kind: 'github-actions-artifact',
-    owner: 'thymikee',
-    repo: 'RNCLI83',
-    artifactId: 6635342232,
-  });
-});
-
-test('install-from-source preserves colons in GitHub Actions artifact names', async () => {
-  let observed: AppInstallFromSourceOptions | undefined;
-  const client = createStubClient({
-    installFromSource: async (options) => {
-      observed = options;
-      return {
-        launchTarget: 'com.example.demo',
-        packageName: 'com.example.demo',
-        identifiers: { appId: 'com.example.demo', package: 'com.example.demo' },
-      };
-    },
-  });
-
-  await tryRunClientBackedCommand({
-    command: 'install-from-source',
-    positionals: [],
-    flags: {
-      json: false,
-      help: false,
-      version: false,
-      githubActionsArtifact: 'thymikee/RNCLI83:app:debug:pr-19',
-    },
-    client,
-  });
-
-  assert.deepEqual(observed?.source, {
-    kind: 'github-actions-artifact',
-    owner: 'thymikee',
-    repo: 'RNCLI83',
-    artifactName: 'app:debug:pr-19',
-  });
-});
-
-test('install-from-source forwards configured GitHub Actions artifact name to client.apps.installFromSource', async () => {
-  let observed: AppInstallFromSourceOptions | undefined;
-  const client = createStubClient({
-    installFromSource: async (options) => {
-      observed = options;
-      return {
-        launchTarget: 'com.example.demo',
-        packageName: 'com.example.demo',
-        identifiers: { appId: 'com.example.demo', package: 'com.example.demo' },
-      };
-    },
-  });
-
-  const handled = await tryRunClientBackedCommand({
-    command: 'install-from-source',
-    positionals: [],
-    flags: {
-      json: false,
-      help: false,
-      version: false,
-      platform: 'android',
-      installSource: {
-        kind: 'github-actions-artifact',
-        owner: 'thymikee',
-        repo: 'RNCLI83',
-        artifactName: 'rn-android-emulator-debug-pr-19',
-      },
-    },
-    client,
-  });
-
-  assert.equal(handled, true);
-  assert.deepEqual(observed?.source, {
-    kind: 'github-actions-artifact',
-    owner: 'thymikee',
-    repo: 'RNCLI83',
-    artifactName: 'rn-android-emulator-debug-pr-19',
-  });
-});
-
 test('install-from-source rejects malformed header syntax', async () => {
   const client = createStubClient({
     installFromSource: async () => {
@@ -205,7 +100,7 @@ test('install-from-source rejects malformed header syntax', async () => {
   );
 });
 
-test('install-from-source rejects headers with GitHub Actions artifact sources', async () => {
+test('install-from-source requires a URL', async () => {
   const client = createStubClient({
     installFromSource: async () => {
       throw new Error('unexpected call');
@@ -217,19 +112,13 @@ test('install-from-source rejects headers with GitHub Actions artifact sources',
       tryRunClientBackedCommand({
         command: 'install-from-source',
         positionals: [],
-        flags: {
-          json: false,
-          help: false,
-          version: false,
-          githubActionsArtifact: 'thymikee/RNCLI83:6635342232',
-          header: ['authorization: Bearer token'],
-        },
+        flags: { json: false, help: false, version: false },
         client,
       }),
     (error) =>
       error instanceof AppError &&
       error.code === 'INVALID_ARGS' &&
-      error.message.includes('--header is only supported for URL sources'),
+      error.message.includes('requires exactly one <url>'),
   );
 });
 
@@ -265,7 +154,7 @@ test('metro prepare forwards normalized options to client.metro.prepare', async 
     },
   });
 
-  const stdout = await captureStdout(async () => {
+  const stdout = await withCapturedStdoutAsync(async () => {
     const handled = await tryRunClientBackedCommand({
       command: 'metro',
       positionals: ['prepare'],
@@ -281,7 +170,7 @@ test('metro prepare forwards normalized options to client.metro.prepare', async 
         runId: 'run-1',
         leaseId: 'lease-1',
         metroPreparePort: 9090,
-        metroKind: 'expo',
+        kind: 'expo',
         metroRuntimeFile: './.agent-device/metro-runtime.json',
         metroNoReuseExisting: true,
         metroNoInstallDeps: true,
@@ -363,7 +252,7 @@ test('metro reload forwards host, port, bundle URL, and timeout to client.metro.
     },
   });
 
-  const stdout = await captureStdout(async () => {
+  const stdout = await withCapturedStdoutAsync(async () => {
     const handled = await tryRunClientBackedCommand({
       command: 'metro',
       positionals: ['reload'],
@@ -417,7 +306,7 @@ test('events prints a parsed session timeline from the generic CLI route', async
     },
   });
 
-  const output = await captureOutput(async () => {
+  const output = await withCapturedOutput(async () => {
     const handled = await tryRunClientBackedCommand({
       command: 'events',
       positionals: [],
@@ -507,7 +396,7 @@ test('diff screenshot forwards --surface to live client screenshot capture', asy
       },
     });
 
-    await captureStdout(async () => {
+    await withCapturedStdoutAsync(async () => {
       const handled = await tryRunClientBackedCommand({
         command: 'diff',
         positionals: ['screenshot'],
@@ -619,7 +508,7 @@ test('apps command defaults to user-installed and prints discovery hint', async 
     },
   });
 
-  const output = await captureOutput(async () => {
+  const output = await withCapturedOutput(async () => {
     const handled = await tryRunClientBackedCommand({
       command: 'apps',
       positionals: [],
@@ -666,7 +555,7 @@ test('screenshot reports annotated ref count in non-json mode', async () => {
     }),
   });
 
-  const stdout = await captureStdout(async () => {
+  const stdout = await withCapturedStdoutAsync(async () => {
     const handled = await tryRunClientBackedCommand({
       command: 'screenshot',
       positionals: ['/tmp/screenshot.png'],
@@ -700,7 +589,7 @@ click text="Continue"
     },
   });
 
-  const stdout = await captureStdout(async () => {
+  const stdout = await withCapturedStdoutAsync(async () => {
     const handled = await tryRunClientBackedCommand({
       command: 'replay',
       positionals: ['export', sourcePath],
@@ -785,11 +674,7 @@ test('replay rejects extra plain replay paths before daemon dispatch', async () 
       await tryRunClientBackedCommand({
         command: 'replay',
         positionals: ['one.ad', 'two.ad'],
-        flags: {
-          json: false,
-          help: false,
-          version: false,
-        },
+        flags: { json: false, help: false, version: false },
         client,
       }),
     (error) => {
@@ -828,31 +713,6 @@ test('wait keeps CLI bare text behavior through the typed client command API', a
   assert.equal(observed?.timeoutMs, 1500);
 });
 
-test('clipboard read keeps human text output through the typed client command API', async () => {
-  const client = createStubClient({
-    installFromSource: async () => {
-      throw new Error('unexpected install call');
-    },
-  });
-  client.command.clipboard = async () => ({ action: 'read', text: 'hello' });
-
-  const stdout = await captureStdout(async () => {
-    const handled = await tryRunClientBackedCommand({
-      command: 'clipboard',
-      positionals: ['read'],
-      flags: {
-        json: false,
-        help: false,
-        version: false,
-      },
-      client,
-    });
-    assert.equal(handled, true);
-  });
-
-  assert.equal(stdout, 'hello\n');
-});
-
 test('keyboard status prints Android input ownership in human output', async () => {
   const client = createStubClient({
     installFromSource: async () => {
@@ -870,7 +730,7 @@ test('keyboard status prints Android input ownership in human output', async () 
     inputOwner: 'ime',
   });
 
-  const stdout = await captureStdout(async () => {
+  const stdout = await withCapturedStdoutAsync(async () => {
     const handled = await tryRunClientBackedCommand({
       command: 'keyboard',
       positionals: ['status'],
@@ -902,7 +762,7 @@ test('metro prepare wraps output in the standard success envelope for --json', a
     },
   });
 
-  const stdout = await captureStdout(async () => {
+  const stdout = await withCapturedStdoutAsync(async () => {
     const handled = await tryRunClientBackedCommand({
       command: 'metro',
       positionals: ['prepare'],
@@ -975,7 +835,7 @@ test('metro prepare with --remote-config loads profile defaults', async () => {
     },
   });
 
-  const stdout = await captureStdout(async () => {
+  const stdout = await withCapturedStdoutAsync(async () => {
     const handled = await tryRunClientBackedCommand({
       command: 'metro',
       positionals: ['prepare'],
@@ -1015,7 +875,7 @@ test('install prints command-owned success output in human mode', async () => {
     },
   });
 
-  const stdout = await captureStdout(async () => {
+  const stdout = await withCapturedStdoutAsync(async () => {
     const handled = await tryRunClientBackedCommand({
       command: 'install',
       positionals: ['Demo', '/tmp/Demo.app'],
@@ -1033,7 +893,7 @@ test('install prints command-owned success output in human mode', async () => {
 });
 
 test('settings location set forwards coordinates to client settings update', async () => {
-  let observed: SettingsUpdateOptions | undefined;
+  let observed: SettingsUpdateOptions | ModeFreePermissionUpdateOptions | undefined;
   const client = createStubClient({
     installFromSource: async () => ({
       launchTarget: 'com.example.demo',
@@ -1108,49 +968,6 @@ test('settings location set rejects invalid coordinates before client call', asy
   }
 });
 
-async function captureStdout(run: () => Promise<void>): Promise<string> {
-  let stdout = '';
-  const originalWrite = process.stdout.write.bind(process.stdout);
-  (process.stdout as any).write = ((chunk: unknown) => {
-    stdout += String(chunk);
-    return true;
-  }) as typeof process.stdout.write;
-
-  try {
-    await run();
-  } finally {
-    process.stdout.write = originalWrite;
-  }
-
-  return stdout;
-}
-
-async function captureOutput(
-  run: () => Promise<void>,
-): Promise<{ stdout: string; stderr: string }> {
-  let stdout = '';
-  let stderr = '';
-  const originalStdoutWrite = process.stdout.write.bind(process.stdout);
-  const originalStderrWrite = process.stderr.write.bind(process.stderr);
-  (process.stdout as any).write = ((chunk: unknown) => {
-    stdout += String(chunk);
-    return true;
-  }) as typeof process.stdout.write;
-  (process.stderr as any).write = ((chunk: unknown) => {
-    stderr += String(chunk);
-    return true;
-  }) as typeof process.stderr.write;
-
-  try {
-    await run();
-  } finally {
-    process.stdout.write = originalStdoutWrite;
-    process.stderr.write = originalStderrWrite;
-  }
-
-  return { stdout, stderr };
-}
-
 function createStubClient(params: {
   installFromSource: AgentDeviceClient['apps']['installFromSource'];
   listApps?: AgentDeviceClient['apps']['list'];
@@ -1165,6 +982,12 @@ function createStubClient(params: {
     throw new Error('unexpected command call');
   };
   const command = createThrowingMethodGroup<AgentDeviceClient['command']>();
+  const deployDemo: AgentDeviceClient['apps']['install'] = async () => ({
+    app: 'Demo',
+    appPath: '/tmp/Demo.app',
+    platform: 'ios',
+    identifiers: { appId: 'com.example.demo' },
+  });
   return {
     command,
     devices: {
@@ -1181,18 +1004,9 @@ function createStubClient(params: {
       artifacts: unexpectedCommandCall,
     },
     apps: {
-      install: async () => ({
-        app: 'Demo',
-        appPath: '/tmp/Demo.app',
-        platform: 'ios',
-        identifiers: { appId: 'com.example.demo' },
-      }),
-      reinstall: async () => ({
-        app: 'Demo',
-        appPath: '/tmp/Demo.app',
-        platform: 'ios',
-        identifiers: { appId: 'com.example.demo' },
-      }),
+      install: deployDemo,
+      reinstall: deployDemo,
+      uninstall: unexpectedCommandCall,
       installFromSource: params.installFromSource,
       list: params.listApps ?? (async () => []),
       open:
@@ -1263,6 +1077,7 @@ function createStubClient(params: {
           identifiers: { session: 'default' },
         })),
       diff: unexpectedCommandCall,
+      audit: unexpectedCommandCall,
     },
     interactions: createThrowingMethodGroup<AgentDeviceClient['interactions']>(),
     replay: createThrowingMethodGroup<AgentDeviceClient['replay']>(),

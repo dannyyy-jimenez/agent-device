@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import {
   isProcessAlive,
+  processStartTimesDiffer,
   isProcessZombie,
+  readHostProcessIdentityObservations,
+  readHostProcessIdentityObservationsAsync,
+  readProcessIdentityFacts,
   readProcessStartTime,
   type HostProcessIdentityObservation,
 } from './host-process.ts';
@@ -11,6 +15,11 @@ export type OwnerIdentity = {
   startTime: string | null;
 };
 
+/** A process id accepted by Node's native signal API. */
+export function isProcessPid(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 0x7fff_ffff;
+}
+
 export type OwnerLiveness =
   | 'live'
   | 'owner-process-dead'
@@ -18,8 +27,33 @@ export type OwnerLiveness =
   | 'owner-state-dir-gone'
   | 'unknown';
 
+let currentOwnerIdentity: Readonly<OwnerIdentity> | undefined;
+
+/**
+ * This process's identity. A process's own start time never changes, so the first readable answer
+ * is kept for the life of the process and every later call is free. An unreadable start time is
+ * not kept: the next call asks the host again rather than recording an owner without one.
+ */
 export function readCurrentOwnerIdentity(): OwnerIdentity {
-  return { pid: process.pid, startTime: readProcessStartTime(process.pid) };
+  return rememberedOwnerIdentity() ?? rememberOwnerIdentity(readProcessStartTime(process.pid));
+}
+
+/** {@link readCurrentOwnerIdentity} for a caller that is already waiting: no blocking `ps`. */
+export async function readCurrentOwnerIdentityAsync(): Promise<OwnerIdentity> {
+  return (
+    rememberedOwnerIdentity() ??
+    rememberOwnerIdentity((await readProcessIdentityFacts(process.pid)).startTime)
+  );
+}
+
+function rememberedOwnerIdentity(): OwnerIdentity | undefined {
+  return currentOwnerIdentity?.pid === process.pid ? { ...currentOwnerIdentity } : undefined;
+}
+
+function rememberOwnerIdentity(startTime: string | null): OwnerIdentity {
+  const identity = { pid: process.pid, startTime };
+  if (startTime !== null) currentOwnerIdentity = Object.freeze({ ...identity });
+  return identity;
 }
 
 export function ownerIdentityMatches(
@@ -41,7 +75,7 @@ export function ownerIdentityDiffers(
   right: Pick<OwnerIdentity, 'pid' | 'startTime'>,
 ): boolean {
   if (left.pid !== right.pid) return true;
-  return Boolean(left.startTime && right.startTime && left.startTime !== right.startTime);
+  return processStartTimesDiffer(left.startTime, right.startTime);
 }
 
 /**
@@ -64,7 +98,29 @@ export function classifyOwnerLiveness(params: {
   owner: Pick<OwnerIdentity, 'pid' | 'startTime'>;
   stateDir?: string;
 }): OwnerLiveness {
-  return classifyOwnerLivenessFromObservation(params);
+  // One process-table snapshot answers the whole judgment. State and start time
+  // read as two probes double the cost of every lock-ownership poll on hosts
+  // where a probe starts a fresh process tool, and one snapshot also judges both
+  // facts at the same instant instead of stitching two separate host answers.
+  const guarded = guardOwnerPid(params.owner);
+  if (guarded) return guarded;
+  const observation =
+    readHostProcessIdentityObservations([params.owner.pid]).get(params.owner.pid) ?? null;
+  return classifyLiveOwnerFromObservation(params, observation);
+}
+
+/**
+ * {@link classifyOwnerLiveness} off the event loop, for a caller that is already waiting. A pid
+ * that `kill(pid, 0)` already proves dead is judged without running the process tool at all.
+ */
+export async function classifyOwnerLivenessAsync(params: {
+  owner: Pick<OwnerIdentity, 'pid' | 'startTime'>;
+  stateDir?: string;
+}): Promise<OwnerLiveness> {
+  const guarded = guardOwnerPid(params.owner);
+  if (guarded) return guarded;
+  const observations = await readHostProcessIdentityObservationsAsync([params.owner.pid]);
+  return classifyOwnerLivenessFromObservation(params, observations.get(params.owner.pid) ?? null);
 }
 
 export function classifyOwnerLivenessFromObservation(
@@ -74,21 +130,64 @@ export function classifyOwnerLivenessFromObservation(
   },
   observation?: HostProcessIdentityObservation | null,
 ): OwnerLiveness {
-  const { owner, stateDir } = params;
+  // The snapshot was taken before this call, so the guards run again here: a
+  // claim whose owner died between snapshot and judgment must read dead.
+  const guarded = guardOwnerPid(params.owner);
+  if (guarded) return guarded;
+  return classifyLiveOwnerFromObservation(params, observation);
+}
+
+/** The verdicts provable from the pid alone; undefined means the caller may probe on. */
+function guardOwnerPid(owner: Pick<OwnerIdentity, 'pid' | 'startTime'>): OwnerLiveness | undefined {
+  if (!isProcessPid(owner.pid)) return 'unknown';
   if (!isProcessAlive(owner.pid)) return 'owner-process-dead';
-  if (observation !== undefined ? observation?.state.startsWith('Z') : isProcessZombie(owner.pid)) {
-    return 'owner-process-dead';
-  }
-  if (owner.startTime) {
-    const currentStartTime =
-      observation !== undefined
-        ? (observation?.startTime ?? null)
-        : readProcessStartTime(owner.pid);
-    if (currentStartTime !== null && currentStartTime !== owner.startTime) {
-      return 'owner-process-reused';
-    }
-  }
-  if (!stateDir) return 'live';
+  return undefined;
+}
+
+/** Judges an owner the caller has established as a live, valid pid; probes no liveness. */
+function classifyLiveOwnerFromObservation(
+  params: {
+    owner: Pick<OwnerIdentity, 'pid' | 'startTime'>;
+    stateDir?: string;
+  },
+  observation?: HostProcessIdentityObservation | null,
+): OwnerLiveness {
+  const { owner, stateDir } = params;
+  if (hostSaysZombie(owner, observation)) return 'owner-process-dead';
+  if (owner.startTime && provesPidReused(owner, observation)) return 'owner-process-reused';
+  return stateDir ? classifyOwnerStateDirectory(stateDir) : 'live';
+}
+
+/**
+ * Whether the host calls this owner a zombie. An `undefined` observation means
+ * no snapshot was taken and the field probe answers; a `null` observation is a
+ * completed snapshot that did not list the pid, which is unknown evidence and
+ * never a zombie claim.
+ */
+function hostSaysZombie(
+  owner: Pick<OwnerIdentity, 'pid'>,
+  observation: HostProcessIdentityObservation | null | undefined,
+): boolean {
+  if (observation === undefined) return isProcessZombie(owner.pid);
+  return observation?.state.startsWith('Z') ?? false;
+}
+
+/**
+ * Whether the recorded birth time proves the pid changed hands. Only a
+ * readable current start time that differs from the record proves reuse; an
+ * `undefined` observation falls back to the field probe, and a host that did
+ * not answer is unknown evidence, never proof.
+ */
+function provesPidReused(
+  owner: Pick<OwnerIdentity, 'pid' | 'startTime'>,
+  observation: HostProcessIdentityObservation | null | undefined,
+): boolean {
+  const currentStartTime =
+    observation === undefined ? readProcessStartTime(owner.pid) : (observation?.startTime ?? null);
+  return processStartTimesDiffer(currentStartTime, owner.startTime);
+}
+
+function classifyOwnerStateDirectory(stateDir: string): OwnerLiveness {
   try {
     fs.statSync(stateDir);
     return 'live';
@@ -97,4 +196,81 @@ export function classifyOwnerLivenessFromObservation(
     if (code === 'ENOENT' || code === 'ENOTDIR') return 'owner-state-dir-gone';
     return 'unknown';
   }
+}
+
+export type GuardHolder = Readonly<{
+  pid: number;
+  startTime: string | null;
+  token: string;
+  pidNamespace?: string;
+}>;
+
+// The boot ID scopes a Linux namespace inode to its kernel. The proc mount must resolve our PID
+// in the same namespace as process.kill, or start-time observations cannot prove ownership.
+export function currentGuardPidNamespace(): string | undefined {
+  if (process.platform !== 'linux') return undefined;
+  try {
+    const status = fs.readFileSync('/proc/self/status', 'utf8');
+    if (!procStatusProvesOwnPidNamespace(status, process.pid)) return undefined;
+    const namespace = fs.readlinkSync('/proc/self/ns/pid');
+    const bootId = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    if (bootId && /^pid:\[\d+\]$/.test(namespace)) return `${bootId}:${namespace}`;
+  } catch {
+    // When proc is unavailable, the holder cannot be proven gone.
+  }
+  return undefined;
+}
+
+/**
+ * True only when `/proc/self/status` was read through a proc mount of the caller's own PID
+ * namespace. `NSpid` lists the caller's PID from the mount's namespace inward, so one entry equal to
+ * `pid` is that proof. An ancestor's mount lists more entries, even when the numbers coincide, and
+ * resolves other PIDs in the ancestor namespace. A kernel without `NSpid` gives no proof.
+ */
+export function procStatusProvesOwnPidNamespace(status: string, pid: number): boolean {
+  const line = status.split('\n').find((entry) => entry.startsWith('NSpid:'));
+  if (line === undefined) return false;
+  const pids = line.slice('NSpid:'.length).trim().split(/\s+/);
+  return pids.length === 1 && pids[0] === String(pid);
+}
+
+export function canObserveGuardHolder(holder: GuardHolder): boolean {
+  if (process.platform !== 'linux') return holder.pidNamespace === undefined;
+  return holder.pidNamespace !== undefined && holder.pidNamespace === currentGuardPidNamespace();
+}
+
+const GUARD_TOKEN = /^[0-9a-f-]{36}$/;
+
+export function readGuardHolder(
+  mutexPath: string,
+): { holder: GuardHolder; ageMs: number } | undefined {
+  let contents: string;
+  let ageMs: number;
+  try {
+    contents = fs.readFileSync(mutexPath, 'utf8');
+    ageMs = Date.now() - fs.statSync(mutexPath).mtimeMs;
+  } catch {
+    // Absent, a legacy directory guard, or unreadable: nothing here names a holder to judge.
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(contents);
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return undefined;
+  const record = parsed as Record<string, unknown>;
+  if (!isProcessPid(record.pid) || typeof record.token !== 'string') return undefined;
+  if (!GUARD_TOKEN.test(record.token)) return undefined;
+  if (record.startTime !== null && typeof record.startTime !== 'string') return undefined;
+  return {
+    holder: {
+      pid: record.pid,
+      startTime: record.startTime,
+      token: record.token,
+      pidNamespace: typeof record.pidNamespace === 'string' ? record.pidNamespace : undefined,
+    },
+    ageMs,
+  };
 }

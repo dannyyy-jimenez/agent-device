@@ -7,7 +7,8 @@ import {
 } from '@agent-device/contracts/platform-runtime-operations';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { expect, test, vi } from 'vitest';
-import { createLimrunAppLogEnvelope } from './app-log-descriptor.ts';
+import { createProviderAppLogEnvelope } from '@agent-device/capture-kit/provider-app-log';
+import { limrunAppLogDescriptorCodec } from './app-log-descriptor.ts';
 import {
   limrunIosSimulator as device,
   limrunOwnerOptions,
@@ -15,6 +16,23 @@ import {
   unusedLimrunHost as unusedHost,
 } from './app-log-runtime.fixtures.ts';
 import { createLimrunPlatformRuntimeOwner } from './app-log-runtime.ts';
+import { testIosRunner } from './ios-runner.fixtures.ts';
+
+test('bindings for one Limrun runner pass the same host snapshot presenter', async () => {
+  const host = unusedHost();
+  const bind = vi.fn(testIosRunner.bindRunnerOperations);
+  const owner = createLimrunPlatformRuntimeOwner(
+    limrunOwnerOptions({
+      host,
+      getIosRunner: () => ({ ...testIosRunner, bindRunnerOperations: bind }),
+    }),
+  );
+  await owner.bind({ device, intent: { kind: 'ordinary' }, scope });
+  await owner.bind({ device, intent: { kind: 'ordinary' }, scope });
+  expect(bind).toHaveBeenCalledTimes(2);
+  expect(bind.mock.calls[0]?.[0].snapshot.present).toBe(host.snapshot.presentIosAcquisition);
+  expect(bind.mock.calls[1]?.[0].snapshot.present).toBe(host.snapshot.presentIosAcquisition);
+});
 
 test('rejects a cross-platform durable descriptor before provider reconnection', async () => {
   const reconnect = vi.fn(async () => ({ status: 'missing' as const }));
@@ -29,7 +47,9 @@ test('rejects a cross-platform durable descriptor before provider reconnection',
     scope,
   });
   expect(binding.facts.device.providerMode).toBe('provider-runtime');
-  const envelope = createLimrunAppLogEnvelope({
+  const envelope = createProviderAppLogEnvelope({
+    provider: 'Limrun',
+    codec: limrunAppLogDescriptorCodec,
     sessionId: 'session',
     device,
     owner: owner.owner,
@@ -39,6 +59,7 @@ test('rejects a cross-platform durable descriptor before provider reconnection',
       platform: 'android',
       leaseId: 'lease-a',
       instanceId: 'instance-a',
+      ownership: 'created',
       appBundleId: 'com.example.app',
       outputPath: '/sessions/one/app.log',
     },
@@ -64,7 +85,9 @@ test('rejects cross-session paths before reconnecting or opening a provider read
     }),
   );
   const binding = await owner.bind({ device, intent: { kind: 'ordinary' }, scope });
-  const envelope = createLimrunAppLogEnvelope({
+  const envelope = createProviderAppLogEnvelope({
+    provider: 'Limrun',
+    codec: limrunAppLogDescriptorCodec,
     sessionId: 'one',
     device,
     owner: owner.owner,
@@ -74,6 +97,7 @@ test('rejects cross-session paths before reconnecting or opening a provider read
       platform: 'ios',
       leaseId: 'lease-a',
       instanceId: 'instance-a',
+      ownership: 'created',
       appBundleId: 'com.example.app',
       outputPath: '/sessions/two/app.log',
     },
@@ -114,7 +138,9 @@ test('keeps exact-owner app-log recovery available without a process-local sessi
     },
     scope,
   });
-  const envelope = createLimrunAppLogEnvelope({
+  const envelope = createProviderAppLogEnvelope({
+    provider: 'Limrun',
+    codec: limrunAppLogDescriptorCodec,
     sessionId: 'session',
     device,
     owner: owner.owner,
@@ -124,6 +150,7 @@ test('keeps exact-owner app-log recovery available without a process-local sessi
       platform: 'ios',
       leaseId: 'lease-a',
       instanceId: 'instance-a',
+      ownership: 'created',
       appBundleId: 'com.example.app',
       outputPath: '/sessions/session/app.log',
     },
@@ -248,6 +275,8 @@ test('serves provider-owned network from the canonical session app log without l
   expect(commandRun).not.toHaveBeenCalled();
 });
 
+const ANDROID_APP_STATE = { package: 'com.example.app', activity: '.MainActivity' };
+
 test.each([
   ['iOS simulator', device],
   [
@@ -265,11 +294,12 @@ test.each([
   const owner = createLimrunPlatformRuntimeOwner(
     limrunOwnerOptions({
       getInteractor: () => ({}) as never,
+      getAppState: async () => (runtimeDevice.platform === 'android' ? ANDROID_APP_STATE : {}),
     }),
   );
   const binding = await owner.bind({ device: runtimeDevice, intent: { kind: 'ordinary' }, scope });
   expect(binding.facts.device.providerMode).toBe('provider-runtime');
-  expect(binding.facts.operations.appState.available).toBe(runtimeDevice.platform === 'android');
+  expect(binding.facts.operations.appState.available).toBe(true);
   expect(binding.facts.operations.networkDump).toEqual({ available: true });
   expect(binding.facts.operations.ensureReady).toEqual({ available: true });
   expect(binding.facts.operations.bootTarget).toEqual({ available: true });
@@ -279,7 +309,9 @@ test.each([
   expect(binding.facts.operations.captureSnapshotWithCustomActions.available).toBe(
     runtimeDevice.platform === 'apple',
   );
-  expect(binding.facts.operations.captureSnapshotWithoutActiveApp).toEqual({ available: true });
+  expect(binding.facts.operations.captureSnapshotWithoutActiveApp.available).toBe(
+    runtimeDevice.platform === 'android',
+  );
   expect(binding.facts.operations.setViewport).toMatchObject({ available: false });
   expect(binding.operations.setViewport).toBeUndefined();
   expect(binding.facts.operations.captureScreenshot).toEqual({ available: true });
@@ -290,13 +322,8 @@ test.each([
   expect(binding.operations.focusPoint).toBeTypeOf('function');
   expect(binding.operations.typeText).toBeTypeOf('function');
   expect(binding.operations.captureSnapshot).toBeTypeOf('function');
-  // Limrun owns the device remotely and exposes no local point-read tool, so the live read is
-  // unavailable and `get` answers from the captured tree — never by borrowing the local runtime.
-  expect(binding.facts.operations.readTextAtPoint).toMatchObject({
-    available: false,
-    reason: 'unsupported-provider-mode',
-  });
-  expect(binding.operations.readTextAtPoint).toBeUndefined();
+  expect(binding.facts.operations.readTextAtPoint.available).toBe(true);
+  expect(binding.operations.readTextAtPoint).toBeTypeOf('function');
   expectLimrunNavigationAndKeyboardFacts(binding, runtimeDevice);
   await expect(
     binding.operations.listApps?.({ device: runtimeDevice, filter: 'all' }),
@@ -315,7 +342,7 @@ test.each([
       activity: '.MainActivity',
     });
   } else {
-    expect(binding.operations.appState).toBeUndefined();
+    await expect(binding.operations.appState?.()).resolves.toEqual({});
   }
 });
 
@@ -358,6 +385,14 @@ test('fails closed for a stale Android identity before exposing facts or binding
   expect(facts.operations.captureScreenshot).toMatchObject({ available: false });
   expect(facts.operations.focusPoint).toMatchObject({ available: false });
   expect(facts.operations.typeText).toMatchObject({ available: false });
+  // Every keyboard operation shares the session gap, not a leaf's own refusal.
+  for (const operation of ['keyboardStatus', 'keyboardDismiss', 'keyboardEnter'] as const) {
+    expect(facts.operations[operation]).toMatchObject({
+      available: false,
+      reason: 'owner-capability-missing',
+      hint: 'Limrun requires a matching live provider session for this device.',
+    });
+  }
   await expect(
     owner.bind({ device: staleDevice, intent: { kind: 'ordinary' }, scope }),
   ).rejects.toMatchObject({
@@ -367,11 +402,6 @@ test('fails closed for a stale Android identity before exposing facts or binding
   expect(getAppState).not.toHaveBeenCalled();
 });
 
-/**
- * back/orientation are admitted on both direct-session platforms; home/tv-remote differ by
- * platform (the Android leg reuses the local family's interactor factory, the iOS leg refuses
- * both explicitly); keyboard status/dismiss/enter reuse that same Android-only interactor.
- */
 function expectLimrunNavigationAndKeyboardFacts(
   binding: DeviceBinding<PlatformRuntimeOperations>,
   runtimeDevice: DeviceInfo,
@@ -381,36 +411,24 @@ function expectLimrunNavigationAndKeyboardFacts(
   expect(binding.operations.back).toBeTypeOf('function');
   expect(binding.facts.operations.setOrientation).toEqual({ available: true });
   expect(binding.operations.setOrientation).toBeTypeOf('function');
-  expect(binding.facts.operations.home.available).toBe(isAndroid);
-  expect(binding.operations.home).toBeTypeOf(isAndroid ? 'function' : 'undefined');
-  if (!isAndroid) {
-    expect(binding.facts.operations.home).toMatchObject({
-      hint: 'Limrun iOS direct sessions do not expose home yet.',
-    });
-  }
+  expect(binding.facts.operations.home).toEqual({ available: true });
+  expect(binding.operations.home).toBeTypeOf('function');
   // tv-remote additionally requires a real TV target on the Android leg.
   expect(binding.facts.operations.tvRemote.available).toBe(false);
   expect(binding.operations.tvRemote).toBeUndefined();
   expect(binding.facts.operations.tvRemote).toMatchObject({
     hint: isAndroid
       ? 'tv-remote is supported only on Android TV targets.'
-      : 'Limrun iOS direct sessions do not expose tv remote control.',
+      : 'tv-remote is supported only on tvOS devices.',
   });
+  // Limrun iOS rides the shared Apple runner facts, so all three keyboard legs answer there, as they
+  // do on any other mobile Apple leaf.
   for (const operation of ['keyboardStatus', 'keyboardDismiss', 'keyboardEnter'] as const) {
-    expect(binding.facts.operations[operation].available).toBe(isAndroid);
-    expect(binding.operations[operation]).toBeTypeOf(isAndroid ? 'function' : 'undefined');
-    if (!isAndroid) {
-      expect(binding.facts.operations[operation]).toMatchObject({
-        hint: 'Limrun iOS direct sessions do not expose keyboard actions.',
-      });
-    }
+    expect(binding.facts.operations[operation].available).toBe(true);
+    expect(binding.operations[operation]).toBeTypeOf('function');
   }
 }
 
-// R52/R53: Limrun's two session kinds run different interactors. The Android emulator session
-// runs the ordinary Android interactor (every tier); the iOS direct session's own
-// `performGesture` refuses, so stating that as a fact refuses at admission instead of
-// mid-execution — with the interactor's wording preserved.
 const limrunAndroid = {
   platform: 'android' as const,
   id: 'limrun:android:lease-a',
@@ -442,7 +460,7 @@ test('admits every gesture tier on a Limrun Android session', async () => {
   }
 });
 
-test('refuses Limrun iOS gestures at admission while keeping its scroll', async () => {
+test('admits the shared Apple runner gestures on Limrun iOS', async () => {
   const owner = createLimrunPlatformRuntimeOwner(
     limrunOwnerOptions({ getInteractor: () => ({}) as never }),
   );
@@ -454,14 +472,9 @@ test('refuses Limrun iOS gestures at admission while keeping its scroll', async 
     'performTargetAuthoredDrag',
     'gestureViewport',
   ] as const) {
-    expect(binding.facts.operations[operation]).toEqual({
-      available: false,
-      reason: 'unsupported-provider-mode',
-      hint: 'Limrun iOS direct sessions do not expose portable gesture execution yet.',
-    });
-    expect(binding.operations[operation]).toBeUndefined();
+    expect(binding.facts.operations[operation]).toEqual({ available: true });
+    expect(binding.operations[operation]).toBeTypeOf('function');
   }
-  // The iOS direct session exposes scrolling directly — no gesture synthesis involved.
   expect(binding.facts.operations.scrollDirection).toEqual({ available: true });
   expect(binding.operations.scrollDirection).toBeTypeOf('function');
 });
@@ -473,11 +486,177 @@ test('closes every Limrun gesture and scroll cell without a live session', async
   const facts = await owner.inspectFacts(limrunAndroid);
   for (const operation of [
     'performGesturePlan',
+    'performDirectionalFlingPlan',
     'performMultiTouchGesturePlan',
     'performTargetAuthoredDrag',
     'gestureViewport',
     'scrollDirection',
   ] as const) {
-    expect(facts.operations[operation].available).toBe(false);
+    expect(facts.operations[operation]).toMatchObject({
+      available: false,
+      reason: 'owner-capability-missing',
+      hint: 'Limrun requires a matching live provider session for this device.',
+    });
   }
 });
+
+test('an iOS limrun dump bounded to one entry reports unnamed traffic without its identities', async () => {
+  // Five keep-alive requests CFNetwork logged no URL for, and no connection
+  // line to resolve them against: many more unnamed tasks than maxEntries.
+  const summaries = Array.from(
+    { length: 5 },
+    (_, index) =>
+      `2026-09-09 18:22:28.167 Df app[1:2] [com.apple.CFNetwork:Summary] Task <2FAEF670>.<${index + 10}> summary for task success {transaction_duration_ms=1, response_status=200, connection=9, reused=1}`,
+  );
+  const base = unusedHost();
+  const owner = createLimrunPlatformRuntimeOwner(
+    limrunOwnerOptions({
+      host: {
+        ...base,
+        appLogs: {
+          ...base.appLogs,
+          readRecent: async () => ({
+            path: '/sessions/session/app.log',
+            exists: true,
+            text: `${summaries.join('\n')}\n`,
+            skippedLines: 0,
+          }),
+        },
+      },
+    }),
+  );
+  const binding = await owner.bind({ device, intent: { kind: 'ordinary' }, scope });
+
+  const result = await binding.operations.networkDump?.({
+    sessionId: 'session',
+    maxEntries: 1,
+    include: 'summary',
+    maxPayloadChars: 2048,
+    maxScanLines: 4000,
+  });
+
+  if (result?.source !== 'app-log') throw new Error('expected app-log result');
+  expect(result.dump.unnamedRequests).toBe(5);
+  expect(result.dump).not.toHaveProperty('unnamedRequestIds');
+});
+
+test.each([
+  ['iOS simulator', device, 'ios', 'ios-simulator'],
+  [
+    'Android emulator',
+    {
+      platform: 'android' as const,
+      id: 'limrun:android:lease-a',
+      name: 'Limrun Android',
+      kind: 'emulator' as const,
+      target: 'mobile' as const,
+      booted: true,
+    },
+    'android',
+    'android',
+  ],
+] as const)(
+  'persists the Limrun %s instance identity and backend when app logs start',
+  async (_name, runtimeDevice, platform, backend) => {
+    const dispose = vi.fn(async () => {});
+    const reader = {
+      platform,
+      leaseId: 'lease-a',
+      instanceId: 'instance-a',
+      ownership: 'attached' as const,
+      readLogs: async () => '',
+      [Symbol.asyncDispose]: dispose,
+    };
+    const base = unusedHost();
+    const owner = createLimrunPlatformRuntimeOwner(
+      limrunOwnerOptions({
+        host: {
+          ...base,
+          outputs: {
+            readTail: async () => '',
+            openAppend: async () => ({
+              write: async () => {},
+              [Symbol.asyncDispose]: async () => {},
+            }),
+          },
+          clock: {
+            now: () => 100,
+            sleep: async () => await new Promise<void>((resolve) => setTimeout(resolve, 0)),
+          },
+        },
+        openCurrent: async () => reader,
+      }),
+    );
+    const binding = await owner.bind({
+      device: runtimeDevice,
+      intent: { kind: 'ordinary' },
+      scope,
+    });
+
+    await expect(binding.operations.appLogInspect?.()).resolves.toEqual({ backend });
+    await expect(binding.operations.appLogDoctor?.({})).resolves.toMatchObject({
+      backend,
+      checks: { limrunSessionAvailable: true },
+    });
+    const started = await binding.operations.appLogStart?.({
+      sessionId: 'session',
+      appBundleId: 'com.example.app',
+      outputPath: '/sessions/session/app.log',
+      fence: { token: 'fence', generation: 1 },
+    });
+    expect(started?.envelope.descriptor.body).toEqual({
+      transport: 'limrun-log-poller',
+      platform,
+      leaseId: 'lease-a',
+      instanceId: 'instance-a',
+      ownership: 'attached',
+      appBundleId: 'com.example.app',
+      outputPath: '/sessions/session/app.log',
+    });
+    await expect(started?.pendingHandle.transfer().finish()).resolves.toMatchObject({
+      status: 'completed',
+      result: { backend },
+    });
+  },
+);
+
+test('refuses to start Limrun app logs without an active instance', async () => {
+  const owner = createLimrunPlatformRuntimeOwner(limrunOwnerOptions());
+  const binding = await owner.bind({ device, intent: { kind: 'ordinary' }, scope });
+
+  await expect(binding.operations.appLogDoctor?.({})).resolves.toMatchObject({
+    checks: { limrunSessionAvailable: false },
+  });
+  await expect(
+    binding.operations.appLogStart?.({
+      sessionId: 'session',
+      appBundleId: 'com.example.app',
+      outputPath: '/sessions/session/app.log',
+      fence: { token: 'fence', generation: 1 },
+    }),
+  ).rejects.toMatchObject({
+    code: 'UNSUPPORTED_OPERATION',
+    message: 'Limrun app logs require an active instance',
+  });
+});
+
+test.each([device, limrunAndroid])(
+  'pending release preserves runtime-hint support for $platform',
+  async (runtimeDevice) => {
+    const owner = createLimrunPlatformRuntimeOwner(
+      limrunOwnerOptions({ hasLiveSession: () => false, hasPendingRelease: () => true }),
+    );
+    const binding = await owner.bind({
+      device: runtimeDevice,
+      intent: { kind: 'ordinary' },
+      scope,
+    });
+    const available = runtimeDevice.platform === 'apple';
+    expect((await owner.inspectFacts(runtimeDevice)).operations.clearRuntimeHints.available).toBe(
+      available,
+    );
+    expect(binding.facts.operations.clearRuntimeHints.available).toBe(available);
+    expect(binding.operations.clearRuntimeHints).toBeTypeOf(available ? 'function' : 'undefined');
+    await binding[Symbol.asyncDispose]();
+  },
+);

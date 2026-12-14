@@ -1,4 +1,5 @@
 import { expect, test, vi } from 'vitest';
+import { AppError } from '@agent-device/kernel/errors';
 import { alertRuntimeOperationFacts, bindAlertLeg } from './alert-runtime.ts';
 import { localInteractorSource } from './interactor-operation-binding.ts';
 import type { AlertInteractorOptions, Interactor } from './interactor-types.ts';
@@ -57,6 +58,9 @@ test('each local leg forwards the window and the session target to its own owner
     timeoutMs: 37,
     appBundleId: 'com.example.app',
     surface: 'app',
+    // The request's cancellation rides along: owners whose transport cannot abort a call (the
+    // Limrun tree legs) still refuse to consume a capture once the request is canceled.
+    signal,
   };
   expect(legs.readAlert).toHaveBeenCalledWith(expectedOptions);
   expect(legs.awaitAlert).toHaveBeenCalledWith(expectedOptions);
@@ -75,10 +79,30 @@ test('an absent target field never reaches the owner as an explicit undefined', 
   const readAlert = vi.fn(async (_options?: AlertInteractorOptions) => ({}));
   const resolveInteractor = async () => ({ readAlert }) as unknown as Interactor;
   const source = localInteractorSource({ device, resolveInteractor });
-  const operations = bindAlertLeg('readAlert', new AbortController().signal, source);
+  const signal = new AbortController().signal;
+  const operations = bindAlertLeg('readAlert', signal, source);
 
   await operations.readAlert({ surface: 'frontmost-app' });
 
-  expect(readAlert).toHaveBeenCalledWith({ surface: 'frontmost-app' });
-  expect(Object.keys(readAlert.mock.calls[0]?.[0] ?? {})).toEqual(['surface']);
+  expect(readAlert).toHaveBeenCalledWith({ surface: 'frontmost-app', signal });
+  expect(Object.keys(readAlert.mock.calls[0]?.[0] ?? {})).toEqual(['surface', 'signal']);
+});
+
+// Facts admitted the leg, so an interactor without it is an ownership bug the caller must see
+// rather than a refusal to degrade around. The label is the one the command already used.
+test('a leg whose fact admitted but whose interactor cannot serve it fails closed', async () => {
+  const served = { acceptAlert: vi.fn(async () => ({ accepted: true })) } as unknown as Interactor;
+  const source = localInteractorSource({
+    device,
+    resolveInteractor: async () => ({ ...served, acceptAlert: undefined }),
+  });
+  const operations = bindAlertLeg('acceptAlert', new AbortController().signal, source);
+
+  await expect(operations.acceptAlert({})).rejects.toSatisfy(
+    (error: unknown) =>
+      error instanceof AppError &&
+      error.code === 'COMMAND_FAILED' &&
+      error.details?.['reason'] === 'runtime-contract-invalid' &&
+      error.message.includes('alert accept'),
+  );
 });

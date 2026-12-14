@@ -1,4 +1,6 @@
 import { expect, test } from 'vitest';
+import { INTERACTOR_OPERATIONS } from '@agent-device/contracts/interactor-operation-catalog';
+import { runtimeSubjectFact } from '@agent-device/contracts/platform-runtime';
 import type { DeviceBinding } from '@agent-device/contracts/platform-runtime';
 import type {
   PlatformRuntimeHost,
@@ -161,9 +163,26 @@ test.each([
     // the same VVD-only gate the retired `vegaPlugin` closure applied to all three. Orientation
     // and every keyboard action never carried a Vega capability bucket at all.
     const supported = device.kind === 'emulator' && device.target === 'tv';
+    // The runtime names the families it binds, so its facts must admit no operation outside them.
+    for (const { operation } of INTERACTOR_OPERATIONS) {
+      expect(typeof binding.operations[operation], operation).toBe(
+        binding.facts.operations[operation].available ? 'function' : 'undefined',
+      );
+    }
     for (const operation of ['back', 'home', 'tvRemote'] as const) {
       expect(binding.facts.operations[operation].available).toBe(supported);
       expect(binding.operations[operation]).toBeTypeOf(supported ? 'function' : 'undefined');
+    }
+    if (supported) {
+      expect(runtimeSubjectFact(binding.facts.operations.tvRemote, 'select')).toEqual({
+        available: true,
+      });
+      for (const button of ['volume-up', 'android-keycode:300']) {
+        expect(runtimeSubjectFact(binding.facts.operations.tvRemote, button)).toMatchObject({
+          available: false,
+          reason: 'unsupported-platform-leaf',
+        });
+      }
     }
     expect(binding.facts.operations.setOrientation).toMatchObject({
       available: false,
@@ -171,6 +190,12 @@ test.each([
       hint: 'orientation is not supported on Vega OS.',
     });
     expect(binding.operations.setOrientation).toBeUndefined();
+    expect(binding.facts.operations.unlockOrientation).toMatchObject({
+      available: false,
+      reason: 'unsupported-platform-leaf',
+      hint: 'orientation is not supported on Vega OS.',
+    });
+    expect(binding.operations.unlockOrientation).toBeUndefined();
     for (const operation of ['keyboardStatus', 'keyboardDismiss', 'keyboardEnter'] as const) {
       expect(binding.facts.operations[operation]).toMatchObject({
         available: false,
@@ -188,12 +213,20 @@ test.each([
       });
       expect(binding.operations[operation]).toBeUndefined();
     }
-    expect(binding.facts.operations.appSwitcher).toMatchObject({
+    for (const button of ['appSwitcher', 'actionButton'] as const) {
+      expect(binding.facts.operations[button]).toMatchObject({
+        available: false,
+        reason: 'unsupported-platform-leaf',
+        hint: 'System buttons other than home are not supported on Vega OS.',
+      });
+      expect(binding.operations[button]).toBeUndefined();
+    }
+    expect(binding.facts.operations.sendTelephonyEvent).toMatchObject({
       available: false,
       reason: 'unsupported-platform-leaf',
-      hint: 'app-switcher is not supported on Vega OS.',
+      hint: 'telephony is not supported on Vega OS.',
     });
-    expect(binding.operations.appSwitcher).toBeUndefined();
+    expect(binding.operations.sendTelephonyEvent).toBeUndefined();
     expect(binding.facts.operations.triggerAppEvent).toMatchObject({
       available: false,
       reason: 'unsupported-platform-leaf',

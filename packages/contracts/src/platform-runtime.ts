@@ -1,3 +1,4 @@
+import { scryptSync } from 'node:crypto';
 import {
   isPlatform,
   type AppleOS,
@@ -6,7 +7,7 @@ import {
   type DeviceTarget,
   type Platform,
 } from '@agent-device/kernel/device';
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
 import type { PlatformModuleMetadata } from './platform-module.ts';
 import type { PlatformRequestScope } from './platform-runtime-host.ts';
 import type { ApplicationLifecycleResourceLifecycle } from './application-lifecycle-runtime.ts';
@@ -49,7 +50,6 @@ export type RuntimeUse<
 
 export type RuntimeOwnerRef =
   | Readonly<{ kind: 'local-family'; family: Platform }>
-  | Readonly<{ kind: 'managed-local'; instance: string }>
   | Readonly<{ kind: 'provider-runtime'; provider: string; instance: string }>;
 
 export function localRuntimeOwner(family: Platform): RuntimeOwnerRef {
@@ -77,29 +77,81 @@ export function providerRuntimeOwner(
   });
 }
 
+// The key length and the scrypt cost, block size and parallelism all feed the digest: changing any of
+// them re-identifies every derived instance (`maxmem` is only a cap). An instance a composition names
+// outright, such as Limrun's `runtimeInstance` option, is not derived here at all. For a provider that
+// writes its instance into durable state, such as Limrun's app-log descriptors, a change orphans every
+// such resource; Revyl keeps its instance in-process only. Each provider pins its own digest through
+// the wrapper that builds its principal.
+const RUNTIME_INSTANCE_KEY_LENGTH_BYTES = 32;
+const RUNTIME_INSTANCE_SCRYPT_COST = 16_384;
+const RUNTIME_INSTANCE_SCRYPT_BLOCK_SIZE = 8;
+const RUNTIME_INSTANCE_SCRYPT_PARALLELISM = 1;
+const RUNTIME_INSTANCE_SCRYPT_MAX_MEMORY = 64 * 1024 * 1024;
+
 /**
- * One managed local owner per allocator instance: it executes on a local device the allocator
- * holds by delegating automation mechanics to the device's platform family, and takes no device
- * lifecycle. Family-agnostic by design: the device carries its family.
+ * One fact of a provider principal: its name, and its value, or `undefined` when this account has
+ * none. An unset fact is left out of the digest, exactly as an absent one.
  */
-export function managedLocalRuntimeOwner(
-  instance: string,
-): Extract<RuntimeOwnerRef, { kind: 'managed-local' }> {
-  const normalizedInstance = instance.trim();
-  if (normalizedInstance.length === 0) {
-    throw new TypeError(
-      'Managed local runtime owner requires a non-empty allocator instance identity',
-    );
+export type ProviderRuntimePrincipalField = readonly [name: string, value: string | undefined];
+
+/**
+ * The runtime-owner instance for one provider account, for `providerRuntimeOwner`. The principal is
+ * the ordered list of facts that decide which devices one runtime rents (credentials, region, attached
+ * endpoints): two runtimes with the same principal share one owner. It is hashed, not carried,
+ * because the instance travels into diagnostics and durable envelopes.
+ *
+ * The order of the facts is part of the digest, so a provider declares them in one place and pins the
+ * result. `provider` is normalized as `providerRuntimeOwner` normalizes it, and the salt derives from
+ * it, so one set of credentials is a different instance under another provider.
+ *
+ * The digest is a synchronous, memory-hard scrypt (about 16 MiB, tens of milliseconds): derive it once
+ * when a runtime is built, never on a request path.
+ */
+export function providerRuntimeInstance(
+  provider: string,
+  principal: readonly ProviderRuntimePrincipalField[],
+): string {
+  const normalizedProvider = provider.trim();
+  if (normalizedProvider.length === 0) {
+    throw new TypeError('Provider runtime instance requires a non-empty provider');
   }
-  return Object.freeze({ kind: 'managed-local', instance: normalizedInstance });
+  // No prototype, so a field named `__proto__` is an own key like any other.
+  const facts: Record<string, string> = Object.create(null) as Record<string, string>;
+  facts.provider = normalizedProvider;
+  const names = new Set(['provider']);
+  for (const [name, value] of principal) {
+    if (name.length === 0 || names.has(name)) {
+      throw new TypeError(`Provider runtime principal field '${name}' is empty or repeated`);
+    }
+    // JSON orders integer-like keys first, which would break the declared field order.
+    if (/^\d+$/.test(name)) {
+      throw new TypeError(`Provider runtime principal field '${name}' must not be an integer`);
+    }
+    names.add(name);
+    if (value !== undefined) facts[name] = value;
+  }
+  if (Object.keys(facts).length === 1) {
+    throw new TypeError('Provider runtime principal needs at least one fact with a value');
+  }
+  const fingerprint = scryptSync(
+    JSON.stringify(facts),
+    `agent-device:${normalizedProvider}-runtime-owner:v1`,
+    RUNTIME_INSTANCE_KEY_LENGTH_BYTES,
+    {
+      N: RUNTIME_INSTANCE_SCRYPT_COST,
+      r: RUNTIME_INSTANCE_SCRYPT_BLOCK_SIZE,
+      p: RUNTIME_INSTANCE_SCRYPT_PARALLELISM,
+      maxmem: RUNTIME_INSTANCE_SCRYPT_MAX_MEMORY,
+    },
+  );
+  return `principal-${fingerprint.toString('hex')}`;
 }
 
 export function runtimeOwnerKey(owner: RuntimeOwnerRef): string {
   switch (owner.kind) {
     case 'local-family':
       return `local:${owner.family}`;
-    case 'managed-local':
-      return `managed:${JSON.stringify([owner.instance])}`;
     case 'provider-runtime':
       return `provider:${JSON.stringify([owner.provider, owner.instance])}`;
   }
@@ -110,6 +162,53 @@ export function sameRuntimeOwner(left: RuntimeOwnerRef, right: RuntimeOwnerRef):
 }
 
 export type RuntimeProviderMode = 'local' | 'transport-composed' | 'provider-runtime';
+
+/**
+ * Why a platform runtime owner does not serve an operation: the reasons its runtime facts state,
+ * which admission and the bound runtime publish as `details.reason`, and the refusals a hosted
+ * provider's runtime raises. Every platform and provider owner binds through this contract.
+ */
+export const PLATFORM_RUNTIME_REASONS = {
+  // This platform does not implement the operation for any of its devices.
+  unsupportedPlatformLeaf: { reason: 'unsupported-platform-leaf' },
+  // The platform implements the operation, but not for this kind of device, such as a simulator,
+  // emulator, physical device, TV or watch.
+  unsupportedDeviceKind: { reason: 'unsupported-device-kind' },
+  // The device's backend cannot serve the operation, such as an XCTest-backed physical iOS device,
+  // a macOS app driven without its native backend, or a device without a macOS host for audio.
+  unsupportedDeviceBackend: { reason: 'unsupported-device-backend' },
+  // The session holds only part of the device, such as one app of a Mac, and the operation needs
+  // the whole device. Use a session that holds the whole device.
+  unsupportedDeviceScope: { reason: 'unsupported-device-scope' },
+  // The device's provider mode (local, transport-composed or a hosted provider) has no
+  // implementation of the operation, or its provider runtime module is missing.
+  unsupportedProviderMode: { reason: 'unsupported-provider-mode' },
+  // The runtime owner lacks a capability the request needs, such as a provider API, an interactor
+  // member, an active provider session or a log transport.
+  ownerCapabilityMissing: { reason: 'owner-capability-missing' },
+  /**
+   * Where the provider records traffic at all, it publishes that report only after its own session
+   * ends, on the provider's side.
+   */
+  // A hosted provider owns the network path for its session, so a live `network dump` has no
+  // source to read.
+  networkCapturePostSession: { reason: 'network-capture-post-session' },
+  // The provider's session for the device ended, so the runtime has nothing left to serve.
+  providerSessionUnavailable: { reason: 'provider-session-unavailable' },
+} as const satisfies ReasonTable<'platform runtime'>;
+
+type PlatformRuntimeReason<K extends keyof typeof PLATFORM_RUNTIME_REASONS> =
+  (typeof PLATFORM_RUNTIME_REASONS)[K]['reason'];
+
+const RUNTIME_OPERATION_UNAVAILABILITY_REASONS: ReadonlySet<string> = new Set([
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceBackend.reason,
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceScope.reason,
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  PLATFORM_RUNTIME_REASONS.ownerCapabilityMissing.reason,
+  PLATFORM_RUNTIME_REASONS.networkCapturePostSession.reason,
+]);
 
 export type RuntimeDeviceShape = Readonly<{
   family: Platform;
@@ -122,16 +221,53 @@ export type RuntimeDeviceShape = Readonly<{
 
 export type RuntimeOperationUnavailability = Readonly<{
   available: false;
-  reason:
-    | 'unsupported-platform-leaf'
-    | 'unsupported-device-kind'
-    | 'unsupported-device-backend'
-    | 'unsupported-provider-mode'
-    | 'owner-capability-missing';
+  reason: PlatformRuntimeReason<
+    | 'unsupportedPlatformLeaf'
+    | 'unsupportedDeviceKind'
+    | 'unsupportedDeviceBackend'
+    | 'unsupportedDeviceScope'
+    | 'unsupportedProviderMode'
+    | 'ownerCapabilityMissing'
+    | 'networkCapturePostSession'
+  >;
   hint?: string;
 }>;
 
-export type RuntimeOperationFact = Readonly<{ available: true }> | RuntimeOperationUnavailability;
+type RuntimeSubjectFact = Readonly<{ available: true }> | RuntimeOperationUnavailability;
+
+/**
+ * `subjects` names, for an operation an owner serves for only some of its subjects (the settings
+ * `setSetting` changes), each subject's own fact; `unlisted` answers for every other subject.
+ * Admission checks the requested subject's fact; a bound runtime keeps only `available`.
+ */
+export type RuntimeOperationFact =
+  | Readonly<{
+      available: true;
+      subjects?: Readonly<Record<string, RuntimeSubjectFact>>;
+      unlisted?: RuntimeOperationUnavailability;
+    }>
+  | RuntimeOperationUnavailability;
+
+const UNLISTED_SUBJECT = unavailableFact(PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason);
+
+export function runtimeSubjectFact(
+  fact: RuntimeOperationFact,
+  subject: string,
+): RuntimeSubjectFact {
+  if (!fact.available || fact.subjects === undefined) return fact;
+  if (Object.hasOwn(fact.subjects, subject)) return fact.subjects[subject]!;
+  return fact.unlisted ?? UNLISTED_SUBJECT;
+}
+
+/** One frozen unavailable cell; owners list their refusals as calls instead of literals. */
+export function unavailableFact(
+  reason: RuntimeOperationUnavailability['reason'],
+  hint?: string,
+): RuntimeOperationUnavailability {
+  return Object.freeze(
+    hint === undefined ? { available: false, reason } : { available: false, reason, hint },
+  );
+}
 
 /**
  * An operation is present on a binding only when the owner's own facts admitted it. One helper so
@@ -165,75 +301,6 @@ export type ResourceOwnershipFence = Readonly<{
   generation: number;
 }>;
 
-/** The three identities one managed binding fence carries (ADR 0021). */
-export type ManagedBindingIdentity = Readonly<{
-  requesterId: string;
-  requestGeneration: number;
-  identityIncarnationId: string;
-}>;
-
-/**
- * The managed binding fence: token = the canonical JSON tuple of requester and identity
- * incarnation, generation = the request generation. The tuple encoding keeps two requesters on
- * one identity incarnation apart at every generation, the same way {@link runtimeOwnerKey}
- * keeps provider instances apart. Both ids are fenced exactly as given: the allocator owns their
- * form, so a blank id is a `TypeError` rather than an id this function quietly rewrote into one
- * that fences a different request.
- */
-export function managedBindingFence(identity: ManagedBindingIdentity): ResourceOwnershipFence {
-  if (
-    !isNonBlankString(identity.requesterId) ||
-    !isNonBlankString(identity.identityIncarnationId) ||
-    !isRequestGeneration(identity.requestGeneration)
-  ) {
-    throw new TypeError(
-      'Managed binding fence requires non-empty requester and identity incarnation ids and a non-negative integer request generation',
-    );
-  }
-  return Object.freeze({
-    token: JSON.stringify([identity.requesterId, identity.identityIncarnationId]),
-    generation: identity.requestGeneration,
-  });
-}
-
-/**
- * Reads back only what {@link managedBindingFence} encoded: the decoded identity must re-encode
- * to the very same token, so a capture-style opaque token, a non-canonical JSON encoding, or any
- * other tuple shape yields null.
- */
-export function decodeManagedBindingFence(
-  fence: ResourceOwnershipFence,
-): ManagedBindingIdentity | null {
-  const tuple = parseJsonTuple(fence.token);
-  if (!tuple || tuple.length !== 2) return null;
-  const [requesterId, identityIncarnationId] = tuple;
-  if (!isNonBlankString(requesterId) || !isNonBlankString(identityIncarnationId)) return null;
-  if (!isRequestGeneration(fence.generation)) return null;
-  const identity = Object.freeze({
-    requesterId,
-    requestGeneration: fence.generation,
-    identityIncarnationId,
-  });
-  return managedBindingFence(identity).token === fence.token ? identity : null;
-}
-
-function isRequestGeneration(value: number): boolean {
-  return Number.isInteger(value) && value >= 0;
-}
-
-function isNonBlankString(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
-function parseJsonTuple(token: string): unknown[] | null {
-  try {
-    const parsed: unknown = JSON.parse(token);
-    return Array.isArray(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
 export type DeviceBindingIntent =
   | Readonly<{ kind: 'ordinary' }>
   | Readonly<{
@@ -250,12 +317,18 @@ export type DeviceBindingRequest = Readonly<{
 
 /** Provider-first request gateway. Ordinary and exact-owner selection stay inside this module. */
 export type DeviceRuntimeGateway<Operations extends object> = Readonly<{
-  inspectFacts(device: DeviceInfo): Promise<RuntimeFacts<Operations>>;
+  /** Return device facts. When supplied, `requested` names the operations the caller needs resolved. */
+  inspectFacts(
+    device: DeviceInfo,
+    requested?: readonly RuntimeOperationKey<Operations>[],
+  ): Promise<RuntimeFacts<Operations>>;
   bind(request: DeviceBindingRequest): Promise<DeviceBinding<Operations>>;
-  /** Complete close compatibility capability; unlike bind, this never admits a runtime facet. */
-  getCloseShutdown?: () => Promise<
-    import('./device-shutdown-runtime.ts').DeviceShutdownCloseCapability
-  >;
+  /**
+   * Attempts each owner once; repeated calls share the attempt and the same rejection.
+   * Owner failures reject with COMMAND_FAILED and details.reason platform-owner-shutdown-failed;
+   * details.failures preserves each owner and error. After shutdown starts, bind and inspectFacts
+   * reject with COMMAND_FAILED and details.reason runtime-gateway-shut-down.
+   */
   shutdown(): Promise<void>;
   /** Package-coordinated durable lifecycle phases used for startup recovery and daemon shutdown. */
   applicationLifecycle?: ApplicationLifecycleResourceLifecycle;
@@ -381,11 +454,7 @@ function normalizeRuntimeFact(value: RuntimeFactInput): RuntimeOperationFact | u
   if (value.available !== false) return undefined;
   if (!isRuntimeOperationUnavailabilityReason(value.reason)) return undefined;
   if (value.hint !== undefined && typeof value.hint !== 'string') return undefined;
-  return Object.freeze({
-    available: false,
-    reason: value.reason,
-    ...(value.hint === undefined ? {} : { hint: value.hint }),
-  });
+  return unavailableFact(value.reason, value.hint);
 }
 
 function requireRuntimeOperation<Operations extends object>(
@@ -402,13 +471,7 @@ function requireRuntimeOperation<Operations extends object>(
 function isRuntimeOperationUnavailabilityReason(
   value: unknown,
 ): value is RuntimeOperationUnavailability['reason'] {
-  return (
-    value === 'unsupported-platform-leaf' ||
-    value === 'unsupported-device-kind' ||
-    value === 'unsupported-device-backend' ||
-    value === 'unsupported-provider-mode' ||
-    value === 'owner-capability-missing'
-  );
+  return typeof value === 'string' && RUNTIME_OPERATION_UNAVAILABILITY_REASONS.has(value);
 }
 
 function unsupportedRuntimeOperation(key: string, fact: RuntimeOperationUnavailability): AppError {

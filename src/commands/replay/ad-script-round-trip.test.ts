@@ -1,7 +1,7 @@
 import fc from 'fast-check';
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import { replayScriptArb } from '../../__tests__/test-utils/property-arbitraries.ts';
+import { replayScriptArb } from './replay-script.fixtures.ts';
 import { PROPERTY_RUNS } from '@agent-device/selectors/snapshot-geometry-fixtures';
 import {
   formatPortableActionLine,
@@ -38,11 +38,17 @@ test('serializing a parsed script is a fixed point for generated scripts', () =>
       const canonical = formatReplayScriptForTest(parsed);
       const reparsed = parseReplayScriptDetailed(canonical).actions;
       assert.equal(formatReplayScriptForTest(reparsed), canonical);
-      // The action identity survives the rewrite: same commands, same targets.
-      assert.deepEqual(
-        reparsed.map((action) => [action.command, action.positionals]),
-        parsed.map((action) => [action.command, action.positionals]),
-      );
+      // The action identity survives the rewrite: same commands, same targets, and
+      // the same flags (#3197 — a dropped flag would silently degrade a hunt or a
+      // scoped capture into a plain step). One declared normalization aside:
+      // `--button primary` is the default, so the writer canonically omits it.
+      const identity = (actions: SessionAction[]) =>
+        actions.map((action) => {
+          const flags = { ...action.flags };
+          if (flags.clickButton === 'primary') delete flags.clickButton;
+          return [action.command, action.positionals, flags];
+        });
+      assert.deepEqual(identity(reparsed), identity(parsed));
     }),
     { numRuns: PROPERTY_RUNS },
   );

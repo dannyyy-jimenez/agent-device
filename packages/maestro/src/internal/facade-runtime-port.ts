@@ -33,7 +33,8 @@ import { literalFromMaestroRegex } from './selector-regex.ts';
 import {
   resolveMaestroTargetFromSnapshot,
   hasMaestroRecursiveRelations,
-  type MaestroTargetQuery as MaestroSnapshotTargetQuery,
+  type MaestroTargetFailureReason,
+  type MaestroSnapshotTargetQuery,
   type MaestroTargetResolution,
 } from './runtime-targets.ts';
 
@@ -47,6 +48,8 @@ export const MAESTRO_RUNTIME_ADAPTER_POLICY = {
   retryTapMaxAttempts: MAESTRO_COMPATIBILITY_PRESETS.command.retryTapMaxAttempts,
   longPressDurationMs: MAESTRO_COMPATIBILITY_PRESETS.command.longPressDurationMs,
   eraseTextMaxCharacters: MAESTRO_COMPATIBILITY_PRESETS.command.eraseTextMaxCharacters,
+  androidInputTextCharacterDelayMs:
+    MAESTRO_COMPATIBILITY_PRESETS.command.androidInputTextCharacterDelayMs,
   scrollUntilVisiblePercentage: MAESTRO_COMPATIBILITY_PRESETS.command.scrollUntilVisiblePercentage,
   animationWaitTimeoutMs: MAESTRO_COMPATIBILITY_PRESETS.command.waitForAnimationToEndTimeoutMs,
   animationDifferencePercent:
@@ -91,6 +94,7 @@ export type {
   MaestroSelector,
   MaestroSinglePointerGestureInput,
   MaestroSnapshotTargetQuery,
+  MaestroTargetFailureReason,
   MaestroTargetMatch,
   MaestroTargetQuery,
   MaestroTargetResolution,

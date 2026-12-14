@@ -9,15 +9,18 @@ import type {
   AndroidAdbProvider,
 } from '@agent-device/platform-android/mechanics';
 import type { DeviceInventoryRequest } from '@agent-device/device-selection/dispatch-resolve';
+import type { DeviceInfo } from '@agent-device/kernel/device';
 import { ANDROID_IME_HELPER_FIXTURE_ARTIFACT } from '../../../src/__tests__/test-utils/android-ime-helper.ts';
 import {
   ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT,
   androidSnapshotHelperOutput,
 } from '../../../src/__tests__/test-utils/android-snapshot-helper.ts';
 import { runCmd, runCmdBackground } from '@agent-device/host-kit/command';
+import { resetAndroidSnapshotHelperInstallCache } from '@agent-device/platform-android/mechanics';
 import { validPng } from './assertions.ts';
 import { PROVIDER_SCENARIO_ANDROID } from './fixtures.ts';
 import {
+  androidImeBroadcastAckResult,
   androidImeLifecycleAdbResult,
   createAndroidProviderShellState,
   type AndroidProviderShellState,
@@ -59,12 +62,16 @@ type AndroidSettingsWorld = {
 };
 
 export async function createAndroidSettingsWorld(options?: {
+  device?: DeviceInfo;
   nativeTextInjection?: boolean;
   onTextInjection?: (request: AndroidSettingsWorld['textInjectionCalls'][number]) => void;
   snapshotXml?: () => string;
   dumpsysWindow?: () => string;
-  onAdbExec?: (args: string[]) => void;
+  onAdbExec?: (args: readonly string[]) => void | AndroidAdbResult;
 }): Promise<AndroidSettingsWorld> {
+  // The world's helper version probe always reports no helper, so no install may be remembered
+  // from an earlier world on the same serial.
+  resetAndroidSnapshotHelperInstallCache();
   const hostAdbGuard = installFakeHostAdbGuard();
   const adbCalls: string[][] = [];
   const textInjectionCalls: AndroidSettingsWorld['textInjectionCalls'] = [];
@@ -76,15 +83,13 @@ export async function createAndroidSettingsWorld(options?: {
   const shellState = createAndroidProviderShellState();
   const appState = createAndroidProviderAppState();
   const spawnedLogcat: AndroidAdbProcess[] = [];
+  const device = options?.device ?? PROVIDER_SCENARIO_ANDROID;
   const tempRoot = fs.mkdtempSync(
     path.join(os.tmpdir(), 'agent-device-provider-scenario-android-deploy-'),
   );
   const apkPath = path.join(tempRoot, 'Demo.apk');
   const aabPath = path.join(tempRoot, 'Demo.aab');
   const logcatProcessPath = createScriptedLogcatExecutable(tempRoot);
-  const previousAppEventTemplate = process.env.AGENT_DEVICE_ANDROID_APP_EVENT_URL_TEMPLATE;
-  process.env.AGENT_DEVICE_ANDROID_APP_EVENT_URL_TEMPLATE =
-    'demo://agent-device/event?name={event}&payload={payload}&platform={platform}';
   fs.writeFileSync(apkPath, 'placeholder apk');
   fs.writeFileSync(aabPath, 'placeholder aab');
   const manifestApkPath = await createAndroidManifestApk(tempRoot, {
@@ -98,9 +103,11 @@ export async function createAndroidSettingsWorld(options?: {
       gestureViewportCalls += 1;
       return { x: 0, y: 0, width: 390, height: 600 };
     },
-    exec: async (args) => {
-      adbCalls.push([...args]);
-      options?.onAdbExec?.([...args]);
+    exec: async (received) => {
+      const args = [...received];
+      adbCalls.push(args);
+      const override = options?.onAdbExec?.([...args]);
+      if (override) return override;
       updateAndroidProviderShellState(args, shellState);
       const stateResult = updateAndroidProviderAppState(args, appState);
       if (stateResult) return stateResult;
@@ -147,11 +154,14 @@ export async function createAndroidSettingsWorld(options?: {
     };
   }
   const daemon = await createProviderScenarioHarness({
-    platformRuntime: true,
+    env: {
+      AGENT_DEVICE_ANDROID_APP_EVENT_URL_TEMPLATE:
+        'demo://agent-device/event?name={event}&payload={payload}&platform={platform}',
+    },
     androidAdbProvider: () => adbProvider,
     deviceInventoryProvider: async (request) => {
       inventoryRequests.push({ ...request });
-      return [PROVIDER_SCENARIO_ANDROID];
+      return [device];
     },
   });
 
@@ -172,14 +182,13 @@ export async function createAndroidSettingsWorld(options?: {
     apkPath,
     aabPath,
     manifestApkPath,
-    selection: { platform: 'android', serial: PROVIDER_SCENARIO_ANDROID.id },
+    selection: { platform: 'android', serial: device.id },
     assertNoHostAdbCalls: () => {
       assert.deepEqual(readHostAdbCalls(hostAdbGuard.argsLogPath), []);
     },
     close: async () => {
       if (closed) return;
       closed = true;
-      restoreEnv('AGENT_DEVICE_ANDROID_APP_EVENT_URL_TEMPLATE', previousAppEventTemplate);
       hostAdbGuard.restore();
       for (const child of spawnedLogcat) {
         if (!child.killed && typeof child.exitCode !== 'number') child.kill('SIGKILL');
@@ -190,7 +199,7 @@ export async function createAndroidSettingsWorld(options?: {
   };
 }
 
-function androidHeapDumpAdbResult(args: string[]): AndroidAdbResult | undefined {
+function androidHeapDumpAdbResult(args: readonly string[]): AndroidAdbResult | undefined {
   if (args.slice(0, 4).join(' ') === 'shell am dumpheap com.example.demo') {
     return { stdout: 'Dumping Java heap\n', stderr: '', exitCode: 0 };
   }
@@ -254,7 +263,10 @@ type AndroidAdbResult = {
 
 const ANDROID_CLIPBOARD_SET_TEXT_PREFIX = ['shell', 'cmd', 'clipboard', 'set', 'text'];
 
-function updateAndroidProviderShellState(args: string[], state: AndroidProviderShellState): void {
+function updateAndroidProviderShellState(
+  args: readonly string[],
+  state: AndroidProviderShellState,
+): void {
   if (argsStartWith(args, ['shell', 'settings', 'put', 'system', 'user_rotation'])) {
     state.userRotation = String(args[5] ?? '0');
     return;
@@ -272,7 +284,7 @@ function updateAndroidProviderShellState(args: string[], state: AndroidProviderS
   updateAndroidProviderImeShellState(args, state);
 }
 
-function argsStartWith(args: string[], prefix: string[]): boolean {
+function argsStartWith(args: readonly string[], prefix: string[]): boolean {
   return prefix.every((value, index) => args[index] === value);
 }
 
@@ -292,6 +304,9 @@ function androidDeviceAvailabilityAdbResult(
 ): AndroidAdbResult | undefined {
   if (key === 'shell getprop sys.boot_completed') {
     return { stdout: '1\n', stderr: '', exitCode: 0 };
+  }
+  if (key === 'get-state') {
+    return { stdout: '', stderr: 'adb: no devices/emulators found', exitCode: 1 };
   }
   if (key === 'emu kill') {
     return { stdout: '', stderr: '', exitCode: 0 };
@@ -366,7 +381,7 @@ function startAndroidProviderApp(
   return { stdout: '', stderr: '', exitCode: 0 };
 }
 
-function androidDeviceMutationAdbResult(args: string[]): AndroidAdbResult | undefined {
+function androidDeviceMutationAdbResult(args: readonly string[]): AndroidAdbResult | undefined {
   return (
     androidAppMutationAdbResult(args) ??
     androidInputMutationAdbResult(args) ??
@@ -375,7 +390,7 @@ function androidDeviceMutationAdbResult(args: string[]): AndroidAdbResult | unde
   );
 }
 
-function androidAppMutationAdbResult(args: string[]): AndroidAdbResult | undefined {
+function androidAppMutationAdbResult(args: readonly string[]): AndroidAdbResult | undefined {
   if (args[0] === 'uninstall' && args.length === 2) {
     return { stdout: 'Success\n', stderr: '', exitCode: 0 };
   }
@@ -386,12 +401,15 @@ function androidAppMutationAdbResult(args: string[]): AndroidAdbResult | undefin
     args.includes('-a') &&
     args.includes('-p')
   ) {
-    return { stdout: 'Broadcast completed: result=0\n', stderr: '', exitCode: 0 };
+    // The test IME helper answers with the v2 ordered acknowledgement; any other broadcast keeps
+    // the old result=0 (no receiver answered).
+    const imeAck = androidImeBroadcastAckResult(args);
+    return imeAck ?? { stdout: 'Broadcast completed: result=0\n', stderr: '', exitCode: 0 };
   }
   return undefined;
 }
 
-function androidInputMutationAdbResult(args: string[]): AndroidAdbResult | undefined {
+function androidInputMutationAdbResult(args: readonly string[]): AndroidAdbResult | undefined {
   return (
     androidShellInputAdbResult(args) ??
     androidClipboardMutationAdbResult(args) ??
@@ -399,7 +417,7 @@ function androidInputMutationAdbResult(args: string[]): AndroidAdbResult | undef
   );
 }
 
-function androidShellInputAdbResult(args: string[]): AndroidAdbResult | undefined {
+function androidShellInputAdbResult(args: readonly string[]): AndroidAdbResult | undefined {
   if (
     args[0] === 'shell' &&
     args[1] === 'input' &&
@@ -410,28 +428,28 @@ function androidShellInputAdbResult(args: string[]): AndroidAdbResult | undefine
   return undefined;
 }
 
-function androidClipboardMutationAdbResult(args: string[]): AndroidAdbResult | undefined {
+function androidClipboardMutationAdbResult(args: readonly string[]): AndroidAdbResult | undefined {
   if (argsStartWith(args, ANDROID_CLIPBOARD_SET_TEXT_PREFIX)) {
     return { stdout: '', stderr: '', exitCode: 0 };
   }
   return undefined;
 }
 
-function androidDoctorProbeAdbResult(args: string[]): AndroidAdbResult | undefined {
+function androidDoctorProbeAdbResult(args: readonly string[]): AndroidAdbResult | undefined {
   if (args.length === 3 && argsStartWith(args, ['shell', 'echo', 'ok'])) {
     return { stdout: 'ok\n', stderr: '', exitCode: 0 };
   }
   return undefined;
 }
 
-function androidScreenshotDemoAdbResult(args: string[]): AndroidAdbResult | undefined {
-  if (args.length === 2 && ANDROID_SCREENSHOT_DEMO_SHELL_COMMANDS.has(args[1] ?? '')) {
+function androidScreenshotDemoAdbResult(args: readonly string[]): AndroidAdbResult | undefined {
+  if (args[0] === 'shell' && ANDROID_SCREENSHOT_DEMO_SHELL_COMMANDS.has(args.slice(1).join(' '))) {
     return { stdout: '', stderr: '', exitCode: 0 };
   }
   return undefined;
 }
 
-function androidSettingsMutationAdbResult(args: string[]): AndroidAdbResult | undefined {
+function androidSettingsMutationAdbResult(args: readonly string[]): AndroidAdbResult | undefined {
   return (
     androidAppearanceMutationAdbResult(args) ??
     androidLocationMutationAdbResult(args) ??
@@ -441,7 +459,7 @@ function androidSettingsMutationAdbResult(args: string[]): AndroidAdbResult | un
   );
 }
 
-function androidAppearanceMutationAdbResult(args: string[]): AndroidAdbResult | undefined {
+function androidAppearanceMutationAdbResult(args: readonly string[]): AndroidAdbResult | undefined {
   if (
     args.length === 5 &&
     argsStartWith(args, ['shell', 'cmd', 'uimode', 'night']) &&
@@ -452,14 +470,16 @@ function androidAppearanceMutationAdbResult(args: string[]): AndroidAdbResult | 
   return undefined;
 }
 
-function androidLocationMutationAdbResult(args: string[]): AndroidAdbResult | undefined {
+function androidLocationMutationAdbResult(args: readonly string[]): AndroidAdbResult | undefined {
   if (args.length === 5 && argsStartWith(args, ['emu', 'geo', 'fix'])) {
     return { stdout: '', stderr: '', exitCode: 0 };
   }
   return undefined;
 }
 
-function androidFingerprintMutationAdbResult(args: string[]): AndroidAdbResult | undefined {
+function androidFingerprintMutationAdbResult(
+  args: readonly string[],
+): AndroidAdbResult | undefined {
   if (
     args.length === 5 &&
     argsStartWith(args, ['shell', 'cmd', 'fingerprint']) &&
@@ -470,7 +490,7 @@ function androidFingerprintMutationAdbResult(args: string[]): AndroidAdbResult |
   return undefined;
 }
 
-function androidPermissionMutationAdbResult(args: string[]): AndroidAdbResult | undefined {
+function androidPermissionMutationAdbResult(args: readonly string[]): AndroidAdbResult | undefined {
   // #1796: permission mutations name the acting user explicitly, because `pm` defaults
   // grant/revoke to user 0 rather than the foreground user. The scripted provider answers the
   // resolution and accepts the `--user <id>` form the production path now sends.
@@ -502,7 +522,7 @@ function androidDisplayRotationAdbResult(
   };
 }
 
-function androidSettingsPutAdbResult(args: string[]): AndroidAdbResult | undefined {
+function androidSettingsPutAdbResult(args: readonly string[]): AndroidAdbResult | undefined {
   if (
     args.length === 6 &&
     argsStartWith(args, ['shell', 'settings', 'put']) &&
@@ -596,23 +616,63 @@ function androidPackageAdbResult(
 ): AndroidAdbResult | undefined {
   return (
     androidSnapshotHelperProbeAdbResult(key) ??
+    androidPackageDumpsysAdbResult(args) ??
     androidLaunchablePackagesAdbResult(args) ??
     androidInstalledPackagesAdbResult(key) ??
+    androidProcessesAdbResult(key) ??
     androidForegroundReadAdbResult(key, dumpsysWindow)
   );
 }
 
+/** Each scripted app runs in a process named after its package, as Android does by default. */
+function androidProcessesAdbResult(key: string): AndroidAdbResult | undefined {
+  if (key !== 'shell dumpsys activity processes') return undefined;
+  const packages = ['com.android.settings', 'com.android.systemui', 'com.example.demo'];
+  return {
+    stdout: packages
+      .flatMap((packageName, index) => [
+        `  *APP* UID 1014${index} ProcessRecord{9b0c5a${index} 456${index}:${packageName}/u0a14${index}}`,
+        `    packageList={${packageName}}`,
+      ])
+      .join('\n'),
+    stderr: '',
+    exitCode: 0,
+  };
+}
+
+/**
+ * Named permission targets intersect the package's declared permissions (like `all` does),
+ * so even a single-id grant reads `dumpsys package` first. The scripted dump declares
+ * CAMERA, which is the only permission this harness grants.
+ */
+function androidPackageDumpsysAdbResult(args: string[]): AndroidAdbResult | undefined {
+  if (args[0] !== 'shell' || args[1] !== 'dumpsys' || args[2] !== 'package' || !args[3]) {
+    return undefined;
+  }
+  return {
+    stdout: [
+      'Packages:',
+      `  Package [${args[3]}] (abc):`,
+      '    requested permissions:',
+      '      android.permission.CAMERA',
+      '    User 0: ceDataInode=0 installed=true',
+      '      runtime permissions:',
+      '        android.permission.CAMERA: granted=false',
+      'Queries:',
+    ].join('\n'),
+    stderr: '',
+    exitCode: 0,
+  };
+}
+
 function androidSnapshotHelperProbeAdbResult(key: string): AndroidAdbResult | undefined {
-  if (
-    key ===
-    'shell cmd package list packages --show-versioncode com.callstack.agentdevice.snapshothelper'
-  ) {
+  if (key === 'shell dumpsys package com.callstack.agentdevice.snapshothelper') {
     return { stdout: '', stderr: '', exitCode: 1 };
   }
   return undefined;
 }
 
-function androidLaunchablePackagesAdbResult(args: string[]): AndroidAdbResult | undefined {
+function androidLaunchablePackagesAdbResult(args: readonly string[]): AndroidAdbResult | undefined {
   if (
     args.slice(0, 7).join(' ') ===
     'shell cmd package query-activities --brief -a android.intent.action.MAIN'
@@ -627,7 +687,11 @@ function androidLaunchablePackagesAdbResult(args: string[]): AndroidAdbResult | 
 }
 
 function androidInstalledPackagesAdbResult(key: string): AndroidAdbResult | undefined {
-  if (key === 'shell pm list packages -3' || key === 'shell pm list packages') {
+  if (
+    key === 'shell pm list packages -3' ||
+    key === 'shell pm list packages' ||
+    key === 'shell pm list packages --user 0'
+  ) {
     return {
       stdout: 'package:com.example.demo\npackage:com.example.serviceonly\n',
       stderr: '',
@@ -767,8 +831,8 @@ function escapeXml(value: string): string {
     .replaceAll('>', '&gt;');
 }
 
-function makeScriptedLogcatProcess(executable: string, args: string[]): AndroidAdbProcess {
-  const background = runCmdBackground(executable, args, {
+function makeScriptedLogcatProcess(executable: string, args: readonly string[]): AndroidAdbProcess {
+  const background = runCmdBackground(executable, [...args], {
     allowFailure: true,
     captureOutput: false,
   });
@@ -776,7 +840,7 @@ function makeScriptedLogcatProcess(executable: string, args: string[]): AndroidA
   return background.child;
 }
 
-function makeMockAdbProcess(args: string[]): EventEmitter & AndroidAdbProcess {
+function makeMockAdbProcess(args: readonly string[]): EventEmitter & AndroidAdbProcess {
   const child = new EventEmitter() as EventEmitter & AndroidAdbProcess;
   child.stdin = null;
   child.stdout = new PassThrough();

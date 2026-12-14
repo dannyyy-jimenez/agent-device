@@ -24,16 +24,19 @@ export function presentIosRunnerSnapshot(
     hittabilityAvailable,
   );
   const compacted = compactRunnerPayload(input.presentation.payload.nodes, projection, request);
-  const validationStats = validateRunnerOutput(
-    compacted.nodes,
-    projection,
-    viewport,
-    foldPolicy,
-    hittabilityAvailable,
-    payloadValidation,
-  );
+  const validationStats = compacted.compacted
+    ? validateRunnerOutput(
+        compacted.nodes,
+        projection,
+        viewport,
+        foldPolicy,
+        hittabilityAvailable,
+        payloadValidation,
+      )
+    : payloadValidation;
   return {
     nodes: compacted.nodes,
+    ...(viewport ? { validatedViewport: viewport } : {}),
     ...(input.presentation.qualityPayload
       ? { qualityNodes: [...input.presentation.qualityPayload.nodes] }
       : {}),
@@ -42,6 +45,7 @@ export function presentIosRunnerSnapshot(
       presentedNodeCount: compacted.nodes.length,
       sourceNodeCount: input.presentation.payload.nodes.length,
       parentClipLookups: validationStats.parentClipLookups,
+      modalContainedNodeCount: 0,
     },
   };
 }
@@ -76,6 +80,7 @@ function validateRunnerPayloads(
 ): { parentClipLookups: number } {
   const payloadValidation = validateIosPayload(
     input.presentation.payload.nodes,
+    'runner-payload',
     projection,
     viewport,
     foldPolicy,
@@ -85,6 +90,7 @@ function validateRunnerPayloads(
     try {
       validateIosPayload(
         input.presentation.qualityPayload.nodes,
+        'runner-quality-payload',
         projection,
         viewport,
         foldPolicy,
@@ -105,13 +111,15 @@ function compactRunnerPayload(
   nodes: readonly RawSnapshotNode[],
   projection: 'regular' | 'raw',
   request: IosSnapshotRequest,
-): ReturnType<typeof buildIosInteractiveSnapshotPresentation> {
+): ReturnType<typeof buildIosInteractiveSnapshotPresentation> & { compacted: boolean } {
   if (projection === 'regular' && request.interactiveOnly) {
-    return buildIosInteractiveSnapshotPresentation([...nodes]);
+    return { ...buildIosInteractiveSnapshotPresentation([...nodes]), compacted: true };
   }
+  // The identity copy holds exactly the payload `validateRunnerPayloads` already checked.
   return {
     nodes: [...nodes],
     presentedIndexesBySourceIndex: identityMapping(nodes),
+    compacted: false,
   };
 }
 
@@ -124,7 +132,15 @@ function validateRunnerOutput(
   payloadValidation: { parentClipLookups: number },
 ): { parentClipLookups: number } {
   if (projection !== 'regular' || !viewport) return payloadValidation;
-  return validateIosPayload(nodes, projection, viewport, foldPolicy, hittabilityAvailable);
+  // The compacted tree is what this command publishes, so a refusal raised here counts in it.
+  return validateIosPayload(
+    nodes,
+    'presented',
+    projection,
+    viewport,
+    foldPolicy,
+    hittabilityAvailable,
+  );
 }
 
 function presentationKeysEqual(

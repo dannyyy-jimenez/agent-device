@@ -1,14 +1,11 @@
 import XCTest
 
-// Text-entry readiness: whether the target is actually able to receive text yet. The waits, the
-// keyboard signals they read, and the focus corroboration that ends the hardware-keyboard window.
-// RunnerTests+TextEntryFocus.swift is the only caller of the two non-private entries here; nothing
-// in this file reaches back into it.
 extension RunnerTests {
   func focusedTextInput(app: XCUIApplication) -> XCUIElement? {
 #if os(iOS)
     // iOS focus predicates can return stale or misleading text-input matches
-    // under XCUITest, so text entry readiness is driven by tap/keyboard state.
+    // under XCUITest, so they never pick the text-entry target. Readiness corroborates the
+    // input a tap or coordinate already chose.
     return nil
 #else
     return safely("FOCUSED_INPUT_QUERY") {
@@ -33,9 +30,9 @@ extension RunnerTests {
     app: XCUIApplication,
     target: TextEntryTarget,
     timeout: TimeInterval = TextEntryTiming.readinessTimeout
-  ) -> XCUIElement? {
+  ) throws -> XCUIElement? {
 #if os(iOS)
-    var latest = resolveTextEntryElement(app: app, target: target)
+    let candidate = try resolveTextEntryInput(app: app, target: target)?.element
     let keyboardVisibleAtEntry = isKeyboardVisible(app: app)
     let deadline = Date().addingTimeInterval(timeout)
     var hardwareKeyboardFallback = Date().addingTimeInterval(
@@ -43,19 +40,13 @@ extension RunnerTests {
     )
     var sawSoftwareKeyboard = false
     while Date() < deadline {
-      if let focused = focusedTextInput(app: app) {
-        latest = focused
-        if isKeyboardVisible(app: app) {
-          return focused
-        }
-      }
       // Fast-path on a keyboard hidden->visible transition: our tapped field gained focus, so
       // return immediately instead of burning the full readinessTimeout (warmup-first-char echo
       // + post-type verify/repair remain as drop safety nets). When the keyboard was ALREADY up
       // (back-to-back fills), this isn't a focus signal — fall through to the settle/timeout so
       // text isn't sent to the previously-focused field.
       if keyboardBecameVisible(app: app, wasVisibleAtEntry: keyboardVisibleAtEntry) {
-        return latest
+        return candidate
       }
       sawSoftwareKeyboard = sawSoftwareKeyboard || keyboardElementExists(app: app)
       // A responder that takes no software keyboard (hardware keyboard connected, or a custom
@@ -64,7 +55,7 @@ extension RunnerTests {
       // simulator state (#1874): on a loaded host the keyboard is merely late, and returning here
       // handed the caller an element that had not taken focus yet. Ask the target itself instead,
       // and re-arm rather than re-asking every poll — the query is cheap, not free.
-      if !sawSoftwareKeyboard, Date() >= hardwareKeyboardFallback, let candidate = latest {
+      if !sawSoftwareKeyboard, Date() >= hardwareKeyboardFallback, let candidate {
         if keyboardFocusConfirmed(app: app, element: candidate) {
           return candidate
         }
@@ -74,39 +65,60 @@ extension RunnerTests {
       }
       sleepFor(TextEntryTiming.pollInterval)
     }
-    return focusedTextInput(app: app) ?? latest
+    return candidate
 #else
-    return resolveTextEntryElement(app: app, target: target)
+    return try resolveTextEntryInput(app: app, target: target)?.element
 #endif
   }
 
-  func waitForTextEntryReadinessAfterTap(app: XCUIApplication, element: XCUIElement) {
+  /// Gives a tapped text input one readiness window to take focus, then taps it once more if focus did
+  /// not arrive. The caller has already decided this element is a text input, so this function must not
+  /// re-derive that fact from the element: both tap routes classify BEFORE dispatching, and asking the
+  /// handle afterwards re-runs its query. On a Flutter password field that re-run is exactly what fails
+  /// (#3060): XCTest refuses the element with "computed TextField from legacy attributes vs Other from
+  /// modern attribute", so a post-dispatch classification would also classify differently from the caller.
+  ///
+  /// The frame still has to be read, and reading it through `element.frame` records an XCTest failure when
+  /// the element has stopped answering its query; `didRecordXCTestFailure` turns that into
+  /// `XCTEST_RECORDED_FAILURE` plus an invalidated target for a tap the dispatch had already landed.
+  /// `snapshot()` answers the same question through the throwing channel and records nothing, which is why
+  /// `ResolvedTextEntryInput` already reads elements this way. It is read again after the
+  /// wait rather than reused, because focusing a field moves the layout: the repeat aims at where the
+  /// field is then, which is the moment the read it replaced ran at.
+  func waitForTextEntryReadinessAfterTap(app: XCUIApplication, element: XCUIElement) throws {
 #if os(iOS)
-    switch element.elementType {
-    case .textField, .secureTextField, .searchField, .textView:
-      if waitForFocusedTextInput(app: app, timeout: TextEntryTiming.readinessTimeout) != nil {
-        return
-      }
-      let frame = element.frame
-      if !frame.isEmpty {
-        _ = tapAt(app: app, x: frame.midX, y: frame.midY)
-        _ = waitForFocusedTextInput(app: app, timeout: TextEntryTiming.readinessTimeout)
-      }
-    default:
+    if waitForTextEntryFocus(app: app, element: element, timeout: TextEntryTiming.readinessTimeout) {
       return
     }
+    guard let settled = safely("TEXT_ENTRY_READINESS_FRAME", {
+      ResolvedTextEntryInput(reading: element, contentTranslation: liveContentTranslation(app: app))
+    }) else {
+      return
+    }
+    try retapAt(read: settled, app: app, element: element)
 #endif
   }
 
-  private func waitForFocusedTextInput(app: XCUIApplication, timeout: TimeInterval) -> XCUIElement? {
+  /// The readiness repeat, at the read's screen box; a read that names none taps nothing (#3899).
+  func retapAt(read: ResolvedTextEntryInput, app: XCUIApplication, element: XCUIElement) throws {
+    guard let frame = read.frameOnScreen, !frame.isEmpty else {
+      NSLog("AGENT_DEVICE_RUNNER_TEXT_ENTRY_RETAP skipped reason=%@", read.frameOnScreen == nil ? "no-screen-frame" : "empty-frame")
+      return
+    }
+    NSLog("AGENT_DEVICE_RUNNER_TEXT_ENTRY_RETAP x=%.1f y=%.1f", frame.midX, frame.midY)
+    _ = try tapAt(app: app, x: frame.midX, y: frame.midY)
+    _ = waitForTextEntryFocus(app: app, element: element, timeout: TextEntryTiming.readinessTimeout)
+  }
+
+  private func waitForTextEntryFocus(app: XCUIApplication, element: XCUIElement, timeout: TimeInterval) -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
-      if let focused = focusedTextInput(app: app) {
-        return focused
+      if keyboardFocusConfirmed(app: app, element: element) {
+        return true
       }
       sleepFor(TextEntryTiming.pollInterval)
     }
-    return focusedTextInput(app: app)
+    return keyboardFocusConfirmed(app: app, element: element)
   }
 
   func keyboardBecameVisible(app: XCUIApplication, wasVisibleAtEntry: Bool) -> Bool {
@@ -126,27 +138,35 @@ extension RunnerTests {
   /// fallback at all.
   func keyboardFocusConfirmed(app: XCUIApplication, element: XCUIElement) -> Bool {
 #if os(iOS)
-    return safely("TEXT_ENTRY_FOCUS_CONFIRMED", false) {
-      // An element that no longer resolves reads as identifier "" and frame `.zero`, which would
-      // match any focused element that also reports an empty frame. Require a real frame first,
-      // so a dead handle cannot corroborate anything.
-      let frame = element.frame
-      guard !frame.isEmpty else {
-        return false
-      }
-      let focused = app
-        .descendants(matching: .any)
-        .matching(NSPredicate(format: "hasKeyboardFocus == 1"))
-        .firstMatch
-      guard focused.exists else {
-        return false
-      }
-      return focused.identifier == element.identifier && focused.frame == frame
-    }
+    // `.unknown`: this compares raw frames with each other and dispatches no point.
+    return ResolvedTextEntryInput(reading: element, contentTranslation: .unknown)
+      .map { keyboardFocusConfirmed(app: app, read: $0) } ?? false
 #else
     return false
 #endif
   }
+
+#if os(iOS)
+  /// `keyboardFocusConfirmed(app:element:)` against a read of the element already taken.
+  func keyboardFocusConfirmed(app: XCUIApplication, read: ResolvedTextEntryInput) -> Bool {
+    // An element that no longer resolves reads as identifier "" and frame `.zero`, which would
+    // match any focused element that also reports an empty frame. Require a real frame first,
+    // so a dead handle cannot corroborate anything.
+    guard let expected = read.snapshot, !expected.frame.isEmpty else {
+      return false
+    }
+    return safely("TEXT_ENTRY_FOCUS_CONFIRMED", false) {
+      let focused = app
+        .descendants(matching: .any)
+        .matching(NSPredicate(format: "hasKeyboardFocus == 1"))
+        .firstMatch
+      guard focused.exists, let observed = try? focused.snapshot() else {
+        return false
+      }
+      return observed.identifier == expected.identifier && observed.frame == expected.frame
+    }
+  }
+#endif
 
   private func keyboardElementExists(app: XCUIApplication) -> Bool {
 #if os(iOS)

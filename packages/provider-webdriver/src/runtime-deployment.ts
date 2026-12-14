@@ -7,7 +7,17 @@ import type {
   AppDeploymentResult,
   DeployMaterializedAppInput,
 } from '@agent-device/contracts/app-deployment-runtime';
-import type { RuntimeOperationFact } from '@agent-device/contracts/platform-runtime';
+import {
+  type RuntimeOperationFact,
+  unavailableFact,
+  PLATFORM_RUNTIME_REASONS,
+} from '@agent-device/contracts/platform-runtime';
+
+/** The refusal every WebDriver cell reports once the provider session is gone. */
+export const webDriverInactiveSession = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.ownerCapabilityMissing.reason,
+  'The WebDriver provider session is no longer active for this device.',
+);
 import { publicPlatformString, type DeviceInfo } from '@agent-device/kernel/device';
 import { AppError } from '@agent-device/kernel/errors';
 import { capabilitySupported, unsupportedCapabilityMessage } from './capabilities.ts';
@@ -21,12 +31,6 @@ export type WebDriverDeploymentRuntime = Readonly<{
     device: DeviceInfo,
     app: string,
     appPath: string,
-    options?: ProviderDeviceInstallOptions,
-    signal?: AbortSignal,
-  ): Promise<ProviderDeviceInstallResult | undefined>;
-  installInstallablePath(
-    device: DeviceInfo,
-    installablePath: string,
     options?: ProviderDeviceInstallOptions,
     signal?: AbortSignal,
   ): Promise<ProviderDeviceInstallResult | undefined>;
@@ -49,10 +53,10 @@ export function createWebDriverDeploymentRuntime(
     findSessionForDevice(device: DeviceInfo): WebDriverProviderSession | undefined;
   }>,
 ): WebDriverDeploymentRuntime {
-  const installApp = async (
+  const install = async (
     device: DeviceInfo,
     app: string,
-    appPath: string,
+    paths: Readonly<{ appPath: string; uploadPath: string }>,
     installOptions?: ProviderDeviceInstallOptions,
     signal?: AbortSignal,
   ): Promise<ProviderDeviceInstallResult | undefined> => {
@@ -63,18 +67,23 @@ export function createWebDriverDeploymentRuntime(
       session,
       device,
       app,
-      appPath,
+      paths.uploadPath,
       installOptions,
       signal,
     );
-    await session.client.installApp(upload?.appReference ?? appPath, signal);
+    await session.client.installApp(upload?.appReference ?? paths.appPath, signal);
     return providerInstallResult(upload, installOptions);
   };
+  const installApp = async (
+    device: DeviceInfo,
+    app: string,
+    appPath: string,
+    installOptions?: ProviderDeviceInstallOptions,
+    signal?: AbortSignal,
+  ) => await install(device, app, { appPath, uploadPath: appPath }, installOptions, signal);
   return Object.freeze({
     fact: (device) => deploymentFact(options.findSessionForDevice(device)),
     installApp,
-    installInstallablePath: async (device, installablePath, installOptions, signal) =>
-      await installApp(device, '', installablePath, installOptions, signal),
     deployApp: async (device, input, signal) =>
       deploymentResult(
         await installApp(
@@ -92,10 +101,13 @@ export function createWebDriverDeploymentRuntime(
       ),
     deployMaterializedApp: async (device, input, signal) =>
       deploymentResult(
-        await installApp(
+        await install(
           device,
           '',
-          input.artifact.installablePath,
+          {
+            appPath: input.artifact.installablePath,
+            uploadPath: input.artifact.uploadPath ?? input.artifact.installablePath,
+          },
           {
             appIdentifierHint: input.artifact.bundleId,
             packageNameHint: input.artifact.packageName,
@@ -107,19 +119,12 @@ export function createWebDriverDeploymentRuntime(
 }
 
 function deploymentFact(session: WebDriverProviderSession | undefined): RuntimeOperationFact {
-  if (!session) {
-    return Object.freeze({
-      available: false,
-      reason: 'owner-capability-missing',
-      hint: 'The WebDriver provider session is no longer active for this device.',
-    } as const);
-  }
+  if (!session) return webDriverInactiveSession;
   if (!capabilitySupported(session.capabilities, 'install')) {
-    return Object.freeze({
-      available: false,
-      reason: 'owner-capability-missing',
-      hint: unsupportedCapabilityMessage(session.capabilities, 'install'),
-    } as const);
+    return unavailableFact(
+      PLATFORM_RUNTIME_REASONS.ownerCapabilityMissing.reason,
+      unsupportedCapabilityMessage(session.capabilities, 'install'),
+    );
   }
   return Object.freeze({ available: true } as const);
 }

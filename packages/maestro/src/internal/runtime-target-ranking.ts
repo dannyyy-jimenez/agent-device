@@ -1,4 +1,5 @@
-import type { Rect, SnapshotNode, SnapshotState } from '@agent-device/kernel/snapshot';
+import type { Rect, SnapshotNode } from '@agent-device/kernel/snapshot';
+import type { SnapshotState } from '@agent-device/contracts/snapshot-model';
 import { isPositiveFiniteRect } from '@agent-device/kernel/rect';
 import { normalizeType, type SnapshotVisibility } from '@agent-device/contracts/snapshot';
 import { isDescendantOfSnapshotNode } from './snapshot-policy.ts';
@@ -10,8 +11,10 @@ import {
   type MaestroResolutionProbe,
   type MaestroSnapshotResolver,
 } from './runtime-selector-resolution.ts';
-import { type MaestroPositionRelation } from './runtime-target-position.ts';
-import { filterVisibleMaestroMatches, type MaestroPlatform } from './runtime-target-policy.ts';
+import {
+  filterVisibleMaestroMatches,
+  type MaestroRuntimePlatform,
+} from './runtime-target-policy.ts';
 import {
   orderMaestroClickableFirst,
   resolveMaestroClickability,
@@ -31,7 +34,7 @@ export type MaestroCandidateMatches = Pick<MaestroRankedCandidates, 'matches' | 
 export function rankMaestroCandidates(
   snapshot: SnapshotState,
   selector: MaestroSelector,
-  platform: MaestroPlatform,
+  platform: MaestroRuntimePlatform,
   probe: MaestroResolutionProbe = {},
 ): MaestroRankedCandidates {
   const clickability = resolveMaestroClickability(snapshot, platform);
@@ -66,25 +69,6 @@ export function matchMaestroCandidatesWithResolver(
   return { matches, parentMatched };
 }
 
-export function selectMaestroSnapshotMatches(
-  snapshot: SnapshotState,
-  selector: MaestroSelector,
-  platform?: MaestroPlatform,
-): SnapshotNode[] {
-  const clickability = platform ? resolveMaestroClickability(snapshot, platform) : undefined;
-  return createMaestroResolver(snapshot, clickability).resolve(selector).indexed;
-}
-
-export function selectMaestroPositionMatches(
-  snapshot: SnapshotState,
-  relation: MaestroPositionRelation,
-  anchor: MaestroSelector,
-  platform?: MaestroPlatform,
-): SnapshotNode[] {
-  const clickability = platform ? resolveMaestroClickability(snapshot, platform) : undefined;
-  return createMaestroResolver(snapshot, clickability).resolvePosition(relation, anchor);
-}
-
 export function createMaestroResolver(
   snapshot: SnapshotState,
   clickability: MaestroClickabilityDecision | undefined,
@@ -102,7 +86,7 @@ export function createMaestroResolver(
 export function rankVisibleMaestroMatches(
   matches: SnapshotNode[],
   selector: MaestroSelector,
-  platform: MaestroPlatform,
+  platform: MaestroRuntimePlatform,
   visibility: SnapshotVisibility,
   clickability?: MaestroClickabilityDecision,
 ): SnapshotNode[] {

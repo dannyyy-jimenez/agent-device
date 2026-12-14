@@ -1,55 +1,45 @@
-import type { JsonSchema } from '../commands/command-contract.ts';
 import {
   operatorAudience,
   type InputAudience,
   type InputAudienceMap,
-} from '../commands/input-audience.ts';
+  type JsonSchema,
+} from '@agent-device/command-surface';
 
 /**
- * The MCP surface's own tool arguments: transport and response-shaping controls
- * it adds on top of a command's input, consumes itself, and never forwards to
- * the command route. One row per key, so the advertised schema, the keys
- * stripped before dispatch, and the audience boundary read one declaration.
+ * The MCP surface's own controls: the state directory and response shaping it
+ * adds on top of a command's input, consumes itself, and never forwards to the
+ * command route. One row per key, so the keys stripped before dispatch and the
+ * audience boundary read one declaration.
  *
- * Not `tool-input-config.ts`, which is the other half of the same call: that one
- * merges the operator's env and config-file defaults into a call's input.
+ * Every row is operator-owned: the operator sets it for the whole server with
+ * the CLI flag's `AGENT_DEVICE_*` environment variable or config key, which
+ * `tool-input-config.ts` merges into each call. No tool schema advertises
+ * these keys, so they cost no schema bytes on any tool, and a call that passes
+ * one is refused with the operator path.
  */
 type McpToolConfigFieldSpec = {
+  /** The schema env/config defaults resolve against; never advertised. */
   schema: JsonSchema;
-  /** Who may write the key. Absent means the model — see `commands/input-audience.ts`. */
-  audience?: InputAudience;
+  audience: InputAudience;
 };
 
 const MCP_TOOL_CONFIG_FIELDS = {
   stateDir: {
-    schema: { type: 'string', description: 'Agent-device state directory.' },
+    schema: { type: 'string' },
     // Selects which daemon state directory (and therefore which daemon and
     // session namespace) a call resolves against: operator infrastructure, not
     // per-call work.
     audience: operatorAudience({ operatorConfig: true }),
   },
-  mcpOutputFormat: {
-    schema: {
-      type: 'string',
-      enum: ['optimized', 'json'],
-      description:
-        'MCP text content format. Defaults to optimized agent-friendly text; use json for JSON text. Structured content is always returned separately.',
-    },
-  },
-  includeCost: {
-    schema: {
-      type: 'boolean',
-      description:
-        'Include per-command agent-cost (cost.wallClockMs, …) in structuredContent. Defaults to off; the default response shape is unchanged.',
-    },
+  // Keyed by the CLI flag (`--cost`, `--level`), so the flag's env/config default reaches the
+  // call through the same resolver as every other flag.
+  cost: {
+    schema: { type: 'boolean' },
+    audience: operatorAudience({ operatorConfig: true }),
   },
   responseLevel: {
-    schema: {
-      type: 'string',
-      enum: ['digest', 'default', 'full'],
-      description:
-        'Response verbosity: token-cheap digest / default (today) / full. Defaults to default; the default response shape is unchanged.',
-    },
+    schema: { type: 'string', enum: ['digest', 'default', 'full'] },
+    audience: operatorAudience({ operatorConfig: true }),
   },
 } as const satisfies Record<string, McpToolConfigFieldSpec>;
 
@@ -61,8 +51,26 @@ export const MCP_TOOL_CONFIG_KEYS: ReadonlySet<string> = new Set(
   MCP_TOOL_CONFIG_ROWS.map(([key]) => key),
 );
 
+/**
+ * Config-file-loading keys. Not per-command flags but flags the MCP config
+ * resolver reads to load an arbitrary file; never model-writable, since that
+ * file can carry operator credentials and endpoints. They appear in no tool
+ * schema, so admission rejects them like any unadvertised key — with a message
+ * that points at the operator path instead of the generic unknown-key text.
+ */
+export const CONFIG_LOADER_AUDIENCE: InputAudienceMap = {
+  config: operatorAudience({
+    operatorPath:
+      'Point the process serving these tools at a config file with the AGENT_DEVICE_CONFIG environment variable.',
+  }),
+  remoteConfig: operatorAudience({
+    operatorPath:
+      'Configure the remote profile on the process serving these tools, not per tool call.',
+  }),
+};
+
 export const MCP_TOOL_CONFIG_AUDIENCE: InputAudienceMap = Object.fromEntries(
-  MCP_TOOL_CONFIG_ROWS.flatMap(([key, field]) => (field.audience ? [[key, field.audience]] : [])),
+  MCP_TOOL_CONFIG_ROWS.map(([key, field]) => [key, field.audience]),
 );
 
 export function mcpToolConfigProperties(): Record<string, JsonSchema> {

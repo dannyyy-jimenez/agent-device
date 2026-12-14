@@ -4,15 +4,18 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'vitest';
-import { createAgentDeviceClient } from '../../../src/agent-device-client.ts';
-import { prepareRemoteRequestArtifacts } from '../../../src/remote/daemon-artifacts.ts';
-import { createDaemonProxyServer } from '../../../src/remote/daemon-proxy.ts';
+import { createAgentDeviceClient } from '@agent-device/client';
+import { prepareRemoteRequestArtifacts } from '@agent-device/remote/daemon-artifacts';
+import { createDaemonProxyServer } from '@agent-device/proxy';
 import { normalizeAgentDeviceError } from '@agent-device/kernel/errors';
 import {
   closeLoopbackServer,
   listenOnLoopback,
   skipWhenLoopbackUnavailable,
-} from '../../../src/__tests__/test-utils/loopback.ts';
+  createTestHostEnvironment,
+} from '@agent-device/test-kit';
+
+const NO_CANCELLATION = new AbortController().signal;
 
 type RemoteRpcRequest = {
   id: unknown;
@@ -44,6 +47,7 @@ type RemoteClient = ReturnType<typeof createAgentDeviceClient>;
 type RemotePaths = {
   screenshotPath: string;
   recordingPath: string;
+  cwd: string;
   localApkPath: string;
   localInstallSourcePath: string;
 };
@@ -544,10 +548,19 @@ async function assertRecordingArtifactRoundTrip(
   assert.equal(start.recording, 'started');
   assert.equal(fs.existsSync(paths.recordingPath), false);
 
+  // #4518: a remote stop never writes to the daemon's localPath echo. It lands in the client cwd
+  // under the daemon's file name and reports that fallback.
   const stop = await client.recording.record({ action: 'stop' });
   assert.equal(stop.recording, 'stopped');
-  assert.equal(stop.outPath, paths.recordingPath);
-  assert.deepEqual(fs.readFileSync(paths.recordingPath), RECORDING_BYTES);
+  assert.ok(!('artifactStatus' in stop), 'a remote export is not a reboot-ended stop');
+  const landed = path.join(paths.cwd, 'remote-recording.mp4');
+  assert.equal(stop.outPath, landed);
+  assert.deepEqual(fs.readFileSync(landed), RECORDING_BYTES);
+  assert.equal(fs.existsSync(paths.recordingPath), false);
+  assert.deepEqual(
+    (stop as { recordingDestinationWarnings?: unknown }).recordingDestinationWarnings,
+    [{ reason: 'recording_destination_not_requested', field: 'outPath', path: landed }],
+  );
 
   const recordStartRpc = rpcRequests.at(-2);
   assert.equal(recordStartRpc?.params?.command, 'record');
@@ -628,14 +641,19 @@ test('Provider-backed integration remote daemon client materializes artifacts an
     return;
   }
 
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-device-remote-client-'));
+  const stateDir = fs.realpathSync(
+    fs.mkdtempSync(path.join(os.tmpdir(), 'agent-device-remote-client-')),
+  );
+  const cwd = path.join(stateDir, 'cwd');
+  fs.mkdirSync(cwd);
   const screenshotPath = path.join(stateDir, 'remote-shot.png');
-  const recordingPath = path.join(stateDir, 'remote-recording.mp4');
+  const recordingPath = path.join(stateDir, 'clips', 'remote-recording.mp4');
   const localApkPath = path.join(stateDir, 'demo.apk');
   const localInstallSourcePath = path.join(stateDir, 'source.apk');
   fs.writeFileSync(localApkPath, 'fake-apk');
   fs.writeFileSync(localInstallSourcePath, 'fake-source-apk');
   const paths = {
+    cwd,
     screenshotPath,
     recordingPath,
     localApkPath,
@@ -653,6 +671,7 @@ test('Provider-backed integration remote daemon client materializes artifacts an
       daemonBaseUrl: `http://127.0.0.1:${port}`,
       daemonAuthToken: 'remote-token',
       stateDir,
+      cwd,
     });
 
     await assertScreenshotRoundTrip(client, paths, rpcRequests);
@@ -678,6 +697,8 @@ test('remote web recording defaults client and daemon artifact paths to WebM', a
       meta: { cwd: '/tmp/project' },
     },
     { baseUrl: 'http://127.0.0.1:1', token: 'remote-token' },
+    NO_CANCELLATION,
+    createTestHostEnvironment(),
   );
 
   assert.equal(prepared.positionals[0], 'start');
@@ -698,6 +719,8 @@ test('remote web recording appends WebM extension to extensionless client paths'
       meta: { cwd: '/tmp/project' },
     },
     { baseUrl: 'http://127.0.0.1:1', token: 'remote-token' },
+    NO_CANCELLATION,
+    createTestHostEnvironment(),
   );
 
   assert.equal(prepared.positionals[0], 'start');
@@ -705,7 +728,7 @@ test('remote web recording appends WebM extension to extensionless client paths'
   assert.equal(prepared.clientArtifactPaths?.outPath, '/tmp/project/recording.webm');
 });
 
-test('remote recording without platform or requested path lets daemon choose session-specific default', async () => {
+test('remote recording without platform or requested path lets daemon name the client default', async () => {
   const prepared = await prepareRemoteRequestArtifacts(
     {
       session: 'default',
@@ -715,10 +738,12 @@ test('remote recording without platform or requested path lets daemon choose ses
       meta: { cwd: '/tmp/project' },
     },
     { baseUrl: 'http://127.0.0.1:1', token: 'remote-token' },
+    NO_CANCELLATION,
+    createTestHostEnvironment(),
   );
 
   assert.deepEqual(prepared.positionals, ['start']);
-  assert.equal(prepared.clientArtifactPaths, undefined);
+  assert.match(prepared.clientArtifactPaths?.outPath ?? '', /^\/tmp\/project\/recording-\d+$/);
 });
 
 test('Provider-backed integration daemon proxy forwards remote client RPC commands', async (t) => {

@@ -12,14 +12,31 @@ export type RepositoryEvidence = {
 
 const C = PUBLIC_COMMANDS;
 
-// Tracking issues for the known-gap rows each platform still carries.
+// The tracking issues that own the `known-gap` rows each platform still carries. An
+// accepted-gap row states a `reason` instead of citing one of these.
 export const MACOS_COVERAGE_GAP_ISSUE = 1916;
 export const TVOS_COVERAGE_GAP_ISSUE = 1914;
-export const WEB_COVERAGE_GAP_ISSUE = 1900;
-export const LINUX_COVERAGE_GAP_ISSUE = 1915;
 
-// Android contract evidence that only the coverage declarations cite. Evidence shared with a
-// production test module keeps living next to that module and is imported by declarations.ts.
+// Android contract evidence. Each owner is the repository path of the test file that carries the
+// test name literally, so the coverage gate can read the claim back from that file.
+export const ANDROID_LIFECYCLE_CONTRACT_EVIDENCE: AndroidContractEvidence =
+  defineAndroidContractEvidence(
+    'test/integration/provider-scenarios/android-lifecycle.test.ts',
+    [C.boot, C.clipboard, C.network, C.reactNative, C.reinstall, C.shutdown, C.triggerAppEvent],
+    'Provider-backed integration Android Settings flow uses scripted ADB provider',
+  );
+export const ANDROID_AUDIT_CONTRACT_EVIDENCE: AndroidContractEvidence =
+  defineAndroidContractEvidence(
+    'test/integration/provider-scenarios/android-audit.test.ts',
+    [C.audit],
+    'Provider-backed integration Android audit converts captured pixels to dp before judging target size',
+  );
+export const ANDROID_INSTALL_SOURCE_CONTRACT_EVIDENCE: AndroidContractEvidence =
+  defineAndroidContractEvidence(
+    'src/__tests__/install-source.test.ts',
+    [C.installFromSource],
+    'prepareAndroidInstallArtifact resolves package identity for direct APK URL sources',
+  );
 export const ANDROID_APPLICATION_LIFECYCLE_CONTRACT_EVIDENCE: AndroidContractEvidence =
   defineAndroidContractEvidence(
     'packages/platform-android/src/runtime.test.ts',
@@ -38,11 +55,59 @@ export const ANDROID_TV_REMOTE_RUNTIME_CONTRACT_EVIDENCE: AndroidContractEvidenc
     [C.tvRemote],
     'classifies Android %s back/home/orientation/keyboard facts through the shared touch gate',
   );
+export const ANDROID_ACTION_BUTTON_RUNTIME_CONTRACT_EVIDENCE: AndroidContractEvidence =
+  defineAndroidContractEvidence(
+    'packages/platform-android/src/runtime.test.ts',
+    [C.actionButton],
+    'Android refuses the action-button fact on every kind',
+  );
+export const ANDROID_SHAKE_RUNTIME_CONTRACT_EVIDENCE: AndroidContractEvidence =
+  defineAndroidContractEvidence(
+    'packages/platform-android/src/runtime.test.ts',
+    [C.shake],
+    'Android admits the shake fact on emulators and refuses every other kind',
+  );
+export const ANDROID_LOCK_SCREEN_CONTRACT_EVIDENCE: AndroidContractEvidence =
+  defineAndroidContractEvidence(
+    'test/integration/provider-scenarios/android-lock-screen.test.ts',
+    [C.lockScreen],
+    'Provider-backed integration Android lock-screen locks and unlocks a swipe keyguard and records both commands',
+  );
+export const ANDROID_FOLD_RUNTIME_CONTRACT_EVIDENCE: AndroidContractEvidence =
+  defineAndroidContractEvidence(
+    'packages/platform-android/src/runtime.test.ts',
+    [C.fold],
+    'Android admits the fold fact on emulators and refuses every other kind',
+  );
+export const ANDROID_HARDWARE_BUTTON_RUNTIME_CONTRACT_EVIDENCE: AndroidContractEvidence =
+  defineAndroidContractEvidence(
+    'packages/platform-android/src/runtime.test.ts',
+    [C.hardwareButton],
+    'Android admits the hardware-button facts on phones and tablets and refuses a TV target',
+  );
+export const ANDROID_UNINSTALL_CONTRACT_EVIDENCE: AndroidContractEvidence =
+  defineAndroidContractEvidence(
+    'test/integration/provider-scenarios/android-uninstall.test.ts',
+    [C.uninstall],
+    'Provider-backed integration Android uninstall removes an installed package and no-ops on a missing one',
+  );
+export const ANDROID_TELEPHONY_RUNTIME_CONTRACT_EVIDENCE: AndroidContractEvidence =
+  defineAndroidContractEvidence(
+    'packages/platform-android/src/runtime.test.ts',
+    [C.telephony],
+    'Android admits the telephony fact on emulators and refuses every other kind',
+  );
 export const ANDROID_VIEWPORT_RUNTIME_CONTRACT_EVIDENCE: AndroidContractEvidence =
   defineAndroidContractEvidence(
-    'src/daemon/__tests__/viewport-runtime.test.ts',
+    'packages/daemon/src/execution/__tests__/viewport-runtime.test.ts',
     [C.viewport],
     'rejects an unavailable exact-owner fact before binding',
+  );
+export const ANDROID_AUDIO_CONTRACT_EVIDENCE: AndroidContractEvidence =
+  defineAndroidContractEvidence(
+    'packages/daemon/src/sessions/session-observability/internal/__tests__/session-audio.test.ts',
+    [C.audio],
+    'audio probe starts host helper for Android emulator audio',
   );
 
 export const TVOS_REMOTE_TEST_NAME =
@@ -55,9 +120,36 @@ export const TVOS_AUDIO_EVIDENCE: RepositoryEvidence = {
   path: 'packages/platform-apple/src/runtime.test.ts',
   test: 'tvOS audio capture availability follows the exact host-owned runtime fact',
 };
+/** The Apple owner's one navigation-fact classification, cited by every leaf it refuses. */
+export const APPLE_NAVIGATION_FACTS_EVIDENCE: RepositoryEvidence = {
+  path: 'packages/platform-apple/src/runtime.test.ts',
+  test: 'classifies back/home/app-switcher/orientation/tv-remote/keyboard facts for the %s leaf',
+};
+export const APPLE_ACTION_BUTTON_FACT_EVIDENCE: RepositoryEvidence = {
+  path: 'packages/platform-apple/src/runtime.test.ts',
+  test: 'classifies the action-button fact for the %s leaf',
+};
+export const APPLE_SHAKE_FACT_EVIDENCE: RepositoryEvidence = {
+  path: 'packages/platform-apple/src/navigation/shake.test.ts',
+  test: 'classifies the shake fact for the %s leaf',
+};
+export const APPLE_LOCK_SCREEN_FACT_EVIDENCE: RepositoryEvidence = {
+  path: 'packages/platform-apple/src/runtime.test.ts',
+  test: 'classifies the lock-screen facts for the %s leaf',
+};
+export const APPLE_HARDWARE_BUTTON_FACT_EVIDENCE: RepositoryEvidence = {
+  path: 'packages/platform-apple/src/runtime.test.ts',
+  test: 'classifies the hardware-button volume facts for the %s leaf',
+};
 export const APPLE_HOVER_DENIAL_EVIDENCE: RepositoryEvidence = {
   path: 'packages/platform-apple/src/runtime.test.ts',
   test: 'hover has no Apple interactor route on macOS, iOS, or tvOS; the touch family reports its typed denial',
+};
+
+/** The web owner's one denial of the system-surface leaves, cited by every command it refuses. */
+export const WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE: RepositoryEvidence = {
+  path: 'packages/platform-web/src/runtime.test.ts',
+  test: 'clipboard, the app switcher, app events, settings and alerts carry no web bucket',
 };
 
 export const WEB_SMOKE_TEST_NAME = 'live web platform e2e smoke';
@@ -76,7 +168,7 @@ export const LINUX_COMMAND_EVIDENCE: RepositoryEvidence = {
 };
 export const LINUX_PROVIDER_EVIDENCE: RepositoryEvidence = {
   path: 'test/integration/provider-scenarios/linux-desktop.test.ts',
-  test: 'Provider-backed integration Linux desktop flow uses semantic desktop and input providers',
+  test: 'Provider-backed integration Linux desktop flow drives the desktop tools through its host',
 };
 export const LINUX_RUNTIME_EVIDENCE: RepositoryEvidence = {
   path: 'packages/platform-linux/src/runtime.test.ts',

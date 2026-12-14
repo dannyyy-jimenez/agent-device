@@ -1,22 +1,25 @@
 import path from 'node:path';
 import { isIosFamily, isMacOs, type DeviceInfo } from '@agent-device/kernel/device';
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, type ReasonTable, DURABLE_RESOURCE_REASONS } from '@agent-device/kernel/errors';
 import type {
   AppLogBackgroundProcess,
   AppLogLiveSnapshot,
+  AppLogOutputSink,
   AppLogRuntimeHost,
   AppLogStartInput,
   AppLogStartResult,
 } from '@agent-device/contracts/app-log-runtime';
-import type { FinishOutcome } from '@agent-device/contracts/durable-resource';
+import type { CleanupOutcome } from '@agent-device/contracts/durable-resource';
 import type { RuntimeOwnerRef } from '@agent-device/contracts/platform-runtime';
 import type { LogBackend } from '@agent-device/contracts/observability';
 import { AsyncCleanupStack } from '@agent-device/contracts/async-lifecycle';
 import {
   assertAppLogSessionArtifacts,
-  createAppLogLiveHandleFromFinish,
+  createAppLogLiveHandle,
   createAppLogStartResult,
+  settleAppLogCleanupSteps,
 } from '@agent-device/capture-kit';
+import { scopeSimctlArgsForDevice } from '../core/simctl.ts';
 import { APPLE_XCTEST_LOGS_HINT, backendForAppleDevice } from './backend.ts';
 import {
   checkCoreDeviceConsoleCaptureSupport,
@@ -29,6 +32,14 @@ import {
   buildIosDeviceConsoleLaunchArgs,
   buildIosSimulatorLogStreamArgs,
 } from './log-predicate.ts';
+
+const SIMULATOR_LOG_REASONS = {
+  // The simulator log stream did not start in time.
+  streamLaunchTimeout: { reason: 'simulator-log-stream-launch-timeout' },
+} as const satisfies ReasonTable<'logs'>;
+
+// Measured launches take 1-2 s on a loaded host.
+const SIMULATOR_STREAM_LAUNCH_TIMEOUT_MS = 10_000;
 
 export async function startAppleAppLogs(
   host: AppLogRuntimeHost,
@@ -49,21 +60,26 @@ export async function startAppleAppLogs(
       if (!adopted) await output[Symbol.asyncDispose]();
     });
     signal?.throwIfAborted();
+    const launch = observeFirstWrite(output);
     const backgroundProcess = await startCheckedAppleProcess(
       host,
       device,
       command,
-      output,
+      launch.sink,
       input.pidPath,
       signal,
     );
     rollback.defer(async () => {
       if (!adopted) await backgroundProcess[Symbol.asyncDispose]();
     });
+    if (device.kind === 'simulator') {
+      await waitForSimulatorStreamLaunch(host, launch.written, backgroundProcess.wait, signal);
+    }
+    signal?.throwIfAborted();
     const handle = createAppleProcessHandle(
       host,
       backgroundProcess,
-      output,
+      launch,
       backend,
       input.outputPath,
     );
@@ -82,6 +98,9 @@ export async function startAppleAppLogs(
         fence: input.fence,
         descriptor,
       }),
+      // devicectl --console --terminate-existing relaunches the app, and devicectl forwards the
+      // stop signal to the app, which ends it.
+      { relaunched: backend === 'ios-device' },
     );
     adopted = true;
     return result;
@@ -91,9 +110,6 @@ export async function startAppleAppLogs(
 }
 
 function assertAppleLogStartSupported(device: DeviceInfo): void {
-  if (device.appleOs === 'watchos') {
-    throw new AppError('UNSUPPORTED_PLATFORM', 'watchOS app logs are not supported');
-  }
   if (
     isIosFamily(device) &&
     device.kind === 'device' &&
@@ -109,7 +125,7 @@ async function startCheckedAppleProcess(
   host: AppLogRuntimeHost,
   device: DeviceInfo,
   command: { executable: string; args: readonly string[]; allowFailure: true },
-  output: Awaited<ReturnType<AppLogRuntimeHost['outputs']['openAppend']>>,
+  output: AppLogOutputSink,
   pidPath: string | undefined,
   signal?: AbortSignal,
 ): Promise<AppLogBackgroundProcess> {
@@ -158,12 +174,7 @@ async function commandForAppleAppLogs(
   const executableName = await resolveSimulatorExecutable(host, device, appBundleId, signal);
   return {
     executable: 'xcrun',
-    args: buildIosSimulatorLogStreamArgs({
-      deviceId: device.id,
-      appBundleId,
-      executableName,
-      simulatorSetPath: device.simulatorSetPath,
-    }),
+    args: buildIosSimulatorLogStreamArgs(device, { appBundleId, executableName }),
     allowFailure: true,
   } as const;
 }
@@ -174,11 +185,10 @@ async function resolveSimulatorExecutable(
   appBundleId: string,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
-  const prefix = device.simulatorSetPath ? ['--set', device.simulatorSetPath] : [];
   const container = await host.appleTools.run(
     {
       tool: 'simctl',
-      args: [...prefix, 'get_app_container', device.id, appBundleId, 'app'],
+      args: scopeSimctlArgsForDevice(device, ['get_app_container', device.id, appBundleId, 'app']),
       allowFailure: true,
       timeoutMs: 4_000,
     },
@@ -198,10 +208,74 @@ async function resolveSimulatorExecutable(
   return plist.exitCode === 0 ? plist.stdout.trim() || undefined : undefined;
 }
 
+function observeFirstWrite(output: AppLogOutputSink): {
+  sink: AppLogOutputSink;
+  written: Promise<void>;
+  writeFailed(): boolean;
+} {
+  const { promise: written, resolve: markWritten } = Promise.withResolvers<void>();
+  let failed = false;
+  const sink: AppLogOutputSink = {
+    write: async (chunk) => {
+      markWritten();
+      try {
+        await output.write(chunk);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    },
+    [Symbol.asyncDispose]: async () => await output[Symbol.asyncDispose](),
+  };
+  return { sink, written, writeFailed: () => failed };
+}
+
+// simctl forwards a stop signal only after the in-simulator process has launched. An earlier
+// signal ends simctl while the launch completes, and the orphan keeps the output pipes open.
+async function waitForSimulatorStreamLaunch(
+  host: AppLogRuntimeHost,
+  written: Promise<void>,
+  exited: Promise<unknown>,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
+  let onAbort = noop;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal?.reason);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+  const deadline = new AbortController();
+  const timedOut = host.clock
+    .sleep(SIMULATOR_STREAM_LAUNCH_TIMEOUT_MS, deadline.signal)
+    .then(() => 'timed-out' as const);
+  timedOut.catch(noop);
+  try {
+    const launched = Promise.race([written, exited.then(noop, noop)]).then(
+      () => 'launched' as const,
+    );
+    if ((await Promise.race([launched, timedOut, aborted])) === 'timed-out') {
+      throw new AppError(
+        'COMMAND_FAILED',
+        `Simulator log stream did not start within ${SIMULATOR_STREAM_LAUNCH_TIMEOUT_MS}ms`,
+        {
+          reason: SIMULATOR_LOG_REASONS.streamLaunchTimeout.reason,
+          timeoutMs: SIMULATOR_STREAM_LAUNCH_TIMEOUT_MS,
+          hint: 'Check that the simulator finished booting, then retry logs start.',
+        },
+      );
+    }
+  } finally {
+    deadline.abort();
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+function noop(): void {}
+
 function createAppleProcessHandle(
   host: AppLogRuntimeHost,
   backgroundProcess: AppLogBackgroundProcess,
-  output: Awaited<ReturnType<AppLogRuntimeHost['outputs']['openAppend']>>,
+  output: ReturnType<typeof observeFirstWrite>,
   backend: LogBackend,
   outputPath: string,
 ) {
@@ -215,45 +289,43 @@ function createAppleProcessHandle(
       state = 'failed';
     },
   );
-  let finishPromise:
-    | Promise<FinishOutcome<{ backend: LogBackend; outputPath: string; completedAt: number }>>
-    | undefined;
-  const finish = async () =>
-    (finishPromise ??= (async () => {
-      const failures = await cleanupInOrder([
-        async () => await backgroundProcess.terminate(),
-        async () => await backgroundProcess.wait.then(() => undefined),
-        async () => await backgroundProcess[Symbol.asyncDispose](),
-        async () => await output[Symbol.asyncDispose](),
-      ]);
-      if (failures.length > 0) {
+  const cleanupSteps = new Set([
+    async () => await backgroundProcess.terminate(),
+    async () => await backgroundProcess.wait.then(noop, noop),
+    async () => await backgroundProcess[Symbol.asyncDispose](),
+    async () => await output.sink[Symbol.asyncDispose](),
+  ]);
+  let cleanup: Promise<CleanupOutcome> | undefined;
+  const forceCleanup = () =>
+    (cleanup ??= settleAppLogCleanupSteps(cleanupSteps).then((failures): CleanupOutcome => {
+      if (failures.length === 0) return { status: 'cleaned' };
+      cleanup = undefined;
+      state = 'failed';
+      return {
+        status: 'cleanup-pending',
+        reason: DURABLE_RESOURCE_REASONS.transportFailed.reason,
+        message: 'Apple app-log cleanup did not settle every owned resource',
+      };
+    }));
+  return createAppLogLiveHandle({
+    inspect: () => ({ backend, state, startedAt }),
+    forceCleanup,
+    finish: async () => {
+      const outcome = await forceCleanup();
+      if (outcome.status === 'cleanup-pending') return outcome;
+      if (output.writeFailed()) {
         state = 'failed';
         return {
           status: 'cleanup-pending',
-          reason: 'transport-failed',
-          message: 'Apple app-log cleanup did not settle every owned resource',
-        } as const;
+          reason: DURABLE_RESOURCE_REASONS.transportFailed.reason,
+          message: 'The Apple app-log output could not be written',
+        };
       }
       state = 'ended';
       return {
         status: 'completed',
         result: { backend, outputPath, completedAt: host.clock.now() },
-      } as const;
-    })());
-  return createAppLogLiveHandleFromFinish({
-    inspect: () => ({ backend, state, startedAt }),
-    finish,
+      };
+    },
   });
-}
-
-async function cleanupInOrder(steps: readonly (() => Promise<void>)[]): Promise<unknown[]> {
-  const failures: unknown[] = [];
-  for (const step of steps) {
-    try {
-      await step();
-    } catch (error) {
-      failures.push(error);
-    }
-  }
-  return failures;
 }

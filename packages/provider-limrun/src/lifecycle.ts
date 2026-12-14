@@ -25,28 +25,31 @@ type LimrunLifecycleParams = Readonly<{
 /** Limrun owns its live-session lifecycle, relaunch, and exact port-reverse mechanics. */
 export function bindLimrunApplicationLifecycle(
   params: LimrunLifecycleParams,
+  appleLifecycle?: ApplicationLifecycleRuntimeOperations,
 ): ApplicationLifecycleRuntimeOperations {
-  const lifecycle = bindDirectApplicationLifecycle({
-    owner: 'Limrun',
-    openTargetIdentity: 'bundle-id',
-    closeBeforeRelaunch: true,
-    configureProviderPortReverse: async (input) => await params.configurePortReverse(input),
-    binding: bindProviderApplicationLifecycleInteractor({
-      device: params.device,
-      signal: params.signal,
-      resolveInteractor: (runner) => params.getInteractor(params.device, runner),
-    }),
-  });
+  const lifecycle =
+    appleLifecycle ??
+    bindDirectApplicationLifecycle({
+      owner: 'Limrun',
+      openTargetIdentity: 'bundle-id',
+      closeBeforeRelaunch: true,
+      configureProviderPortReverse: async (input) => await params.configurePortReverse(input),
+      binding: bindProviderApplicationLifecycleInteractor({
+        device: params.device,
+        signal: params.signal,
+        resolveInteractor: (runner) => params.getInteractor(params.device, runner),
+      }),
+    });
   const resolve = params.resolveAppReference;
   if (!resolve) return lifecycle;
   return Object.freeze({
     ...lifecycle,
     resolveOpenTarget: async (input) =>
-      await lifecycle.resolveOpenTarget!(resolveOpenTargetInput(input, resolve)),
+      await lifecycle.resolveOpenTarget(resolveOpenTargetInput(input, resolve)),
     openApplication: async (input) =>
-      await lifecycle.openApplication!(resolveOpenApplicationInput(input, resolve)),
+      await lifecycle.openApplication(resolveOpenApplicationInput(input, resolve)),
     closeApplication: async (input) =>
-      await lifecycle.closeApplication!(resolveCloseApplicationInput(input, resolve)),
+      await lifecycle.closeApplication(resolveCloseApplicationInput(input, resolve)),
   });
 }
 

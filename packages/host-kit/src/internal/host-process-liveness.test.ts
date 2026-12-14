@@ -1,21 +1,91 @@
 import assert from 'node:assert/strict';
-import { beforeEach, test, vi } from 'vitest';
+import fs from 'node:fs';
+import { afterEach, beforeEach, test, vi } from 'vitest';
 
-const { mockRunCmdSync } = vi.hoisted(() => ({ mockRunCmdSync: vi.fn() }));
+const { mockRunCmdSync, mockRunCmd } = vi.hoisted(() => ({
+  mockRunCmdSync: vi.fn(),
+  mockRunCmd: vi.fn(),
+}));
 
 vi.mock('./exec.ts', async () => {
   const actual = await vi.importActual<typeof import('./exec.ts')>('./exec.ts');
-  return { ...actual, runCmdSync: mockRunCmdSync };
+  return { ...actual, runCmd: mockRunCmd, runCmdSync: mockRunCmdSync };
 });
 
-import { isProcessZombie, readHostProcessIdentityObservations } from './host-process.ts';
+import {
+  isProcessZombie,
+  listHostProcesses,
+  readHostProcessIdentityObservations,
+  readHostProcessIdentityObservationsAsync,
+  readProcessCommand,
+  readProcessStartTime,
+  readProcessIdentities,
+  readProcessIdentityFacts,
+  processStartTimesDiffer,
+} from './host-process.ts';
+import { mockLinuxProcessStatAbsent } from './host-proc.fixtures.ts';
+
+const readFile = fs.readFileSync;
 
 function psReturns(stdout: string, exitCode = 0): void {
   mockRunCmdSync.mockReturnValue({ stdout, stderr: '', exitCode });
 }
 
+/** The canonical token a pinned C-form lstart parses to: the probe pins TZ=UTC, so parse as UTC. */
+function posixToken(y: number, mo: number, d: number, h: number, mi: number, s: number): string {
+  return `posix:${Date.UTC(y, mo, d, h, mi, s)}`;
+}
+
+/** Answers the two batched identity reads: state and start time, and the command line. */
+function psAnswersIdentity(rows: { identity?: string; command?: string }): void {
+  mockRunCmd.mockImplementation(async (_cmd: string, args: string[]) => {
+    const value = args[3] === 'pid=,command=' ? rows.command : rows.identity;
+    return { stdout: value ?? '', stderr: '', exitCode: value === undefined ? 1 : 0 };
+  });
+}
+
+const PINNED_PS_COMMANDS: readonly string[] = ['/bin/ps', '/run/current-system/sw/bin/ps'];
+
+function psInstalledAt(installed: readonly string[]): void {
+  vi.spyOn(fs, 'accessSync').mockImplementation((candidate) => {
+    if (!installed.includes(String(candidate))) throw new Error(`ENOENT: ${String(candidate)}`);
+  });
+}
+
+const HOST_PLATFORM = Object.getOwnPropertyDescriptor(process, 'platform')!;
+
+/** A Linux host, on any runner, whose `/proc` answers exactly these pids, with these states. */
+function linuxHostWithProc(states: Readonly<Record<number, string>>): void {
+  Object.defineProperty(process, 'platform', { ...HOST_PLATFORM, value: 'linux' });
+  mockProcReads((path) => {
+    if (path === '/proc/sys/kernel/random/boot_id') return 'test-boot\n';
+    const pid = Number(/^\/proc\/(\d+)\/stat$/.exec(path)?.[1]);
+    const state = states[pid];
+    if (state === undefined) throw new Error('ENOENT');
+    return `${pid} (a) b) ${state} ${Array(18).fill('0').join(' ')} ${pid}00 0`;
+  });
+}
+
+/** One fake for the identity reader's file reads, blocking and off the event loop. */
+function mockProcReads(read: (path: string) => string): void {
+  vi.spyOn(fs, 'readFileSync').mockImplementation((path) => read(String(path)));
+  vi.spyOn(fs.promises, 'readFile').mockImplementation(async (path) => read(String(path)));
+}
+
 beforeEach(() => {
+  mockLinuxProcessStatAbsent();
   mockRunCmdSync.mockReset();
+  mockRunCmd.mockReset();
+  vi.spyOn(fs, 'readFileSync').mockImplementation((...args) => {
+    // The ps fixture must not borrow the real host's identity for a fabricated pid.
+    if (String(args[0]) === '/proc/sys/kernel/random/boot_id') throw new Error('ENOENT');
+    return readFile(...args);
+  });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  Object.defineProperty(process, 'platform', HOST_PLATFORM);
 });
 
 test('isProcessZombie detects the Z state code with trailing flags', () => {
@@ -48,17 +118,536 @@ test('reads many process identities from one ps snapshot', () => {
 
   assert.deepEqual(observations.get(4242), {
     state: 'Ss',
-    startTime: 'Mon Aug 10 20:00:00 2026',
+    startTime: posixToken(2026, 7, 10, 20, 0, 0),
   });
   assert.deepEqual(observations.get(4343), {
     state: 'ZN',
-    startTime: 'Mon Aug 10 20:01:00 2026',
+    startTime: posixToken(2026, 7, 10, 20, 1, 0),
   });
   assert.equal(mockRunCmdSync.mock.calls.length, 1);
+  assert.ok(PINNED_PS_COMMANDS.includes(mockRunCmdSync.mock.calls[0]?.[0]));
   assert.deepEqual(mockRunCmdSync.mock.calls[0]?.[1], [
     '-p',
     '4242,4343',
     '-o',
     'pid=,state=,lstart=',
   ]);
+});
+
+test('the async snapshot answers the same observations from one awaited ps run', async () => {
+  mockRunCmd.mockImplementation(async (_cmd: string, args: readonly string[]) => {
+    assert.deepEqual(args, ['-p', '4242,4343', '-o', 'pid=,state=,lstart=']);
+    return {
+      stdout: `4242 Ss   Mon Aug 10 20:00:00 2026
+4343 ZN   Mon Aug 10 20:01:00 2026
+`,
+      stderr: '',
+      exitCode: 0,
+    };
+  });
+
+  const observations = await readHostProcessIdentityObservationsAsync([4242, 4343, 4242]);
+
+  assert.deepEqual(observations.get(4242), {
+    state: 'Ss',
+    startTime: posixToken(2026, 7, 10, 20, 0, 0),
+  });
+  assert.deepEqual(observations.get(4343), {
+    state: 'ZN',
+    startTime: posixToken(2026, 7, 10, 20, 1, 0),
+  });
+  assert.equal(mockRunCmd.mock.calls.length, 1);
+  assert.equal(mockRunCmdSync.mock.calls.length, 0, 'the async probe never blocks the loop');
+});
+
+test('an async snapshot that is not answered is unknown evidence, not an empty fleet', async () => {
+  mockRunCmd.mockResolvedValue({ stdout: '', stderr: '', exitCode: 1 });
+  assert.equal((await readHostProcessIdentityObservationsAsync([4242])).size, 0);
+  mockRunCmd.mockRejectedValue(new Error('ps timed out'));
+  assert.equal((await readHostProcessIdentityObservationsAsync([4242])).size, 0);
+});
+
+test('no pid to ask about means no process tool runs at all', async () => {
+  assert.equal((await readHostProcessIdentityObservationsAsync([])).size, 0);
+  assert.equal((await readHostProcessIdentityObservationsAsync([-1, 0])).size, 0);
+  assert.equal(mockRunCmd.mock.calls.length, 0);
+  assert.equal(mockRunCmdSync.mock.calls.length, 0);
+});
+
+test('the ownership read spends the budget its caller names on both batched reads', async () => {
+  psAnswersIdentity({
+    identity: '4242 Ss   Mon Aug 10 20:00:00 2026\n',
+    command: '4242 /bin/simctl io recordVideo out.mp4\n',
+  });
+
+  const facts = await readProcessIdentityFacts(4242, 5_000);
+
+  assert.deepEqual(facts, {
+    startTime: posixToken(2026, 7, 10, 20, 0, 0),
+    command: '/bin/simctl io recordVideo out.mp4',
+    zombie: false,
+  });
+  assert.deepEqual(
+    mockRunCmd.mock.calls.map((call) => call[1]),
+    [
+      ['-p', '4242', '-o', 'pid=,state=,lstart='],
+      ['-p', '4242', '-o', 'pid=,command='],
+    ],
+  );
+  for (const call of mockRunCmd.mock.calls) {
+    assert.equal(call[2]?.timeoutMs, 5_000);
+  }
+});
+
+test('one identity read answers a whole fleet from two ps runs, on Linux and macOS output', async () => {
+  // procps pads a one-digit day with a space; BSD ps on macOS prints the same lstart layout. The
+  // command keeps its own spaces, and a pid the host did not list stays unknown.
+  psAnswersIdentity({
+    identity: [
+      '  101 Ss   Mon Nov  9 10:00:00 2026',
+      '  202 Z+   Tue Nov 10 08:30:00 2026',
+      '',
+    ].join('\n'),
+    command: [
+      '  101 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless',
+      '  202 [chrome] <defunct>',
+      '',
+    ].join('\n'),
+  });
+
+  const facts = await readProcessIdentities([101, 202, 303, 101]);
+
+  assert.deepEqual(
+    [...facts.entries()],
+    [
+      [
+        101,
+        {
+          startTime: posixToken(2026, 10, 9, 10, 0, 0),
+          command: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless',
+          zombie: false,
+        },
+      ],
+      [
+        202,
+        {
+          startTime: posixToken(2026, 10, 10, 8, 30, 0),
+          command: '[chrome] <defunct>',
+          zombie: true,
+        },
+      ],
+      [303, { startTime: null, command: null, zombie: null }],
+    ],
+  );
+  assert.deepEqual(
+    mockRunCmd.mock.calls.map((call) => call[1]),
+    [
+      ['-p', '101,202,303', '-o', 'pid=,state=,lstart='],
+      ['-p', '101,202,303', '-o', 'pid=,command='],
+    ],
+  );
+  assert.equal(mockRunCmdSync.mock.calls.length, 0, 'the identity read never blocks the loop');
+});
+
+test('the ownership read reports an unanswered host as unknown, not as absence', async () => {
+  mockRunCmd.mockRejectedValue(new Error('/bin/ps timed out after 5000ms'));
+
+  assert.deepEqual(await readProcessIdentityFacts(4242, 5_000), {
+    startTime: null,
+    command: null,
+    zombie: null,
+  });
+});
+
+test('the ownership read leaves the zombie question open when only the state is unreadable', async () => {
+  psAnswersIdentity({ command: '4242 /bin/simctl io recordVideo out.mp4\n' });
+
+  assert.deepEqual(await readProcessIdentityFacts(4242, 5_000), {
+    startTime: null,
+    command: '/bin/simctl io recordVideo out.mp4',
+    zombie: null,
+  });
+});
+
+test('the ownership read answers the zombie question from the state field', async () => {
+  psAnswersIdentity({ identity: '4242 ZN Mon Aug 10 20:00:00 2026\n', command: '4242 y\n' });
+
+  assert.deepEqual(await readProcessIdentityFacts(4242), {
+    startTime: posixToken(2026, 7, 10, 20, 0, 0),
+    command: 'y',
+    zombie: true,
+  });
+  assert.ok(PINNED_PS_COMMANDS.includes(mockRunCmd.mock.calls[0]?.[0]));
+  assert.equal(mockRunCmd.mock.calls[0]?.[2]?.timeoutMs, 1_000);
+});
+
+test('a host without /bin/ps reads identity through the NixOS system profile procps', async () => {
+  psInstalledAt(['/run/current-system/sw/bin/ps']);
+  psReturns('4242 Ss   Mon Aug 10 20:00:00 2026\n');
+  psAnswersIdentity({ identity: '4242 Ss Mon Aug 10 20:01:00 2026\n', command: '4242 y\n' });
+
+  assert.equal(
+    readHostProcessIdentityObservations([4242]).get(4242)?.startTime,
+    posixToken(2026, 7, 10, 20, 0, 0),
+  );
+  assert.equal((await readProcessIdentityFacts(4242)).startTime, posixToken(2026, 7, 10, 20, 1, 0));
+  assert.equal(mockRunCmdSync.mock.calls[0]?.[0], '/run/current-system/sw/bin/ps');
+  for (const call of mockRunCmd.mock.calls) {
+    assert.equal(call[0], '/run/current-system/sw/bin/ps');
+  }
+});
+
+test('a host with no pinned ps still runs /bin/ps and never resolves ps from PATH', () => {
+  psInstalledAt([]);
+  psReturns('', 1);
+
+  assert.equal(isProcessZombie(4242), false);
+  assert.equal(mockRunCmdSync.mock.calls[0]?.[0], '/bin/ps');
+});
+
+test('a host with both pinned ps binaries keeps running /bin/ps', () => {
+  psInstalledAt(['/bin/ps', '/run/current-system/sw/bin/ps']);
+  psReturns('Ss  \n');
+
+  assert.equal(isProcessZombie(4242), false);
+  assert.equal(mockRunCmdSync.mock.calls[0]?.[0], '/bin/ps');
+});
+
+for (const probe of ['single', 'sync', 'async'] as const) {
+  test.skipIf(process.platform !== 'linux')(
+    `Linux ${probe} identity survives a wall-clock step`,
+    async () => {
+      mockProcReads((path) => {
+        if (path === '/proc/sys/kernel/random/boot_id') return 'test-boot\n';
+        if (path === '/proc/4242/stat') {
+          return `4242 (a) b) S ${Array(18).fill('0').join(' ')} 5371442 0`;
+        }
+        throw new Error('ENOENT');
+      });
+      const read = async () => {
+        if (probe === 'single') return readProcessStartTime(4242);
+        const rows =
+          probe === 'sync'
+            ? readHostProcessIdentityObservations([4242])
+            : await readHostProcessIdentityObservationsAsync([4242]);
+        return rows.get(4242)?.startTime;
+      };
+      for (const time of ['Mon Nov  9 23:54:54 2026', 'Mon Nov  9 23:54:58 2026']) {
+        const stdout = probe === 'single' ? time : `4242 Ss ${time}`;
+        psReturns(stdout);
+        mockRunCmd.mockResolvedValue({ stdout, stderr: '', exitCode: 0 });
+        assert.equal(await read(), 'linux:test-boot:5371442');
+      }
+    },
+  );
+}
+
+for (const [psState, procState, zombie] of [
+  ['Z', 'S', false],
+  ['S', 'Z', true],
+] as const) {
+  test.skipIf(process.platform !== 'linux')(
+    `Linux state follows the /proc read that gave the start token (ps ${psState}, /proc ${procState})`,
+    async () => {
+      // A pid reused between the ps snapshot and the /proc read must not pair one lifetime's
+      // start token with the other lifetime's state.
+      mockProcReads((path) => {
+        if (path === '/proc/sys/kernel/random/boot_id') return 'test-boot\n';
+        if (path === '/proc/4242/stat') {
+          return `4242 (a) ${procState} ${Array(18).fill('0').join(' ')} 5371442 0`;
+        }
+        throw new Error('ENOENT');
+      });
+      const row = `4242 ${psState} Mon Nov  9 23:54:54 2026\n`;
+      psAnswersIdentity({ identity: row, command: '4242 y\n' });
+
+      assert.deepEqual(await readProcessIdentityFacts(4242), {
+        startTime: 'linux:test-boot:5371442',
+        command: 'y',
+        zombie,
+      });
+    },
+  );
+}
+
+test.skipIf(process.platform !== 'linux')(
+  'Linux identities fall back to lstart when proc is unreadable or malformed',
+  async () => {
+    for (const stat of [
+      null,
+      '4242 (broken) S 0',
+      `4242 (broken) S ${Array(18).fill('0').join(' ')} nope`,
+    ]) {
+      mockProcReads((path) => {
+        if (path === '/proc/sys/kernel/random/boot_id') return 'test-boot\n';
+        if (stat === null) throw new Error('ENOENT');
+        return stat;
+      });
+      const lstart = 'Mon Aug 10 20:00:00 2026';
+      const expected = posixToken(2026, 7, 10, 20, 0, 0);
+      psReturns(lstart);
+      assert.equal(readProcessStartTime(4242), expected);
+      psReturns(`4242 Ss ${lstart}`);
+      mockRunCmd.mockResolvedValue({ stdout: `4242 Ss ${lstart}`, stderr: '', exitCode: 0 });
+      assert.equal(readHostProcessIdentityObservations([4242]).get(4242)?.startTime, expected);
+      assert.equal(
+        (await readHostProcessIdentityObservationsAsync([4242])).get(4242)?.startTime,
+        expected,
+      );
+      vi.restoreAllMocks();
+    }
+  },
+);
+
+for (const probe of ['sync', 'async'] as const) {
+  const observe = async (pids: number[]) => [
+    ...(probe === 'sync'
+      ? readHostProcessIdentityObservations(pids)
+      : await readHostProcessIdentityObservationsAsync(pids)),
+  ];
+  const probeMock = probe === 'sync' ? mockRunCmdSync : mockRunCmd;
+  const psAnswers = (stdout: string, exitCode = 0) => {
+    const result = { stdout, stderr: '', exitCode };
+    probeMock.mockReturnValue(probe === 'sync' ? result : Promise.resolve(result));
+  };
+  const psRuns = () =>
+    [...mockRunCmdSync.mock.calls, ...mockRunCmd.mock.calls].map((call) => call[1]);
+  const live = [101, { state: 'S', startTime: 'linux:test-boot:10100' }];
+
+  test(`a Linux ${probe} snapshot of pids /proc answers runs no ps`, async () => {
+    linuxHostWithProc({ 101: 'S', 202: 'Z' });
+
+    assert.deepEqual(await observe([101, 202, 101]), [
+      live,
+      [202, { state: 'Z', startTime: 'linux:test-boot:20200' }],
+    ]);
+    assert.deepEqual(psRuns(), []);
+  });
+
+  test(`a Linux ${probe} snapshot asks one ps only about the pids /proc left unread`, async () => {
+    linuxHostWithProc({ 101: 'S' });
+    // 303 and 404 are listed by ps alone, 505 renders no token, and 606 is gone.
+    psAnswers(`303 Ss Mon Aug 10 20:00:00 2026
+404 Z Mon Aug 10 20:01:00 2026
+505 Ss 17 nov. 2026
+`);
+
+    assert.deepEqual(await observe([303, 101, 404, 505, 606]), [
+      live,
+      [303, { state: 'Ss', startTime: posixToken(2026, 7, 10, 20, 0, 0) }],
+      [404, { state: 'Z', startTime: posixToken(2026, 7, 10, 20, 1, 0) }],
+    ]);
+    assert.deepEqual(psRuns(), [['-p', '303,404,505,606', '-o', 'pid=,state=,lstart=']]);
+    assert.equal(probeMock.mock.calls.length, 1);
+  });
+
+  test(`a Linux ${probe} snapshot keeps /proc answers when ps answers nothing`, async () => {
+    linuxHostWithProc({ 101: 'S' });
+    psAnswers('', 1);
+    assert.deepEqual(await observe([101, 606]), [live]);
+
+    probeMock.mockImplementation(() => {
+      throw new Error('ps timed out');
+    });
+    assert.deepEqual(await observe([101, 606]), [live]);
+    assert.equal(psRuns().length, 2);
+  });
+}
+
+for (const probe of ['sync', 'async'] as const) {
+  for (const [psState, procState] of [
+    ['Z', 'S'],
+    ['S', 'Z'],
+  ] as const) {
+    test(`a Linux ${probe} snapshot reads a listed pid again after a failed first read (ps ${psState}, /proc ${procState})`, async () => {
+      linuxHostWithProc({});
+      let statReads = 0;
+      mockProcReads((path) => {
+        if (path === '/proc/sys/kernel/random/boot_id') return 'test-boot\n';
+        if (++statReads === 1) throw new Error('EIO');
+        return `303 (a) ${procState} ${Array(18).fill('0').join(' ')} 30300 0`;
+      });
+      const row = `303 ${psState} Mon Aug 10 20:00:00 2026\n`;
+      psReturns(row);
+      psAnswersIdentity({ identity: row });
+
+      const observations =
+        probe === 'sync'
+          ? readHostProcessIdentityObservations([303])
+          : await readHostProcessIdentityObservationsAsync([303]);
+
+      assert.deepEqual(
+        [...observations],
+        [[303, { state: procState, startTime: 'linux:test-boot:30300' }]],
+      );
+      assert.equal(statReads, 2);
+    });
+  }
+}
+
+test('Linux async identity reads never block on /proc', async () => {
+  linuxHostWithProc({ 101: 'S' });
+  psAnswersIdentity({ identity: '303 Ss Mon Aug 10 20:00:00 2026\n', command: '303 y\n' });
+  const blockingReads = () => vi.mocked(fs.readFileSync).mock.calls.length;
+
+  assert.equal((await readHostProcessIdentityObservationsAsync([101, 303])).size, 2);
+  assert.equal((await readProcessIdentities([101, 303])).get(303)?.command, 'y');
+  assert.equal(blockingReads(), 0);
+
+  // The control: the blocking snapshot reads the boot id and the stat line this way.
+  readHostProcessIdentityObservations([101]);
+  assert.equal(blockingReads(), 2);
+});
+
+/** The `-o` value of a ps call. */
+function psFieldOf(args: readonly string[]): string {
+  return args.find((arg) => arg.endsWith('=')) ?? '';
+}
+
+test('every host ps read pins LC_ALL=C.UTF-8 and TZ=UTC, so a C-locale daemon reads the UTF-8 command another daemon recorded', async () => {
+  // BSD/macOS ps renders non-ASCII argv bytes as escapes in the C locale and as text in a UTF-8
+  // locale, and a daemon inherits its client's locale. A record written under one locale must
+  // match the next daemon's read, or recovery leaves the recorded process running.
+  const utf8Command = '/cache/bin/ios-usb-capture --device-name Michał’s iPhone';
+  const escapeLikeCLocalePs = (text: string) =>
+    text.replaceAll(/[^\u0020-\u007E]/g, (ch) => `M-C${ch}`);
+  // The caller's own locale is C, as for a daemon a client without LANG started.
+  const commandFor = (options?: { envOverrides?: NodeJS.ProcessEnv }) =>
+    options?.envOverrides?.LC_ALL === 'C.UTF-8' ? utf8Command : escapeLikeCLocalePs(utf8Command);
+  mockRunCmdSync.mockImplementation(
+    (_cmd: string, args: readonly string[], options?: { envOverrides?: NodeJS.ProcessEnv }) => {
+      const field = psFieldOf(args);
+      if (field === 'pid=,state=,lstart=')
+        return { stdout: '4242 Ss   Mon Aug 10 20:00:00 2026\n', stderr: '', exitCode: 0 };
+      if (field === 'lstart=')
+        return { stdout: 'Mon Aug 10 20:00:00 2026\n', stderr: '', exitCode: 0 };
+      if (field === 'command=')
+        return { stdout: `${commandFor(options)}\n`, stderr: '', exitCode: 0 };
+      return { stdout: 'Ss\n', stderr: '', exitCode: 0 };
+    },
+  );
+  mockRunCmd.mockImplementation(
+    async (
+      _cmd: string,
+      args: readonly string[],
+      options?: { envOverrides?: NodeJS.ProcessEnv },
+    ) => {
+      const field = psFieldOf(args);
+      if (field === 'pid=,ppid=,command=')
+        return { stdout: `4242 1 ${commandFor(options)}\n`, stderr: '', exitCode: 0 };
+      if (field.includes('command='))
+        return { stdout: `4242 ${commandFor(options)}\n`, stderr: '', exitCode: 0 };
+      return { stdout: '4242 Ss   Mon Aug 10 20:00:00 2026\n', stderr: '', exitCode: 0 };
+    },
+  );
+
+  readHostProcessIdentityObservations([4242]);
+  await readHostProcessIdentityObservationsAsync([4242]);
+  assert.equal((await readProcessIdentityFacts(4242)).command, utf8Command);
+  assert.equal(readProcessStartTime(4242), posixToken(2026, 7, 10, 20, 0, 0));
+  assert.equal(readProcessCommand(4242), utf8Command);
+  isProcessZombie(4242);
+  assert.deepEqual(await listHostProcesses({ timeoutMs: 1_000 }), [
+    { pid: 4242, ppid: 1, command: utf8Command },
+  ]);
+
+  const calls = [...mockRunCmdSync.mock.calls, ...mockRunCmd.mock.calls];
+  assert.ok(calls.length > 0);
+  for (const call of calls) {
+    const field = psFieldOf(call[1] ?? []);
+    assert.deepEqual(
+      call[2]?.envOverrides,
+      { LC_ALL: 'C.UTF-8', TZ: 'UTC' },
+      `ps read (${field}) must pin LC_ALL=C.UTF-8 and TZ=UTC over the inherited env`,
+    );
+    assert.equal(call[2]?.env, undefined, 'the pin must be an override, not a whole env');
+  }
+});
+
+test.runIf(process.platform !== 'win32')(
+  'a C-form lstart read canonicalizes on the UTC clock whatever zone the reader process runs in',
+  () => {
+    mockRunCmdSync.mockImplementation((_cmd: string, args: readonly string[]) => ({
+      stdout:
+        String(args[3]) === 'lstart='
+          ? 'Mon Aug 10 20:00:00 2026\n'
+          : '4242 Ss   Mon Aug 10 20:00:00 2026\n',
+      stderr: '',
+      exitCode: 0,
+    }));
+    const baseline = readHostProcessIdentityObservations([4242]).get(4242)?.startTime;
+    assert.equal(baseline, posixToken(2026, 7, 10, 20, 0, 0));
+    const originalTz = process.env.TZ;
+    process.env.TZ = 'Pacific/Kiritimati';
+    try {
+      // The probe pins TZ=UTC for the ps child and the parser reads the fields as UTC, so the
+      // reader's own zone must not move the token.
+      assert.equal(readHostProcessIdentityObservations([4242]).get(4242)?.startTime, baseline);
+      assert.equal(readProcessStartTime(4242), baseline);
+    } finally {
+      if (originalTz === undefined) delete process.env.TZ;
+      else process.env.TZ = originalTz;
+    }
+  },
+);
+
+test('a start time ps renders in a form this build cannot parse is unknown evidence', async () => {
+  // A raw rendering has no source, so it must never reach a comparison as a token.
+  mockRunCmdSync.mockImplementation((_cmd: string, args: readonly string[]) => ({
+    stdout:
+      psFieldOf(args) === 'lstart='
+        ? 'mar. 17 nov. 19:42:27 2026\n'
+        : '4242 Ss   mar. 17 nov. 19:42:27 2026\n',
+    stderr: '',
+    exitCode: 0,
+  }));
+  psAnswersIdentity({ identity: '4242 Ss   17 nov. 2026\n', command: '4242 y\n' });
+
+  assert.equal(readProcessStartTime(4242), null);
+  assert.equal(readHostProcessIdentityObservations([4242]).has(4242), false);
+  assert.deepEqual(await readProcessIdentityFacts(4242), {
+    startTime: null,
+    command: 'y',
+    zombie: null,
+  });
+});
+
+test('only two start times in the same provenanced format prove different lifetimes', () => {
+  const cForm = 'Tue Nov 17 19:42:27 2026';
+  const french = 'mar. 17 nov. 19:42:27 2026'; // fr_FR rendering, with a clock
+  const frenchNoClock = '17 nov. 2026'; // locales that omit HH:mm:ss entirely
+  const norwegian = 'tir. 17. nov. 19:42:27 2026'; // nb_NO renders the clock with dots
+  // Raw historical renderings are unqualified: none proves a different lifetime, not even two
+  // raw C-form values one second apart.
+  assert.equal(processStartTimesDiffer(cForm, 'Tue Nov 17 19:42:28 2026'), false);
+  assert.equal(processStartTimesDiffer(french, cForm), false);
+  assert.equal(processStartTimesDiffer(cForm, frenchNoClock), false);
+  assert.equal(processStartTimesDiffer(french, norwegian), false);
+  assert.equal(processStartTimesDiffer(french, frenchNoClock), false);
+  // Two tokens in one provenanced format still prove a difference.
+  assert.equal(processStartTimesDiffer('posix:1763493000000', 'posix:1763493001000'), true);
+  assert.equal(processStartTimesDiffer('linux:boot:1', 'linux:boot:2'), true);
+  assert.equal(processStartTimesDiffer('202610081234567890129', '202701010000000000009'), true);
+  // Mixed formats and unreadable values prove nothing.
+  assert.equal(processStartTimesDiffer(cForm, 'posix:1763493000000'), false);
+  assert.equal(processStartTimesDiffer('posix:1763493000000', cForm), false);
+  assert.equal(processStartTimesDiffer(cForm, 'linux:boot:1'), false);
+  assert.equal(processStartTimesDiffer('posix:1763493000000', null), false);
+  assert.equal(processStartTimesDiffer('posix:1763493000000', 'posix:1763493000000'), false);
+});
+
+test.each([
+  'posix:corrupt',
+  'posix:',
+  'posix:1763493000500', // not a whole second
+  'posix:01763493000000',
+  'posix:-1763493000000',
+  'posix:1763493000000.0',
+  'posix:1.763493e12',
+  'posix:9007199254740993000', // not a safe integer
+  ' posix:1763493001000',
+])('a stored %s is not a POSIX start token and proves no different lifetime', (stored) => {
+  assert.equal(processStartTimesDiffer(stored, 'posix:1763493000000'), false);
+  assert.equal(processStartTimesDiffer('posix:1763493000000', stored), false);
+  assert.equal(processStartTimesDiffer(stored, 'posix:corrupt-too'), false);
 });

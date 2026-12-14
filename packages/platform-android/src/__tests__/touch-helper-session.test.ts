@@ -6,24 +6,32 @@
 // gesture/viewport calls against it to pin the session transport contract.
 
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
-import net from 'node:net';
-import { PassThrough } from 'node:stream';
+import fs from 'node:fs';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 import './test-utils/android-host-test-setup.ts';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { AppError } from '@agent-device/kernel/errors';
 import {
-  withAndroidAdbProvider,
-  type AndroidAdbProcess,
-  type AndroidAdbProvider,
-} from '../adb-executor.ts';
+  assertDispatchDisclosureDriversMatchRows,
+  DISPATCH_DISCLOSURE_TABLE_PATH,
+  dispatchDisclosureRowsOwnedBy,
+} from '@agent-device/test-kit';
+import { withAndroidAdbProvider } from '../adb-executor.ts';
 import { captureAndroidSnapshotWithHelperSession } from '../snapshot-helper-session.ts';
 import { resetAndroidSnapshotHelperSessions } from '../snapshot-helper-session-lifecycle.ts';
-import { getAndroidSnapshotHelperSessionDeviceKey } from '../snapshot-helper-retirement.ts';
+import {
+  getAndroidSnapshotHelperSessionDeviceKey,
+  isAndroidSnapshotHelperRuntimeOccupiedError,
+} from '../snapshot-helper-retirement.ts';
 import { lowerAndroidTouchPlan } from '../touch-plan-lowering.ts';
-import { executeAndroidTouchHelperPlan, readAndroidTouchHelperViewport } from '../touch-helper.ts';
-import { ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT } from './test-utils/android-snapshot-helper.ts';
+import {
+  executeAndroidTouchHelperPlan,
+  readAndroidTouchHelperViewportReading,
+} from '../touch-helper.ts';
+import {
+  ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT,
+  trustedInstalledSnapshotHelperResult,
+} from './test-utils/android-snapshot-helper.ts';
 import {
   ANDROID_TOUCH_HELPER_MANIFEST as manifest,
   androidTouchHelperResultRecord as resultRecord,
@@ -32,6 +40,12 @@ import {
   makeIsolatedDevice,
   outdatedVersionAdb,
 } from './touch-helper.fixtures.ts';
+import {
+  createFakeTouchHelperSessionProvider,
+  sessionHeaderResponse,
+  snapshotSessionResponse,
+  type TouchSessionCommandHandler,
+} from './touch-helper-session.fixtures.ts';
 
 vi.mock('../helper-package-install.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../helper-package-install.ts')>();
@@ -57,129 +71,21 @@ afterEach(async () => {
   await resetAndroidSnapshotHelperSessions();
 });
 
-class FakeAndroidProcess extends EventEmitter implements AndroidAdbProcess {
-  stdin = new PassThrough();
-  stdout = new PassThrough();
-  stderr = new PassThrough();
-  killed = false;
-  onKill: (() => void) | undefined;
-
-  kill(): boolean {
-    this.killed = true;
-    this.onKill?.();
-    return true;
-  }
-
-  emitExit(code: number | null, signal: NodeJS.Signals | null): void {
-    this.emit('exit', code, signal);
-    this.emit('close', code, signal);
-  }
-}
-
-type TouchSessionCommandHandler = (command: string, requestId: string) => string;
-
-function readSessionPort(args: string[]): number {
-  const index = args.indexOf('sessionPort');
-  assert.notEqual(index, -1);
-  return Number(args[index + 1]);
-}
-
-function sessionHeaderResponse(headers: Record<string, string>): string {
-  return `${Object.entries(headers)
-    .map(([key, value]) => `${key}=${value}`)
-    .join('\n')}\n\n`;
-}
-
-function snapshotSessionResponse(requestId: string): string {
-  const body = '<hierarchy><node text="touch-helper-session" /></hierarchy>';
-  const headers = {
-    agentDeviceProtocol: 'android-snapshot-helper-v1',
-    helperApiVersion: '1',
-    outputFormat: 'uiautomator-xml',
-    requestId,
-    ok: 'true',
-    byteLength: String(Buffer.byteLength(body, 'utf8')),
-  };
-  return `${Object.entries(headers)
-    .map(([key, value]) => `${key}=${value}`)
-    .join('\n')}\n\n${body}`;
-}
-
-function createFakeTouchHelperSessionProvider(
-  handleCommand: TouchSessionCommandHandler,
-  options: { stallCleanup?: boolean } = {},
-): AndroidAdbProvider {
-  return {
-    exec: async (args, execOptions) => {
-      const cleanupCommand =
-        (args[0] === 'forward' && args[1] === '--remove') ||
-        (args[0] === 'shell' && args[1] === 'am' && args[2] === 'force-stop');
-      const signal = execOptions?.signal;
-      if (options.stallCleanup && cleanupCommand && signal) {
-        return await new Promise<never>((_resolve, reject) => {
-          const onAbort = () => reject(signal.reason);
-          signal.addEventListener('abort', onAbort, { once: true });
-          if (signal.aborted) onAbort();
-        });
-      }
-      return { exitCode: 0, stdout: '', stderr: '' };
-    },
-    spawn: (args) => {
-      const port = readSessionPort(args);
-      const process = new FakeAndroidProcess();
-      const server = net.createServer((socket) => {
-        socket.once('data', (chunk) => {
-          const command = chunk.toString('utf8').trim();
-          const [, requestId = ''] = command.split(/\s+/, 2);
-          if (command.startsWith('quit')) {
-            socket.end(
-              sessionHeaderResponse({
-                agentDeviceProtocol: 'android-snapshot-helper-v1',
-                requestId,
-                ok: 'true',
-              }),
-            );
-            server.close(() => process.emitExit(0, null));
-            return;
-          }
-          socket.end(handleCommand(command, requestId));
-        });
-      });
-      server.listen(port, '127.0.0.1', () => {
-        process.stdout.write(
-          [
-            'INSTRUMENTATION_STATUS: agentDeviceProtocol=android-snapshot-helper-v1',
-            'INSTRUMENTATION_STATUS: sessionReady=true',
-            'INSTRUMENTATION_STATUS_CODE: 2',
-            '',
-          ].join('\n'),
-        );
-      });
-      process.onKill = () => {
-        server.close(() => process.emitExit(0, null));
-      };
-      return process;
-    },
-  };
-}
-
-test('touch helper does not run one-shot while snapshot retirement is unconfirmed', async () => {
+test('touch helper does not run one-shot while the device still runs the helper', async () => {
   const device = makeIsolatedDevice();
   const deviceKey = getAndroidSnapshotHelperSessionDeviceKey(device);
   const provider = createFakeTouchHelperSessionProvider(() => 'malformed snapshot response', {
-    stallCleanup: true,
+    runtimeRelease: 'occupied',
   });
 
-  await assert.rejects(
-    captureAndroidSnapshotWithHelperSession({
-      adb: provider.exec,
-      adbProvider: provider,
-      deviceKey,
-    }),
-    (error: unknown) =>
-      (error as { details?: { reason?: string } }).details?.reason ===
-      'android_snapshot_helper_retirement_unconfirmed',
-  );
+  // A malformed response retires the session; the device then answers that the helper process is
+  // still running, which is the only fact that may hold the next command.
+  const failed = await captureAndroidSnapshotWithHelperSession({
+    adb: provider.exec,
+    adbProvider: provider,
+    deviceKey,
+  });
+  assert.equal(failed, undefined);
 
   let oneShotCalled = false;
   await assert.rejects(
@@ -189,6 +95,9 @@ test('touch helper does not run one-shot while snapshot retirement is unconfirme
           if (args[0] === 'shell' && args[1] === 'am' && args[2] === 'force-stop') {
             return { exitCode: 1, stdout: '', stderr: 'runtime still busy' };
           }
+          if (args[0] === 'shell' && args[1] === 'pidof') {
+            return { exitCode: 0, stdout: '4211\n', stderr: '' };
+          }
           if (args.includes('instrument')) oneShotCalled = true;
           return { exitCode: 0, stdout: '', stderr: '' };
         }),
@@ -196,9 +105,7 @@ test('touch helper does not run one-shot while snapshot retirement is unconfirme
       { serial: device.id },
       async () => await executeAndroidTouchHelperPlan(device, lowerAndroidTouchPlan(flingPlan())),
     ),
-    (error: unknown) =>
-      (error as { details?: { reason?: string } }).details?.reason ===
-      'android_snapshot_helper_retirement_unconfirmed',
+    isAndroidSnapshotHelperRuntimeOccupiedError,
   );
 
   assert.equal(oneShotCalled, false);
@@ -239,7 +146,7 @@ test('a daemon-session viewport read starts the session so the gesture reuses it
     });
   });
 
-  const oneShotArgs: string[][] = [];
+  const oneShotArgs: (readonly string[])[] = [];
   const result = await withAndroidAdbProvider(
     {
       ...provider,
@@ -250,7 +157,7 @@ test('a daemon-session viewport read starts the session so the gesture reuses it
     },
     { serial: device.id },
     async () => {
-      const viewport = await readAndroidTouchHelperViewport(device, {
+      const viewport = await readAndroidTouchHelperViewportReading(device, {
         helperSessionScope: 'daemon-session',
       });
       const gesture = await executeAndroidTouchHelperPlan(
@@ -261,7 +168,7 @@ test('a daemon-session viewport read starts the session so the gesture reuses it
     },
   );
 
-  assert.deepEqual(result.viewport, { x: 0, y: 0, width: 400, height: 800 });
+  assert.deepEqual(result.viewport, { viewport: { x: 0, y: 0, width: 400, height: 800 } });
   assert.equal(result.gesture.helperTransport, 'persistent-session');
   assert.equal(viewportCommands, 1);
   assert.equal(gestureCommands, 1);
@@ -280,7 +187,7 @@ test('a command-scoped viewport read stays one-shot and starts no session', asyn
     });
   });
 
-  let oneShotArgs: string[] | undefined;
+  let oneShotArgs: readonly string[] | undefined;
   const viewport = await withAndroidAdbProvider(
     {
       ...provider,
@@ -297,10 +204,10 @@ test('a command-scoped viewport read stays one-shot and starts no session', asyn
       }),
     },
     { serial: device.id },
-    async () => await readAndroidTouchHelperViewport(device),
+    async () => await readAndroidTouchHelperViewportReading(device),
   );
 
-  assert.deepEqual(viewport, { x: 5, y: 6, width: 300, height: 400 });
+  assert.deepEqual(viewport, { viewport: { x: 5, y: 6, width: 300, height: 400 } });
   assert.ok(oneShotArgs?.includes('viewport'));
   assert.equal(sessionCommands, 0);
 });
@@ -400,7 +307,7 @@ test('an APK replacement stops the stale session and the gesture runs one-shot',
     });
   });
 
-  let oneShotArgs: string[] | undefined;
+  let oneShotArgs: readonly string[] | undefined;
   const result = await withAndroidAdbProvider(
     {
       // The install probe reports an outdated helper, so prepareAndroidTouchHelper replaces the
@@ -468,13 +375,8 @@ test('a provider artifact that mismatches the live session helper stops it and r
       // Artifact B is already current on the device, so no install happens: the session started
       // by artifact A must be invalidated by the helper-identity guard, not the install path.
       exec: async (args) => {
-        if (args.includes('--show-versioncode')) {
-          return {
-            exitCode: 0,
-            stdout: `package:${providerArtifact.manifest.packageName} versionCode:999999`,
-            stderr: '',
-          };
-        }
+        const installedHelper = trustedInstalledSnapshotHelperResult(args, providerArtifact);
+        if (installedHelper) return installedHelper;
         instrumentArgs = [...args];
         return {
           exitCode: 0,
@@ -539,13 +441,8 @@ test('a same-version artifact with a different sha stops the live session and ru
       // A is reported already current by versionCode, so no install occurs: only the sha in the
       // session helper identity can reveal that the live session runs B's binary.
       exec: async (args) => {
-        if (args.includes('--show-versioncode')) {
-          return {
-            exitCode: 0,
-            stdout: `package:${artifactA.manifest.packageName} versionCode:999999`,
-            stderr: '',
-          };
-        }
+        const installedHelper = trustedInstalledSnapshotHelperResult(args, artifactA);
+        if (installedHelper) return installedHelper;
         instrumentArgs = [...args];
         return {
           exitCode: 0,
@@ -657,7 +554,7 @@ test('viewport falls back to one-shot instrumentation after a session error', as
     });
   });
 
-  let oneShotArgs: string[] | undefined;
+  let oneShotArgs: readonly string[] | undefined;
   const viewportResult = await withAndroidAdbProvider(
     {
       exec: currentVersionAdb(async (args) => {
@@ -673,10 +570,10 @@ test('viewport falls back to one-shot instrumentation after a session error', as
       }),
     },
     { serial: device.id },
-    async () => await readAndroidTouchHelperViewport(device),
+    async () => await readAndroidTouchHelperViewportReading(device),
   );
 
-  assert.deepEqual(viewportResult, { x: 5, y: 6, width: 300, height: 400 });
+  assert.deepEqual(viewportResult, { viewport: { x: 5, y: 6, width: 300, height: 400 } });
   assert.ok(oneShotArgs?.includes('viewport'));
   assert.equal(await session.isSessionAlive(), false);
 });
@@ -700,7 +597,7 @@ test('a structured ok=false viewport response stops the session before the one-s
     });
   });
 
-  let oneShotArgs: string[] | undefined;
+  let oneShotArgs: readonly string[] | undefined;
   const viewportResult = await withAndroidAdbProvider(
     {
       exec: currentVersionAdb(async (args) => {
@@ -719,9 +616,219 @@ test('a structured ok=false viewport response stops the session before the one-s
       }),
     },
     { serial: device.id },
-    async () => await readAndroidTouchHelperViewport(device),
+    async () => await readAndroidTouchHelperViewportReading(device),
   );
 
-  assert.deepEqual(viewportResult, { x: 5, y: 6, width: 300, height: 400 });
+  assert.deepEqual(viewportResult, { viewport: { x: 5, y: 6, width: 300, height: 400 } });
   assert.ok(oneShotArgs?.includes('viewport'));
+});
+
+// contracts/fixtures/dispatch-disclosure.json, persistent-session gesture rows.
+
+async function sessionGestureFailure(answerGesture: (requestId: string) => string): Promise<void> {
+  const device = makeIsolatedDevice();
+  await startFakeTouchHelperSession(device, (command, requestId) =>
+    command.startsWith('gesture')
+      ? answerGesture(requestId)
+      : sessionHeaderResponse({
+          agentDeviceProtocol: 'android-snapshot-helper-v1',
+          requestId,
+          ok: 'true',
+        }),
+  );
+  await withAndroidAdbProvider(
+    { exec: currentVersionAdb(async () => ({ exitCode: 0, stdout: '', stderr: '' })) },
+    { serial: device.id },
+    async () => await executeAndroidTouchHelperPlan(device, lowerAndroidTouchPlan(flingPlan())),
+  );
+}
+
+const SESSION_DISPATCH_DRIVERS: Record<string, () => Promise<void>> = {
+  'android-helper.gesture-session.reported-failure': () =>
+    sessionGestureFailure((requestId) =>
+      sessionHeaderResponse({
+        agentDeviceProtocol: 'android-snapshot-helper-v1',
+        requestId,
+        ok: 'false',
+        errorType: 'java.lang.IllegalStateException',
+        message: 'injectInputEvent returned false',
+      }),
+    ),
+  'android-helper.gesture-session.transport-failure': () =>
+    sessionGestureFailure(() => 'not a session response'),
+};
+
+const SESSION_DISPATCH_ROWS = dispatchDisclosureRowsOwnedBy(
+  import.meta.url,
+  fs.readFileSync(DISPATCH_DISCLOSURE_TABLE_PATH, 'utf8'),
+);
+
+test('every persistent-session gesture dispatch-disclosure row has exactly one driver', () => {
+  assertDispatchDisclosureDriversMatchRows(
+    SESSION_DISPATCH_ROWS,
+    Object.keys(SESSION_DISPATCH_DRIVERS),
+  );
+});
+
+for (const row of SESSION_DISPATCH_ROWS) {
+  test(`${row.id}: ${row.trigger} → dispatched ${row.dispatched}`, async () => {
+    const drive = SESSION_DISPATCH_DRIVERS[row.id];
+    assert.ok(drive, `no driver for ${row.id}`);
+    await assert.rejects(drive(), (error: unknown) => {
+      assert.ok(error instanceof AppError);
+      assert.equal(error.details?.dispatched, row.dispatched);
+      return true;
+    });
+  });
+}
+
+test('input actions reuse the live automation socket without adb input calls', async () => {
+  const { pressAndroid, backAndroid, pressAndroidEnter } = await import('../input-actions.ts');
+  const device = makeIsolatedDevice();
+  const inputs: unknown[] = [];
+  const provider = createFakeTouchHelperSessionProvider((command, requestId) => {
+    if (command.startsWith('snapshot')) return snapshotSessionResponse(requestId);
+    if (command.startsWith('input')) {
+      inputs.push(JSON.parse(Buffer.from(command.split(' ')[2]!, 'base64').toString('utf8')));
+    }
+    return sessionHeaderResponse({
+      agentDeviceProtocol: 'android-snapshot-helper-v1',
+      requestId,
+      ok: 'true',
+    });
+  });
+  const adbCalls: (readonly string[])[] = [];
+  await withAndroidAdbProvider(
+    {
+      ...provider,
+      exec: currentVersionAdb(async (args) => {
+        adbCalls.push(args);
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }),
+    },
+    { serial: device.id },
+    async () => {
+      await captureAndroidSnapshotWithHelperSession({
+        adb: provider.exec,
+        adbProvider: provider,
+        deviceKey: getAndroidSnapshotHelperSessionDeviceKey(device),
+        packageName: manifest.packageName,
+        instrumentationRunner: manifest.instrumentationRunner,
+      });
+      await pressAndroid(device, 12, 34);
+      await backAndroid(device);
+      await pressAndroidEnter(device);
+    },
+  );
+  // Outside a request deadline, each command gets the host's input cap less its answer margin.
+  assert.deepEqual(inputs, [
+    { kind: 'tap', x: 12, y: 34, budgetMs: 40_000 },
+    { kind: 'key', keyCode: 4, budgetMs: 40_000 },
+    { kind: 'key', keyCode: 66, budgetMs: 40_000 },
+  ]);
+  assert.equal(
+    adbCalls.some((args) => args.includes('input')),
+    false,
+  );
+});
+
+test('a failed helper input is not resent through adb', async () => {
+  const { pressAndroid } = await import('../input-actions.ts');
+  const device = makeIsolatedDevice();
+  let inputCalls = 0;
+  const provider = createFakeTouchHelperSessionProvider((command, requestId) => {
+    if (command.startsWith('snapshot')) return snapshotSessionResponse(requestId);
+    inputCalls++;
+    return sessionHeaderResponse({
+      agentDeviceProtocol: 'android-snapshot-helper-v1',
+      requestId,
+      ok: 'false',
+      errorType: 'java.lang.IllegalStateException',
+      message: 'Input dispatch failed',
+    });
+  });
+  const adbCalls: (readonly string[])[] = [];
+  await withAndroidAdbProvider(
+    {
+      ...provider,
+      exec: currentVersionAdb(async (args) => {
+        adbCalls.push(args);
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }),
+    },
+    { serial: device.id },
+    async () => {
+      await captureAndroidSnapshotWithHelperSession({
+        adb: provider.exec,
+        adbProvider: provider,
+        deviceKey: getAndroidSnapshotHelperSessionDeviceKey(device),
+        packageName: manifest.packageName,
+        instrumentationRunner: manifest.instrumentationRunner,
+      });
+      await assert.rejects(
+        pressAndroid(device, 12, 34),
+        (error: AppError) => error.details?.dispatched === 'unknown',
+      );
+    },
+  );
+  assert.equal(inputCalls, 1);
+  assert.equal(
+    adbCalls.some((args) => args.includes('input')),
+    false,
+  );
+});
+
+test('fresh helper focus answers app guards while system windows retain ANR diagnostics', async () => {
+  const { createAndroidObservationAdapter } = await import('../observation.ts');
+  const device = makeIsolatedDevice();
+  let systemWindow = false;
+  const provider = createFakeTouchHelperSessionProvider((command, requestId) => {
+    if (command.startsWith('snapshot')) return snapshotSessionResponse(requestId);
+    return sessionHeaderResponse({
+      agentDeviceProtocol: 'android-snapshot-helper-v1',
+      requestId,
+      ok: 'true',
+      focusedPackage: systemWindow ? 'android' : 'com.example.app',
+      windowType: systemWindow ? '3' : '1',
+    });
+  });
+  const runAdb = vi.fn(async (_device: unknown, args: readonly string[]) => ({
+    exitCode: 0,
+    stderr: '',
+    stdout: args.includes('processes')
+      ? '  *APP* UID 10146 ProcessRecord{9b0c5a1 4563:com.example.app/u0a146}\n    packageList={com.example.app}'
+      : 'mCurrentFocus=Window{1 u0 Application Not Responding: com.example.app}',
+  }));
+  const observer = createAndroidObservationAdapter({
+    runAdb,
+    readSnapshotNodes: async () => [],
+    openApp: async () => {},
+  });
+  await withAndroidAdbProvider(
+    { ...provider, exec: currentVersionAdb(async () => ({ exitCode: 0, stdout: '', stderr: '' })) },
+    { serial: device.id },
+    async () => {
+      await captureAndroidSnapshotWithHelperSession({
+        adb: provider.exec,
+        adbProvider: provider,
+        deviceKey: getAndroidSnapshotHelperSessionDeviceKey(device),
+        packageName: manifest.packageName,
+        instrumentationRunner: manifest.instrumentationRunner,
+      });
+      assert.deepEqual(await observer.readBlockingDialog(device), {
+        status: 'clear',
+        focusedPackage: 'com.example.app',
+      });
+      assert.equal(
+        await observer.readAppFocus(device, 'com.example.app', { requireNoBlockingDialog: true }),
+        true,
+      );
+      assert.equal(runAdb.mock.calls.length, 0);
+      systemWindow = true;
+      const blocked = await observer.readBlockingDialog(device);
+      assert.equal(blocked.status, 'dialog');
+      if (blocked.status === 'dialog') assert.equal(blocked.focus.package, 'com.example.app');
+      assert.equal(runAdb.mock.calls.length, 2);
+    },
+  );
 });

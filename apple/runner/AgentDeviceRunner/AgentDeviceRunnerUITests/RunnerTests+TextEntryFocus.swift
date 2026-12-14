@@ -1,20 +1,27 @@
 import XCTest
 
-// Text-entry target acquisition: choosing the element a `type`/`fill` will address and getting
-// focus onto it — the one-shot tap witness, the post-tap stabilization, and the two
-// `focusTextInputForTextEntry` entry points the command layer calls. Whether that target is ready
-// is RunnerTests+TextEntryReadiness.swift's question, and this file asks it rather than answering
-// it.
+/// The focus step tapped, but no input under the point was shown to take focus from that tap, so
+/// nothing was typed.
+struct TextEntryFocusNotConfirmed: Error {}
+
 extension RunnerTests {
+  /// Books the tap as the address for the next bare `type`. `element` is a text input the caller
+  /// classified BEFORE dispatching, or nil when the tap hit nothing worth typing into; that is the whole
+  /// contract, and this function must not re-check it. A tap holds a handle bound to the query that
+  /// resolved the element, so asking the handle re-runs that query, and an element that stopped answering
+  /// it — a Flutter password field once focus makes its accessibility attributes disagree — makes XCTest
+  /// record a failure. That failure ends the runner session for a tap the dispatch had already landed
+  /// (#3060), and ADR 0005 already keeps a tap's outcome independent of this bookkeeping.
+  @MainActor
   func rememberTextEntryTap(_ element: XCUIElement?) {
-    guard let element, isTextEntryElement(element) else {
+    guard let element else {
       clearRememberedTextEntryTap()
       return
     }
     textEntryTapWitness = TextEntryTapWitness(
       element: element,
-      bundleId: currentBundleId,
-      processIdentifier: currentAppProcessIdentifier
+      bundleId: mainOwned.bundleId,
+      processIdentifier: mainOwned.processIdentifier
     )
   }
 
@@ -22,7 +29,8 @@ extension RunnerTests {
     textEntryTapWitness = nil
   }
 
-  private func rememberedTextEntryTarget() -> TextEntryTarget? {
+  @MainActor
+  private func rememberedTextEntryTarget(contentTranslation: TextEntryContentTranslation) -> TextEntryTarget? {
     guard let witness = textEntryTapWitness else {
       return nil
     }
@@ -30,8 +38,8 @@ extension RunnerTests {
     // the element so a failed or interrupted type cannot reuse stale focus evidence.
     clearRememberedTextEntryTap()
     guard witness.matches(
-      bundleId: currentBundleId,
-      processIdentifier: currentAppProcessIdentifier
+      bundleId: mainOwned.bundleId,
+      processIdentifier: mainOwned.processIdentifier
     ) else {
       return nil
     }
@@ -50,6 +58,7 @@ extension RunnerTests {
       element: element,
       refreshPoint: nil,
       prefersFocusedElement: false,
+      contentTranslation: contentTranslation,
       fromTapWitness: true
     )
   }
@@ -57,150 +66,305 @@ extension RunnerTests {
   func stabilizeTextInputBeforeTyping(
     app: XCUIApplication,
     target: XCUIElement?,
+    contentTranslation: TextEntryContentTranslation,
     keyboardVisibleBeforeTap: Bool? = nil
   ) -> TextEntryStabilization {
 #if os(tvOS)
-    return TextEntryStabilization(element: target, focusConfirmed: true)
+    return TextEntryStabilization(element: target, evidence: .focusEngine, polls: 0)
 #else
-    let latest = target
     let keyboardVisibleAtEntry = keyboardVisibleBeforeTap ?? isKeyboardVisible(app: app)
     let deadline = Date().addingTimeInterval(TextEntryTiming.focusTimeout)
+    var polls = 0
     while Date() < deadline {
+      polls += 1
       if let focused = focusedTextInput(app: app) {
-        return TextEntryStabilization(element: focused, focusConfirmed: true)
+        return TextEntryStabilization(element: focused, evidence: .focusedInput, polls: polls)
       }
-      // focusedTextInput is intentionally nil on iOS; treat the keyboard transitioning to
-      // visible after our tap as the focus-moved signal. Don't fast-path when it was already up.
+#if os(iOS)
+      // The tapped input's own read comes before the keyboard. While a software keyboard is
+      // presented, the keyboard query blocks and then finds none. An input that reports keyboard
+      // focus is stronger evidence than the keyboard's arrival, which shows only that some input
+      // took focus.
+      let read = target.flatMap { ResolvedTextEntryInput(reading: $0, contentTranslation: contentTranslation) }
+      if let read, let snapshot = read.snapshot, snapshotHasKeyboardFocus(snapshot) {
+        return TextEntryStabilization(element: read.element, evidence: .inputReportsKeyboardFocus(read), polls: polls)
+      }
+#endif
+      // focusedTextInput is intentionally nil on iOS; the keyboard transitioning to visible after
+      // our tap is also a focus-moved signal. Don't fast-path when it was already up.
       if keyboardBecameVisible(app: app, wasVisibleAtEntry: keyboardVisibleAtEntry) {
-        return TextEntryStabilization(element: latest, focusConfirmed: true)
+        return TextEntryStabilization(element: target, evidence: .keyboardAppeared, polls: polls)
       }
+#if os(iOS)
+      // The read came before the keyboard query, so it is not handed on as the post-focus read.
+      if let read, keyboardFocusConfirmed(app: app, read: read) {
+        return TextEntryStabilization(element: target, evidence: .focusQueryMatchesInput, polls: polls)
+      }
+#endif
       sleepFor(TextEntryTiming.pollInterval)
     }
-    return TextEntryStabilization(element: latest, focusConfirmed: false)
+    return TextEntryStabilization(element: target, evidence: nil, polls: polls)
 #endif
   }
 
-  func focusTextInputForTextEntry(app: XCUIApplication, x: Double?, y: Double?) -> TextEntryTarget {
+  @MainActor
+  func focusTextInputForTextEntry(
+    app: XCUIApplication,
+    x: Double?,
+    y: Double?,
+    reusingFocusedInput: Bool = false,
+    tapContext: SynthesizedCoordinateContext? = nil
+  ) throws -> TextEntryTarget {
+    let contentTranslation = liveContentTranslation(app: app, reusing: tapContext)
     guard let x, let y else {
       let softwareKeyboardVisible = isKeyboardVisible(app: app)
-      if !softwareKeyboardVisible, let rememberedTarget = rememberedTextEntryTarget() {
+      if !softwareKeyboardVisible, let rememberedTarget = rememberedTextEntryTarget(contentTranslation: contentTranslation) {
         return rememberedTarget
       }
-      // Bare `type` targets the current first responder. On iOS we intentionally do not trust
-      // `hasKeyboardFocus`, but an already-visible software keyboard is sufficient evidence that
-      // app.typeText has a receiver; waiting the full readiness timeout cannot prove a stronger
-      // target because there is no selector/coordinate focus move to validate.
+      // Bare `type` targets the current first responder. On iOS we intentionally do not let the
+      // app-wide `hasKeyboardFocus` query pick it, but an already-visible software keyboard is
+      // sufficient evidence that app.typeText has a receiver; waiting the full readiness timeout
+      // cannot prove a stronger target because there is no selector/coordinate focus move to validate.
       if softwareKeyboardVisible {
         return TextEntryTarget(
           element: focusedTextInput(app: app),
           refreshPoint: nil,
-          prefersFocusedElement: true
+          prefersFocusedElement: true,
+          contentTranslation: contentTranslation
         )
       }
-      let focused = waitForTextEntryReadiness(
+      let focused = try waitForTextEntryReadiness(
         app: app,
         target: TextEntryTarget(
           element: focusedTextInput(app: app),
           refreshPoint: nil,
-          prefersFocusedElement: true
+          prefersFocusedElement: true,
+          contentTranslation: contentTranslation
         )
       )
-      return TextEntryTarget(element: focused, refreshPoint: nil, prefersFocusedElement: true)
+      return TextEntryTarget(element: focused, refreshPoint: nil, prefersFocusedElement: true, contentTranslation: contentTranslation)
     }
 
-    let keyboardVisibleBeforeTap = isKeyboardVisible(app: app)
-    let target = textInputAt(app: app, x: x, y: y)
+    let candidates = try textInputCandidatesAt(app: app, point: CGPoint(x: x, y: y), contentTranslation: contentTranslation)
+    let input = candidates.first
     let requestedPoint = CGPoint(x: x, y: y)
-    if let target {
-      let frame = target.frame
-      if !frame.isEmpty {
-        _ = tapAt(app: app, x: frame.midX, y: frame.midY)
-      } else {
-        _ = tapAt(app: app, x: x, y: y)
-      }
-    } else {
-      _ = tapAt(app: app, x: x, y: y)
+#if os(iOS)
+    // Focus the inputs already hold is not reused here: only a tap at the caller's point shows which
+    // of them that point reaches.
+    if candidates.count > 1 {
+      _ = try tapAt(app: app, x: x, y: y, context: tapContext)
+      let reached = try textInputTheTapReached(candidates: candidates, contentTranslation: contentTranslation)
+      return TextEntryTarget(
+        element: reached.read.element,
+        refreshPoint: textEntryRefreshPoint(frame: reached.read.frameOnScreen, fallbackTo: requestedPoint),
+        prefersFocusedElement: false,
+        contentTranslation: contentTranslation,
+        boundIdentity: reached.input.identity,
+        postFocusRead: reached.read
+      )
     }
+    if reusingFocusedInput, let input, let identity = input.identity, identity.isDistinguishable,
+       let snapshot = input.snapshot, let heldFocus = keyboardFocus(of: snapshot) {
+      if heldFocus {
+        NSLog("%@current-input-reports-keyboard-focus polls=0", TextEntryFocusEvidence.logMarker)
+        return TextEntryTarget(
+          element: input.element,
+          refreshPoint: textEntryRefreshPoint(frame: input.frameOnScreen, fallbackTo: requestedPoint),
+          prefersFocusedElement: false,
+          contentTranslation: contentTranslation,
+          reusesCurrentFocus: true,
+          boundIdentity: identity,
+          postFocusRead: input
+        )
+      }
+#if targetEnvironment(simulator)
+      if let tapContext, tapContext.resolvedWindow != nil, case .text = textValueRead(for: snapshot),
+         let frame = input.frameOnScreen, frame.contains(requestedPoint) {
+        let read = try focusSimulatorFill(
+          app: app, input: TextInputAtPoint(element: input.element, identity: identity),
+          frame: frame, context: tapContext, contentTranslation: contentTranslation
+        )
+        return focusedTextEntryTarget(
+          read.element, read: read, requestedPoint: requestedPoint, contentTranslation: contentTranslation,
+          boundIdentity: identity
+        )
+      }
+#endif
+    }
+#endif
+    let keyboardVisibleBeforeTap = isKeyboardVisible(app: app)
+    let target = input?.element
+    // `tapAt` takes a screen point: with no screen box, tap the caller's own point (#3899, #3060).
+    let tapPoint = input?.frameOnScreen.flatMap { $0.isEmpty ? nil : CGPoint(x: $0.midX, y: $0.midY) } ?? requestedPoint
+    _ = try tapAt(app: app, x: tapPoint.x, y: tapPoint.y, context: tapContext)
     // A visible keyboard is not enough evidence for app.typeText, because focus may still
     // belong to a previous field. With a concrete target we type through XCUIElement.typeText,
     // so after tapping it the iOS readiness timeout cannot prove anything stronger.
     if keyboardVisibleBeforeTap, let target {
-      return TextEntryTarget(
-        element: target,
-        refreshPoint: textEntryRefreshPoint(for: target) ?? requestedPoint,
-        prefersFocusedElement: false
-      )
+      return focusedTextEntryTarget(target, requestedPoint: requestedPoint, contentTranslation: contentTranslation)
     }
     let stabilized = stabilizeTextInputBeforeTyping(
       app: app,
       target: target,
+      contentTranslation: contentTranslation,
       keyboardVisibleBeforeTap: keyboardVisibleBeforeTap
     )
+    NSLog(
+      "%@%@ polls=%d",
+      TextEntryFocusEvidence.logMarker,
+      stabilized.evidence?.name ?? "none",
+      stabilized.polls
+    )
+    if case .inputReportsKeyboardFocus(let read) = stabilized.evidence {
+      return focusedTextEntryTarget(read.element, read: read, requestedPoint: requestedPoint, contentTranslation: contentTranslation)
+    }
     let readyTarget = TextEntryTarget(
       element: stabilized.element ?? target,
       refreshPoint: requestedPoint,
-      prefersFocusedElement: false
+      prefersFocusedElement: false,
+      contentTranslation: contentTranslation
     )
-    let concreteTargetReady = keyboardVisibleBeforeTap && readyTarget.element != nil
-    let element = stabilized.focusConfirmed || concreteTargetReady
-      ? (stabilized.element ?? target)
-      : (waitForTextEntryReadiness(app: app, target: readyTarget) ?? stabilized.element ?? target)
+    let element = stabilized.focusConfirmed
+      ? readyTarget.element
+      : (try waitForTextEntryReadiness(app: app, target: readyTarget) ?? readyTarget.element)
+    return focusedTextEntryTarget(element, requestedPoint: requestedPoint, contentTranslation: contentTranslation)
+  }
+
+#if os(iOS) && targetEnvironment(simulator)
+  @MainActor
+  private func focusSimulatorFill(
+    app: XCUIApplication,
+    input: TextInputAtPoint,
+    frame: CGRect,
+    context: SynthesizedCoordinateContext,
+    contentTranslation: TextEntryContentTranslation
+  ) throws -> ResolvedTextEntryInput {
+    guard !hasAbandonedMainThreadWork() else { throw TextEntryFocusNotConfirmed() }
+    let tapDeadline = Date().addingTimeInterval(TextEntryTiming.readinessTimeout)
+    let outcome = try synthesizedTapAt(app: app, x: frame.midX, y: frame.midY, context: context, deadline: tapDeadline)
+    guard let outcome else { throw TextEntryFocusNotConfirmed() }
+    if let refusal = outcome.refusalText {
+      throw RunnerUnsupportedOperationRefusal(kind: .coordinate, message: refusal.message, hint: refusal.hint)
+    }
+    // The field can take focus only once the contact is down, so the confirmation window opens after
+    // the contact returns, as it does in `textInputTheTapReached`. A read that started inside the
+    // window and shows focus confirms it, even when it returns after the window closes.
+    let deadline = Date().addingTimeInterval(TextEntryTiming.readinessTimeout)
+    var polls = 0
+    repeat {
+      guard !hasAbandonedMainThreadWork() else { break }
+      polls += 1
+      if let read = textInputIfStillResolves(input, contentTranslation: contentTranslation),
+         let snapshot = read.snapshot, snapshotHasKeyboardFocus(snapshot) {
+        guard !hasAbandonedMainThreadWork() else { break }
+        NSLog("%@%@ polls=%d", TextEntryFocusEvidence.logMarker, TextEntryFocusEvidence.inputReportsKeyboardFocusName, polls)
+        return read
+      }
+      sleepFor(TextEntryTiming.pollInterval)
+    } while Date() < deadline
+    NSLog("%@none polls=%d", TextEntryFocusEvidence.logMarker, polls)
+    throw TextEntryFocusNotConfirmed()
+  }
+#endif
+
+#if os(iOS)
+  /// The one of `candidates`, the inputs found under the caller's point before a tap there, that the
+  /// tap reached, read again through its own handle with its identity unchanged. A sheet or popover
+  /// leaves the inputs it covers in the tree, and neither size nor `isHittable`, which tests an
+  /// input's own hit point, names the input on top at the caller's point. An input that takes
+  /// keyboard focus after the tap is the one it reached, even when that focus lands some polls
+  /// later. An input that already held focus keeps it whatever the tap hit, so it counts only when no
+  /// candidate took focus by the deadline, and only as the one candidate uncovered then. Without
+  /// either, this throws before any clear or typing is dispatched.
+  func textInputTheTapReached(
+    candidates: [ResolvedTextEntryInput],
+    contentTranslation: TextEntryContentTranslation
+  ) throws -> (input: TextInputAtPoint, read: ResolvedTextEntryInput) {
+    let heldFocusBeforeTap = candidates.map { candidate in
+      candidate.snapshot.map { snapshotHasKeyboardFocus($0) } == true
+    }
+    var stillHeld: (index: Int, input: TextInputAtPoint, read: ResolvedTextEntryInput)?
+    let deadline = Date().addingTimeInterval(TextEntryTiming.readinessTimeout)
+    var polls = 0
+    repeat {
+      polls += 1
+      stillHeld = nil
+      for (index, candidate) in candidates.enumerated() {
+        guard let identity = candidate.identity else { continue }
+        let input = TextInputAtPoint(element: candidate.element, identity: identity)
+        guard let read = textInputIfStillResolves(input, contentTranslation: contentTranslation),
+              let snapshot = read.snapshot, snapshotHasKeyboardFocus(snapshot) else { continue }
+        guard !heldFocusBeforeTap[index] else {
+          stillHeld = (index, input, read)
+          continue
+        }
+        NSLog("%@%@ polls=%d overlapping=1", TextEntryFocusEvidence.logMarker, TextEntryFocusEvidence.inputReportsKeyboardFocusName, polls)
+        return (input, read)
+      }
+      sleepFor(TextEntryTiming.pollInterval)
+    } while Date() < deadline
+    if let stillHeld {
+      let uncovered = candidates.map { isUncoveredTextInput($0) }
+      if uncovered[stillHeld.index], uncovered.filter({ $0 }).count == 1 {
+        NSLog("%@%@ polls=%d overlapping=1 held=1", TextEntryFocusEvidence.logMarker, TextEntryFocusEvidence.inputReportsKeyboardFocusName, polls)
+        return (stillHeld.input, stillHeld.read)
+      }
+    }
+    NSLog("%@none polls=%d overlapping=1", TextEntryFocusEvidence.logMarker, polls)
+    throw TextEntryFocusNotConfirmed()
+  }
+#endif
+
+  /// The target the focus step hands to text entry, with the read its refresh point came from.
+  private func focusedTextEntryTarget(
+    _ element: XCUIElement?,
+    requestedPoint: CGPoint,
+    contentTranslation: TextEntryContentTranslation
+  ) -> TextEntryTarget {
+    guard let element else {
+      return TextEntryTarget(element: nil, refreshPoint: requestedPoint, prefersFocusedElement: false, contentTranslation: contentTranslation)
+    }
+    let read = ResolvedTextEntryInput(reading: element, contentTranslation: contentTranslation)
+    return focusedTextEntryTarget(element, read: read, requestedPoint: requestedPoint, contentTranslation: contentTranslation)
+  }
+
+  /// `read` is `element` read after the focus tap, or nil when the read found no element.
+  private func focusedTextEntryTarget(
+    _ element: XCUIElement,
+    read: ResolvedTextEntryInput?,
+    requestedPoint: CGPoint,
+    contentTranslation: TextEntryContentTranslation,
+    boundIdentity: TextEntryInputIdentity? = nil
+  ) -> TextEntryTarget {
     return TextEntryTarget(
       element: element,
-      refreshPoint: textEntryRefreshPoint(for: element) ?? requestedPoint,
-      prefersFocusedElement: false
+      refreshPoint: textEntryRefreshPoint(frame: read?.frameOnScreen, fallbackTo: requestedPoint),
+      prefersFocusedElement: false,
+      contentTranslation: contentTranslation,
+      boundIdentity: boundIdentity,
+      postFocusRead: read?.snapshot == nil ? nil : read
     )
   }
 
-  func focusTextInputForTextEntry(app: XCUIApplication, element: XCUIElement) -> TextEntryTarget {
-    let point = textEntryRefreshPoint(for: element)
-    let keyboardVisibleBeforeTap = isKeyboardVisible(app: app)
-    if let point {
-      _ = tapAt(app: app, x: point.x, y: point.y)
-    }
-    // See the coordinate-target path above: direct element typing keeps this scoped to the
-    // tapped target, while the first-character warmup and final verify still catch dropped input.
-    if keyboardVisibleBeforeTap {
-      return TextEntryTarget(
-        element: element,
-        refreshPoint: textEntryRefreshPoint(for: element) ?? point,
-        prefersFocusedElement: false
-      )
-    }
-    let stabilized = stabilizeTextInputBeforeTyping(
-      app: app,
-      target: element,
-      keyboardVisibleBeforeTap: keyboardVisibleBeforeTap
-    )
-    let readyTarget = TextEntryTarget(
-      element: stabilized.element ?? element,
-      refreshPoint: point,
-      prefersFocusedElement: false
-    )
-    let resolved = stabilized.focusConfirmed
-      ? (stabilized.element ?? element)
-      : (waitForTextEntryReadiness(app: app, target: readyTarget) ?? stabilized.element ?? element)
-    return TextEntryTarget(
-      element: resolved,
-      refreshPoint: textEntryRefreshPoint(for: resolved) ?? point,
-      prefersFocusedElement: false
-    )
-  }
-
-  private func textEntryRefreshPoint(for element: XCUIElement?) -> CGPoint? {
-    guard let element else {
+  /// The field's current center for a refresh point that survives a focus move, or `requestedPoint`
+  /// when the field reads with an empty frame. Read through a snapshot, not
+  /// `element.frame`: this runs after the focus tap, and a field that stopped answering its
+  /// resolving query on focus (#3060) turns that read into a recorded failure which ends the runner
+  /// session for a focus the dispatch had already landed. When the read could not answer at all,
+  /// the target gets NO refresh point rather than the pre-focus one: this route's first resolve is
+  /// not yet bound to an identity, and a field that went unqueryable on focus may have moved the
+  /// layout so the old point names a different input, so fail closed with a typed reason instead of
+  /// typing into that other field.
+  private func textEntryRefreshPoint(
+    frame: CGRect?,
+    fallbackTo requestedPoint: CGPoint
+  ) -> CGPoint? {
+    guard let frame else {
       return nil
     }
-    let frame = element.frame
     guard !frame.isEmpty else {
-      return nil
+      return requestedPoint
     }
     return CGPoint(x: frame.midX, y: frame.midY)
   }
-
-  /// A focus-moved signal for iOS text entry, where `focusedTextInput` is intentionally nil.
-  /// The software keyboard TRANSITIONING from hidden (at entry) to visible means the field we
-  /// just tapped gained first-responder. If the keyboard was ALREADY up (e.g. back-to-back
-  /// fills into different fields), its visibility is not evidence focus moved to the new field,
-  /// so callers must keep waiting rather than typing into the previously-focused field.
 }

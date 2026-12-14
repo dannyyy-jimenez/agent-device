@@ -1,18 +1,22 @@
 import type { DeviceInfo } from '@agent-device/kernel/device';
-import { normalizeError } from '@agent-device/kernel/errors';
+import { asAppError, normalizeError } from '@agent-device/kernel/errors';
 import { waitForStartupRecoveryFence } from '@agent-device/contracts/startup-recovery-fence';
 import { emitAndroidAdbDiagnostic, requireAndroidAdbHost } from './adb-host.ts';
 import { resolveAndroidAdbExecutor, resolveAndroidAdbProvider } from './adb-provider-scope.ts';
+import { runAdbShell } from './adb-executor.ts';
 import {
   ensureAndroidImeHelper,
   getAndroidImeHelperDeviceKey,
   selectAndroidImeHelperArtifact,
 } from './ime-helper.ts';
 import {
+  clearPersistedRebindDisplacement,
   readAndroidDefaultInputMethod,
-  readPersistedPreviousIme,
+  readAndroidDefaultInputMethodSetting,
+  readAndroidTestImeDeviceRecord,
   restorePriorPersistedIme,
   writePersistedPreviousIme,
+  type AndroidTestImeDeviceRecord,
 } from './ime-settings-record.ts';
 import { activeTestImeDevices, withAndroidTestImeRecoveryLock } from './ime-state.ts';
 
@@ -29,6 +33,11 @@ export type AndroidTestImeActivationResult =
        */
       outcome: 'helper-unavailable';
       reason: string;
+      /**
+       * What to do about it, when the failure carried curated advice (e.g. an install timeout that
+       * names an OEM install-confirmation dialog). The caller logs it beside `reason`.
+       */
+      hint?: string;
     }>
   | Readonly<{
       outcome: 'settled';
@@ -54,6 +63,19 @@ export async function activateAndroidTestIme(
   );
 }
 
+class PreInstallImeReadError extends Error {}
+
+function androidTestImeUnavailableOutcome(error: unknown): AndroidTestImeActivationResult {
+  // `normalizeError` always resolves a hint, defaulting per code, so the curated one is read off
+  // the error itself: only curated advice earns a field of its own in the caller's log.
+  const curatedHint = asAppError(error).details?.hint;
+  return {
+    outcome: 'helper-unavailable',
+    reason: normalizeError(error).message,
+    ...(typeof curatedHint === 'string' ? { hint: curatedHint } : {}),
+  };
+}
+
 async function activateAndroidTestImeAfterStartupRecovery(
   device: DeviceInfo,
   options: { stateDir: string },
@@ -63,47 +85,66 @@ async function activateAndroidTestImeAfterStartupRecovery(
   const adbProvider = resolveAndroidAdbProvider(device);
   const deviceKey = getAndroidImeHelperDeviceKey(device);
 
-  // The acquisition seam, and the only step whose failure is an outcome rather than a rejection.
   let artifact: Awaited<ReturnType<typeof selectAndroidImeHelperArtifact>>;
+  let preserveRestoreTargetAfterInstall = false;
   try {
     artifact = await selectAndroidImeHelperArtifact(adbProvider);
-    await ensureAndroidImeHelper({ adb, adbProvider, artifact, deviceKey });
+    await ensureAndroidImeHelper({
+      adb,
+      adbProvider,
+      artifact,
+      deviceKey,
+      beforeInstall: async () => {
+        const previousIme = await readAndroidDefaultInputMethodSetting(adb).catch(
+          (error: unknown) => {
+            throw new PreInstallImeReadError('Could not read the pre-install default IME', {
+              cause: error,
+            });
+          },
+        );
+        // Replacing an active helper can make Android select a fallback keyboard.
+        preserveRestoreTargetAfterInstall =
+          previousIme === undefined || previousIme === artifact.manifest.serviceComponent;
+      },
+    });
   } catch (error) {
-    return { outcome: 'helper-unavailable', reason: normalizeError(error).message };
+    if (error instanceof PreInstallImeReadError) throw error.cause;
+    return androidTestImeUnavailableOutcome(error);
   }
   const { manifest } = artifact;
 
   const currentIme = await readAndroidDefaultInputMethod(adb);
   if (currentIme === manifest.serviceComponent) {
-    // Already active (idempotent call, or a previous crashed daemon left it active); keep the
-    // existing persisted previous-IME record rather than overwriting it, but make sure this
-    // process's crash is covered by a recovery marker.
-    const markerPersisted = await markers.write(options.stateDir, device.id);
-    const previousIme = await readPersistedPreviousIme(adb);
-    if (markerPersisted) activeTestImeDevices.add(deviceKey);
+    return await claimAlreadyActiveTestIme(device, manifest, options.stateDir);
+  }
+
+  const record = await readAndroidTestImeDeviceRecord(adb);
+  if (record.kind === 'unreadable') {
+    emitAndroidAdbDiagnostic({
+      level: 'warn',
+      phase: 'android_test_ime_record_unreadable',
+      data: { device: device.id },
+    });
     return {
       outcome: 'settled',
       activated: false,
-      alreadyActive: true,
-      ...(markerPersisted ? {} : { persistFailed: true }),
-      previousIme,
+      alreadyActive: false,
+      persistFailed: true,
       helperServiceComponent: manifest.serviceComponent,
       helperPackageName: manifest.packageName,
     };
   }
-
-  // Durably record the restore target BEFORE the switch: confirm the settings write succeeded and
-  // reads back. If it cannot be persisted, do NOT switch and report a failed activation to the
-  // caller, so a rejected `settings put` can never strand the user on the helper with no restore
-  // target.
-  const priorPersistedIme = await readPersistedPreviousIme(adb);
-  const persisted = await writePersistedPreviousIme(adb, currentIme);
-  if (!persisted) {
+  const { previousIme, priorPersistedIme } = activationRestoreTarget(
+    record,
+    currentIme,
+    preserveRestoreTargetAfterInstall,
+  );
+  if (!(await writePersistedPreviousIme(adb, previousIme))) {
     await restorePriorPersistedIme(adb, priorPersistedIme, device.id);
     emitAndroidAdbDiagnostic({
       level: 'warn',
       phase: 'android_test_ime_persist_failed',
-      data: { device: device.id, previousIme: currentIme },
+      data: { device: device.id, previousIme },
     });
     return {
       outcome: 'settled',
@@ -124,7 +165,7 @@ async function activateAndroidTestImeAfterStartupRecovery(
     emitAndroidAdbDiagnostic({
       level: 'warn',
       phase: 'android_test_ime_marker_persist_failed',
-      data: { device: device.id, previousIme: currentIme },
+      data: { device: device.id, previousIme },
     });
     return {
       outcome: 'settled',
@@ -136,11 +177,11 @@ async function activateAndroidTestImeAfterStartupRecovery(
     };
   }
 
-  await adb(['shell', 'ime', 'enable', manifest.serviceComponent], {
+  await runAdbShell(adb, ['ime', 'enable', manifest.serviceComponent], {
     allowFailure: true,
     timeoutMs: 10_000,
   });
-  const setResult = await adb(['shell', 'ime', 'set', manifest.serviceComponent], {
+  const setResult = await runAdbShell(adb, ['ime', 'set', manifest.serviceComponent], {
     allowFailure: true,
     timeoutMs: 10_000,
   });
@@ -170,18 +211,69 @@ async function activateAndroidTestImeAfterStartupRecovery(
   }
 
   // The recovery lock spans both durable records and the switch, so this process only claims
-  // active ownership after the helper is confirmed active on the device.
-  activeTestImeDevices.add(deviceKey);
+  // active ownership after the helper is confirmed active on the device. Ownership is published
+  // before settling an earlier rebind's record, so a settle that rejects still leaves an owner for
+  // close-time restore.
+  const ownership = { stateDir: options.stateDir, rebindUnconfirmed: record.rebindDisplaced };
+  activeTestImeDevices.set(deviceKey, ownership);
+  if (record.rebindDisplaced) {
+    ownership.rebindUnconfirmed = !(await clearPersistedRebindDisplacement(adb));
+  }
   emitAndroidAdbDiagnostic({
     phase: 'android_test_ime_activated',
-    data: { device: device.id, previousIme: currentIme },
+    data: { device: device.id, previousIme },
   });
   return {
     outcome: 'settled',
     activated: true,
     alreadyActive: false,
-    previousIme: currentIme,
+    previousIme,
     helperServiceComponent: manifest.serviceComponent,
     helperPackageName: manifest.packageName,
+  };
+}
+
+async function claimAlreadyActiveTestIme(
+  device: DeviceInfo,
+  manifest: Awaited<ReturnType<typeof selectAndroidImeHelperArtifact>>['manifest'],
+  stateDir: string,
+): Promise<AndroidTestImeActivationResult> {
+  const adb = resolveAndroidAdbExecutor(device);
+  const deviceKey = getAndroidImeHelperDeviceKey(device);
+  // Already active (idempotent call, or a previous crashed daemon left it active); keep the
+  // existing persisted previous-IME record rather than overwriting it, but make sure this
+  // process's crash is covered by a recovery marker.
+  const markerPersisted = await requireAndroidAdbHost().imeRecoveryMarkers.write(
+    stateDir,
+    device.id,
+  );
+  const record = await readAndroidTestImeDeviceRecord(adb);
+  if (markerPersisted) {
+    // A rebind the device record marks, or may mark, still needs a confirmed one before text entry.
+    const rebindUnconfirmed = record.kind === 'unreadable' || record.rebindDisplaced;
+    activeTestImeDevices.set(deviceKey, { stateDir, rebindUnconfirmed });
+  }
+  const previousIme = record.kind === 'owned' ? record.previousIme : undefined;
+  return {
+    outcome: 'settled',
+    activated: false,
+    alreadyActive: true,
+    ...(markerPersisted ? {} : { persistFailed: true }),
+    previousIme,
+    helperServiceComponent: manifest.serviceComponent,
+    helperPackageName: manifest.packageName,
+  };
+}
+
+function activationRestoreTarget(
+  record: Exclude<AndroidTestImeDeviceRecord, { kind: 'unreadable' }>,
+  currentIme: string,
+  preserveRestoreTargetAfterInstall: boolean,
+): { previousIme: string; priorPersistedIme: string | undefined } {
+  if (record.kind === 'absent') return { previousIme: currentIme, priorPersistedIme: undefined };
+  return {
+    previousIme:
+      record.rebindDisplaced || preserveRestoreTargetAfterInstall ? record.previousIme : currentIme,
+    priorPersistedIme: record.previousIme,
   };
 }

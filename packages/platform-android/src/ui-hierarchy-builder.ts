@@ -1,16 +1,26 @@
+import { attachSnapshotNodeInteractionBounds } from '@agent-device/kernel/rect-center';
 import {
   type AndroidSystemChromeProvenance,
+  androidSystemBarMembership,
   isAndroidSystemChromeWindowResourceId,
 } from '@agent-device/contracts/android-system-chrome';
 import type { AndroidSiblingOrderEvidence } from '@agent-device/contracts/capture';
 import { isScrollableType, normalizeSnapshotScope } from '@agent-device/contracts/snapshot';
 import {
   foldSnapshotRect,
+  androidSystemBarContentClips,
+  type AndroidSystemBarContentClip,
   serializeRegularSnapshotPresentationNode,
 } from './snapshot-presentation-node.ts';
-import type { RawSnapshotNode, Rect, SnapshotOptions } from '@agent-device/kernel/snapshot';
-import { isPositiveFiniteRect, pickLargestRect } from '@agent-device/kernel/rect';
+import type {
+  RawSnapshotNode,
+  Rect,
+  SnapshotOptions,
+  SnapshotQualityNote,
+} from '@agent-device/kernel/snapshot';
+import { isPositiveFiniteRect, pickLargestRect, rectContains } from '@agent-device/kernel/rect';
 import {
+  ANDROID_WINDOW_TYPE_INPUT_METHOD,
   isAgentTarget,
   readAndroidSiblingOrder,
   type AndroidNode,
@@ -19,6 +29,7 @@ import {
 import { collectAndroidHiddenNodes } from './ui-hierarchy-visibility.ts';
 import { scopePresentedAndroidSnapshot } from './ui-hierarchy-scope.ts';
 import { isCollectionContainerType, shouldIncludeAndroidNode } from './ui-hierarchy-inclusion.ts';
+import { isAndroidAlertPanelIdentifier } from './alert-detection.ts';
 import {
   createAndroidSnapshotPresentationNode,
   isAndroidSnapshotPresentationFailure,
@@ -42,6 +53,7 @@ export type AndroidUiHierarchySnapshotOptions = SnapshotOptions & {
 };
 
 export type AndroidBuiltSnapshot = {
+  qualityNotes?: SnapshotQualityNote[];
   nodes: AndroidRawSnapshotNode[];
   sourceNodes: AndroidUiHierarchy[];
   occlusionContext: {
@@ -54,6 +66,8 @@ export type AndroidBuiltSnapshot = {
 };
 
 type AndroidSnapshotBuildState = {
+  clippedNodeCount: number;
+  droppedNodeCount: number;
   nodes: AndroidRawSnapshotNode[];
   sourceNodes: AndroidUiHierarchy[];
   maxNodes?: number;
@@ -63,6 +77,13 @@ type AndroidSnapshotBuildState = {
   interactiveDescendantMemo: Map<AndroidNode, boolean>;
   /** Subtrees the regular projection hides (invisible / stale window). Empty for raw. */
   hidden: ReadonlySet<AndroidNode>;
+  systemBarContentClips: ReadonlyMap<AndroidNode, AndroidSystemBarContentClip>;
+  /** Compose containers mapped to the role node whose class they publish. Empty for raw. */
+  composeRoleFolds: ReadonlyMap<AndroidNode, AndroidNode>;
+  /** The role nodes those containers absorb, which the regular projection omits. */
+  foldedComposeRoleNodes: ReadonlySet<AndroidNode>;
+  /** Every node of an input method window, published as `keyboardOwned`. */
+  inputMethodWindowNodes: ReadonlySet<AndroidNode>;
   /** Largest helper-reported application/window frame, used as the regular viewport fallback. */
   viewport?: Rect;
   presentationBudget: AndroidSnapshotPresentationBudget;
@@ -83,6 +104,8 @@ export function buildUiHierarchySnapshot(
     Math.max(1024, analysis.rawNodeCount * ANDROID_PRESENTATION_WORK_UNITS_PER_NODE),
   );
   const state: AndroidSnapshotBuildState = {
+    clippedNodeCount: 0,
+    droppedNodeCount: 0,
     nodes: [],
     sourceNodes: [],
     ...(maxNodes !== undefined ? { maxNodes } : {}),
@@ -95,15 +118,17 @@ export function buildUiHierarchySnapshot(
     // C3: raw is the acquired tree (normalization only); regular additionally hides what Android
     // marks invisible and stale application windows. Daemon publication alone owns occlusion.
     hidden: new Set(),
+    systemBarContentClips: new Map(),
+    composeRoleFolds: new Map(),
+    foldedComposeRoleNodes: new Set(),
+    inputMethodWindowNodes: new Set(),
     presentationBudget,
     presentationNodes: [],
     truncated: false,
   };
 
   try {
-    presentationBudget.check('work');
-    state.viewport = resolveAndroidSnapshotViewport(tree, presentationBudget);
-    state.hidden = options.raw ? new Set() : collectAndroidHiddenNodes(tree, presentationBudget);
+    initializeAndroidSnapshotPresentation(tree, state);
     for (const root of tree.children) {
       walkUiHierarchyNode(state, root, 0);
       if (state.truncated) break;
@@ -145,6 +170,17 @@ export function buildUiHierarchySnapshot(
         androidSiblingOrderByNodeIndex: collectAndroidSiblingOrders(state.sourceNodes),
       },
       analysis: state.analysis,
+      ...(state.clippedNodeCount + state.droppedNodeCount > 0
+        ? {
+            qualityNotes: [
+              {
+                code: 'regular-geometry-clipped' as const,
+                clippedNodeCount: state.clippedNodeCount,
+                droppedNodeCount: state.droppedNodeCount,
+              },
+            ],
+          }
+        : {}),
     };
     return state.truncated ? { ...snapshot, truncated: true } : snapshot;
   } catch (error) {
@@ -154,6 +190,52 @@ export function buildUiHierarchySnapshot(
     }
     throw error;
   }
+}
+
+function initializeAndroidSnapshotPresentation(
+  tree: AndroidUiHierarchy,
+  state: AndroidSnapshotBuildState,
+): void {
+  state.presentationBudget.check('work');
+  state.viewport = resolveAndroidSnapshotViewport(tree, state.presentationBudget);
+  const hidden = collectAndroidHiddenNodes(tree, state.presentationBudget);
+  state.hidden = state.options.raw ? new Set() : hidden;
+  state.systemBarContentClips = androidSystemBarContentClips(
+    tree.children,
+    hidden,
+    state.viewport,
+    state.presentationBudget,
+  );
+  state.composeRoleFolds = state.options.raw
+    ? new Map()
+    : collectComposeRoleFolds(tree, state.presentationBudget);
+  state.foldedComposeRoleNodes = new Set(state.composeRoleFolds.values());
+  state.inputMethodWindowNodes = collectAndroidInputMethodWindowNodes(
+    tree,
+    state.presentationBudget,
+  );
+}
+
+/**
+ * Nodes of the windows Android types `TYPE_INPUT_METHOD`: the software keyboard and the navigation
+ * buttons the input method draws for itself. Window membership is the structural signal, so it holds
+ * for any input method package and never reaches status bar, navigation bar, or app windows.
+ */
+function collectAndroidInputMethodWindowNodes(
+  tree: AndroidUiHierarchy,
+  budget: AndroidSnapshotPresentationBudget,
+): ReadonlySet<AndroidNode> {
+  const nodes = new Set<AndroidNode>();
+  const stack = tree.children.filter(
+    (window) => window.windowType === ANDROID_WINDOW_TYPE_INPUT_METHOD,
+  );
+  while (stack.length > 0) {
+    budget.check('work');
+    const node = stack.pop()!;
+    nodes.add(node);
+    stack.push(...node.children);
+  }
+  return nodes;
 }
 
 function collectAndroidSiblingOrders(
@@ -191,12 +273,21 @@ function walkUiHierarchyNode(
   parentIndex?: number,
   ancestorHittable: boolean = false,
   ancestorCollection: boolean = false,
+  ancestorAlertPanel: boolean = false,
   ancestorSystemChrome: boolean = false,
   ancestorWindowRect?: Rect,
   ancestorClip?: Rect,
+  ancestorSystemBar?: Pick<RawSnapshotNode, 'bundleId' | 'systemBar'>,
 ): void {
   state.presentationBudget.check('work');
   if (shouldStopAndroidWalk(state, node, depth)) return;
+  const systemBar = androidSystemBarMembership(
+    node.packageName,
+    node.identifier,
+    ancestorSystemBar,
+  );
+  const clips = resolveAndroidNodeClips(state, node, ancestorClip, systemBar);
+  ancestorClip = clips.presentationClip;
   const currentWindowRect = node.windowRect ?? ancestorWindowRect ?? state.viewport;
   const effectiveRect = resolveAndroidEffectiveRect(state, node, ancestorClip, currentWindowRect);
   const currentIndex = appendAndroidNodeIfPresented(
@@ -205,12 +296,17 @@ function walkUiHierarchyNode(
     parentIndex,
     ancestorHittable,
     ancestorCollection,
+    ancestorAlertPanel,
     ancestorSystemChrome,
     effectiveRect,
     currentWindowRect,
+    systemBar,
+    clips.inputBounds,
   );
   const nextAncestorHittable = ancestorHittable || isAgentTarget(node);
   const nextAncestorCollection = ancestorCollection || isCollectionContainerType(node.type);
+  const nextAncestorAlertPanel =
+    ancestorAlertPanel || isAndroidAlertPanelIdentifier(node.identifier);
   const nextAncestorClip = resolveAndroidDescendantClip(state, node, effectiveRect, ancestorClip);
   walkAndroidChildren(
     state,
@@ -219,10 +315,34 @@ function walkUiHierarchyNode(
     currentIndex,
     nextAncestorHittable,
     nextAncestorCollection,
+    nextAncestorAlertPanel,
     ancestorSystemChrome || isAndroidSystemChromeWindowResourceId(node.identifier),
     currentWindowRect,
     nextAncestorClip,
+    { bundleId: node.packageName ?? undefined, systemBar },
   );
+}
+
+function resolveAndroidNodeClips(
+  state: AndroidSnapshotBuildState,
+  node: AndroidNode,
+  ancestorClip: Rect | undefined,
+  systemBar: RawSnapshotNode['systemBar'],
+): { presentationClip?: Rect; inputBounds?: Rect } {
+  if (systemBar !== undefined) return {};
+  const windowClip = state.systemBarContentClips.get(node);
+  const contentBounds = windowClip?.hasBarDescendants ? undefined : windowClip?.inputBounds;
+  const presentationClip = foldSnapshotRect(
+    ancestorClip ?? contentBounds,
+    undefined,
+    contentBounds,
+  );
+  const inputBounds = foldSnapshotRect(
+    windowClip?.inputBounds ?? presentationClip,
+    undefined,
+    presentationClip,
+  );
+  return { presentationClip, inputBounds };
 }
 
 function shouldStopAndroidWalk(
@@ -252,10 +372,22 @@ function appendAndroidNodeIfPresented(
   parentIndex: number | undefined,
   ancestorHittable: boolean,
   ancestorCollection: boolean,
+  ancestorAlertPanel: boolean,
   ancestorSystemChrome: boolean,
   effectiveRect: Rect | undefined,
   windowRect: Rect | undefined,
+  systemBar: RawSnapshotNode['systemBar'],
+  interactionBounds: Rect | undefined,
 ): number | undefined {
+  if (state.foldedComposeRoleNodes.has(node)) return parentIndex;
+  if (
+    !state.options.raw &&
+    isPositiveFiniteRect(node.rect) &&
+    !isPositiveFiniteRect(effectiveRect)
+  ) {
+    state.droppedNodeCount += 1;
+    return parentIndex;
+  }
   if (
     !state.options.raw &&
     !shouldIncludeAndroidNode(
@@ -264,9 +396,21 @@ function appendAndroidNodeIfPresented(
       ancestorHittable,
       hasInteractiveDescendant(state, node),
       ancestorCollection,
+      ancestorAlertPanel,
     )
   ) {
     return parentIndex;
+  }
+  if (
+    !state.options.raw &&
+    node.rect &&
+    effectiveRect &&
+    (node.rect.x !== effectiveRect.x ||
+      node.rect.y !== effectiveRect.y ||
+      node.rect.width !== effectiveRect.width ||
+      node.rect.height !== effectiveRect.height)
+  ) {
+    state.clippedNodeCount += 1;
   }
   const systemChrome =
     ancestorSystemChrome || isAndroidSystemChromeWindowResourceId(node.identifier);
@@ -277,6 +421,8 @@ function appendAndroidNodeIfPresented(
     systemChrome,
     effectiveRect,
     windowRect,
+    systemBar,
+    interactionBounds,
   );
 }
 
@@ -297,9 +443,11 @@ function walkAndroidChildren(
   parentIndex: number | undefined,
   ancestorHittable: boolean,
   ancestorCollection: boolean,
+  ancestorAlertPanel: boolean,
   ancestorSystemChrome: boolean,
   ancestorWindowRect: Rect | undefined,
   ancestorClip: Rect | undefined,
+  systemBar: Pick<RawSnapshotNode, 'bundleId' | 'systemBar'>,
 ): void {
   for (const child of node.children) {
     walkUiHierarchyNode(
@@ -309,9 +457,11 @@ function walkAndroidChildren(
       parentIndex,
       ancestorHittable,
       ancestorCollection,
+      ancestorAlertPanel,
       ancestorSystemChrome,
       ancestorWindowRect,
       ancestorClip,
+      systemBar,
     );
     if (state.truncated) return;
   }
@@ -324,6 +474,8 @@ function appendAndroidSnapshotNode(
   systemChrome: boolean,
   effectiveRect: Rect | undefined,
   windowRect: Rect | undefined,
+  systemBar: RawSnapshotNode['systemBar'],
+  interactionBounds: Rect | undefined,
 ): number {
   const currentIndex = state.nodes.length;
   // Snapshot filtering removes Compose layout wrappers. Keep depth aligned with
@@ -331,7 +483,8 @@ function appendAndroidSnapshotNode(
   // fixed sibling that follows scroll content can be re-parented under the last
   // retained row by normalizeSnapshotTree's depth fallback (#1377).
   state.sourceNodes.push(node);
-  const rawNode = createAndroidRawSnapshotNode(state, node, parentIndex, systemChrome);
+  const rawNode = createAndroidRawSnapshotNode(state, node, parentIndex, systemChrome, systemBar);
+  if (interactionBounds) attachSnapshotNodeInteractionBounds(rawNode, interactionBounds);
   publishAndroidPresentationNode(state, node, rawNode, effectiveRect, windowRect);
   return currentIndex;
 }
@@ -341,28 +494,28 @@ function createAndroidRawSnapshotNode(
   node: AndroidNode,
   parentIndex: number | undefined,
   systemChrome: boolean,
+  systemBar: RawSnapshotNode['systemBar'],
 ): AndroidRawSnapshotNode {
   return {
     index: state.nodes.length,
-    type: node.type ?? undefined,
+    type: (state.composeRoleFolds.get(node) ?? node).type ?? undefined,
     label: node.label ?? undefined,
     value: node.value ?? undefined,
+    ...node.passiveFacts,
     identifier: node.identifier ?? undefined,
     bundleId: node.packageName ?? undefined,
     rect: node.rect,
-    enabled: node.enabled,
     focused: node.focused,
-    editable: node.editable,
-    password: node.password,
-    hintShowing: node.hintShowing,
-    selectionStart: node.selectionStart,
-    selectionEnd: node.selectionEnd,
     visibleToUser: node.visibleToUser,
     hittable: isAgentTarget(node) || undefined,
     depth: compactedAndroidNodeDepth(state.nodes, parentIndex),
     parentIndex,
     ...androidScrollActionHints(node, state.hidden),
     ...(systemChrome ? { systemChrome: true } : {}),
+    ...(systemBar ? { systemBar } : {}),
+    ...(state.inputMethodWindowNodes.has(node)
+      ? { keyboardOwned: true, inputMethodWindow: true as const }
+      : {}),
   };
 }
 
@@ -489,4 +642,71 @@ function analyzeAndroidTree(root: AndroidNode): AndroidSnapshotAnalysis {
     stack.push(...node.children);
   }
   return { rawNodeCount, maxDepth };
+}
+
+// Compose's `SemanticsNode.emitFakeNodes` gives a merging node that has a role and children an
+// extra childless child, which alone carries the role's legacy class name. That child takes no
+// touch and lies inside its parent, which stays a generic `android.view.View`. A native
+// `android.view.View` is not a `ViewGroup`, so only a virtual hierarchy gives one children.
+const COMPOSE_ROLE_CLASS_NAMES = new Set([
+  'android.widget.button',
+  'android.widget.checkbox',
+  'android.widget.radiobutton',
+  'android.widget.spinner',
+  'android.widget.numberpicker',
+]);
+const COMPOSE_CONTAINER_CLASS_NAME = 'android.view.view';
+
+/**
+ * Whether a raw hierarchy node of `rawClass` can be the node the regular projection published as
+ * `publishedType`: the same class, or a Compose container published with its role node's class.
+ */
+export function androidRawClassMatchesPublishedType(
+  rawClass: string | null,
+  publishedType: string,
+): boolean {
+  if (rawClass === publishedType) return true;
+  return (
+    rawClass?.toLowerCase() === COMPOSE_CONTAINER_CLASS_NAME &&
+    COMPOSE_ROLE_CLASS_NAMES.has(publishedType.toLowerCase())
+  );
+}
+
+/** Each Compose container the regular projection publishes with its role node's class. */
+function collectComposeRoleFolds(
+  root: AndroidUiHierarchy,
+  presentationBudget?: AndroidSnapshotPresentationBudget,
+): ReadonlyMap<AndroidNode, AndroidNode> {
+  const folds = new Map<AndroidNode, AndroidNode>();
+  const visit = (node: AndroidNode): void => {
+    presentationBudget?.check('work');
+    const roleNode = composeRoleNodeOf(node);
+    if (roleNode) folds.set(node, roleNode);
+    for (const child of node.children) visit(child);
+  };
+  visit(root);
+  return folds;
+}
+
+function composeRoleNodeOf(node: AndroidNode): AndroidNode | undefined {
+  if (!isAgentTarget(node) || node.type?.toLowerCase() !== COMPOSE_CONTAINER_CLASS_NAME) {
+    return undefined;
+  }
+  return node.children.find((child) => isComposeRoleNode(child, node));
+}
+
+function isComposeRoleNode(child: AndroidNode, parent: AndroidNode): boolean {
+  return (
+    COMPOSE_ROLE_CLASS_NAMES.has(child.type?.toLowerCase() ?? '') &&
+    child.children.length === 0 &&
+    child.visibleToUser !== false &&
+    !isAgentTarget(child) &&
+    !child.label &&
+    !child.identifier &&
+    liesInside(child.rect, parent.rect)
+  );
+}
+
+function liesInside(inner: Rect | undefined, outer: Rect | undefined): boolean {
+  return isPositiveFiniteRect(inner) && outer !== undefined && rectContains(outer, inner);
 }

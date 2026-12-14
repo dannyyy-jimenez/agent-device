@@ -2,13 +2,37 @@
 title: Batching
 ---
 
-# Batching
+Use `batch` to run several commands in one daemon request. It saves round trips when you already know
+the next sequence of actions.
 
-Use `batch` to run multiple commands in a single daemon request.
+The whole batch has a 60-second wall-clock budget within a 90-second client timeout. At the
+budget, the running step receives the same cancellation as a canceled request. When that step
+settles, a failed batch returns `COMMAND_FAILED` with `details.reason: daemon_request_timeout`.
+The daemon and other sessions stay available if it responds to the client. A `close` step may
+already have ended its session. A failed batch keeps
+`details.executed`, `details.partialResults`, and its dispatch status, so you can continue from
+the failing step. A batch that completes every step returns success even if it settles shortly
+after the deadline. Cancellation does not prove that native device work has stopped. If a step
+ignores cancellation beyond the remaining 30 seconds, the client may report a transport timeout.
+For a daemon that does not respond, the client's existing liveness check can reset it. Split
+longer sequences into separate requests.
 
-This is useful for agent workflows that already know the next sequence of actions and want to reduce orchestration overhead.
+Some resource operations cannot run as bounded steps. The failed step returns
+`details.reason: bounded_composite_resource_unsupported`, `details.shape`,
+`details.dispatched: no`, and `details.standaloneCommandName` for a known public command. The name
+is not a complete command. Affected commands include `perf`, `audio`, `record`, `trace`, and some
+`logs` operations. A `close` that would dispose an owned resource or release a provider lease, and
+acquisition that would recover another session's durable resources, can also be refused. Opening
+another app in the same session keeps its owned resource handles. An Android test IME alone is
+restored by ordinary `close`, including a bounded step. Restoration may settle after the remaining
+batch time. If it fails on a session that holds a device claim, the session and its claim stay; inspect
+the device, then retry `close` with the same options, leaving out `--save-script` once the script is
+published. A session without a claim is retired. Run a refused step separately with its original arguments and options, the same `--session` value, and
+the same private CLI context. Inspect `details.partialResults` and
+`details.dispatchedSteps` before retrying the batch: earlier steps may already have changed the app.
+The batch still authenticates and renews its own lease while it runs.
 
-## CLI examples
+## Run a batch from the CLI
 
 From a file:
 
@@ -21,7 +45,7 @@ agent-device batch \
   --json
 ```
 
-Inline for small payloads:
+Inline, for small payloads:
 
 ```bash
 agent-device batch --steps '[{"command":"open","input":{"app":"settings"}},{"command":"wait","input":{"kind":"duration","durationMs":100}}]'
@@ -29,33 +53,36 @@ agent-device batch --steps '[{"command":"open","input":{"app":"settings"}},{"com
 
 ## Step payload format
 
-`batch` accepts a JSON array of steps:
+Pass `batch` a JSON array of steps:
 
 ```json
 [
   { "command": "open", "input": { "app": "settings" } },
   {
     "command": "wait",
-    "input": { "kind": "selector", "selector": "label=\"Privacy & Security\"", "timeoutMs": 3000 }
+    "input": { "selector": "label=\"Privacy & Security\"", "timeoutMs": 3000 }
   },
   {
     "command": "click",
-    "input": { "target": { "kind": "selector", "selector": "label=\"Privacy & Security\"" } }
+    "input": { "selector": "label=\"Privacy & Security\"" }
   },
   {
     "command": "get",
-    "input": { "format": "text", "target": { "kind": "selector", "selector": "label=\"Tracking\"" } }
+    "input": { "format": "text", "selector": "label=\"Tracking\"" }
   }
 ]
 ```
 
 Notes:
 
-- `input` is required and uses the same fields as the matching MCP/Node command.
-- Unknown top-level step fields are rejected. Supported keys are `command`, `input`, and `runtime`.
-- The legacy `positionals`/`flags` step shape was removed in 0.21. Migrate each step to structured input, for example `{"command":"open","input":{"app":"settings","platform":"ios"}}`.
-- nested `batch` and `replay` steps are rejected.
-- `--on-error stop` is the supported behavior.
+- `input` is required and takes the same fields as the matching MCP or Node client command.
+- A step can only have `command`, `input`, and `runtime` keys; any other key is rejected.
+- Steps written as `positionals`/`flags` are rejected. Rewrite each step with structured input, for example `{"command":"open","input":{"app":"settings","platform":"ios"}}`.
+- `batch` and `replay` steps can't be nested inside a batch.
+- `--on-error stop` is the only error mode: the batch stops at the first failing step.
+- A batch runs at most 100 steps by default. Pass `--max-steps <n>` to raise or lower the limit, up to 1000.
+- A step without `platform` uses the batch's `--platform`. Session lock defaults don't override it.
+- Steps use the same session binding and [session lock mode](/docs/sessions#lock-a-named-session-to-a-device) as the `batch` command itself.
 
 ## Response shape
 
@@ -78,7 +105,7 @@ Success:
 }
 ```
 
-In non-JSON mode, `batch` also prints a short per-step summary after the overall completion line.
+Without `--json`, `batch` prints the overall completion line followed by a short summary of each step.
 
 Failure:
 
@@ -102,16 +129,16 @@ Failure:
 }
 ```
 
-## Agent best practices
+## Tips for agents
 
-- Batch only one related screen flow at a time.
-- After mutating steps (`open`, `click`, `fill`, `swipe`), add a sync guard (`wait`, `is exists`) before critical reads.
-- Treat prior refs/snapshots as stale after UI changes.
+- Keep each batch to one screen flow.
+- After steps that change the UI (`open`, `click`, `fill`, `swipe`), add a `wait` or `is exists` step before reads that matter.
+- Treat earlier refs and snapshots as stale after the UI changes.
 - Prefer `--steps-file` over inline JSON.
-- Keep batches moderate (about 5-20 steps).
-- Replan from the failing step using `details.step` and `details.partialResults`.
+- Keep batches to about 5-20 steps.
+- When a batch fails, inspect `details.step`, `details.partialResults`, and `details.dispatchedSteps` before retrying.
 
-## Canonical recipes
+## Example recipes
 
 Open app -> open thread -> type -> send
 
@@ -119,16 +146,16 @@ Open app -> open thread -> type -> send
 [
   { "command": "open", "input": { "app": "com.example.chat", "platform": "android" } },
   { "command": "wait", "input": { "kind": "text", "text": "Inbox", "timeoutMs": 3000 } },
-  { "command": "press", "input": { "target": { "kind": "selector", "selector": "label=\"Inbox\" role=button" } } },
-  { "command": "press", "input": { "target": { "kind": "selector", "selector": "label=\"Morgan Lee\"" } } },
+  { "command": "press", "input": { "selector": "label=\"Inbox\" role=button" } },
+  { "command": "press", "input": { "selector": "label=\"Morgan Lee\"" } },
   {
     "command": "fill",
     "input": {
-      "target": { "kind": "selector", "selector": "label=\"Message\" role=text-field" },
+      "selector": "label=\"Message\" role=text-field",
       "text": "sent the update"
     }
   },
-  { "command": "press", "input": { "target": { "kind": "selector", "selector": "label=\"Send\" role=button" } } },
+  { "command": "press", "input": { "selector": "label=\"Send\" role=button" } },
   { "command": "wait", "input": { "kind": "text", "text": "sent the update", "timeoutMs": 3000 } }
 ]
 ```
@@ -141,18 +168,19 @@ Open app -> open action menu -> choose option -> verify
   { "command": "wait", "input": { "kind": "text", "text": "Home", "timeoutMs": 3000 } },
   {
     "command": "press",
-    "input": { "target": { "kind": "selector", "selector": "label=\"More actions\" role=button" } }
+    "input": { "selector": "label=\"More actions\" role=button" }
   },
   { "command": "wait", "input": { "kind": "text", "text": "Scan document", "timeoutMs": 2000 } },
-  { "command": "press", "input": { "target": { "kind": "selector", "selector": "label=\"Scan document\"" } } },
+  { "command": "press", "input": { "selector": "label=\"Scan document\"" } },
   { "command": "wait", "input": { "kind": "text", "text": "Document uploaded", "timeoutMs": 15000 } },
   { "command": "is", "input": { "predicate": "visible", "selector": "label=\"Document uploaded\"" } }
 ]
 ```
 
-## Stale accessibility tree risk
+## Avoid acting on a stale accessibility tree
 
-Rapid UI changes can outpace accessibility tree updates. Mitigate by inserting explicit waits and splitting long workflows into phases:
+The accessibility tree can lag behind fast UI changes. Add explicit waits, and split long workflows
+into separate batches by phase:
 
 1. navigate
 2. verify/extract

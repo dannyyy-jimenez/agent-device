@@ -45,18 +45,19 @@ export const KERNEL_MODULES: readonly KernelModule[] = [
     label: 'Error retriability + hints',
     mutate: ['packages/kernel/src/errors.ts'],
     owns: ['packages/kernel/src/errors.ts'],
+    shards: 5,
   },
   {
     id: 'daemon-ref-frame',
     label: 'Ref-frame admission matrix (ADR 0014)',
-    mutate: ['src/daemon/ref-frame.ts'],
-    owns: ['src/daemon/ref-frame.ts'],
+    mutate: ['packages/daemon/src/core/ref-frame.ts'],
+    owns: ['packages/daemon/src/core/ref-frame.ts'],
   },
   {
     id: 'interaction-settle',
     label: 'Interaction settle decisions',
-    mutate: ['src/commands/interaction/runtime/settle.ts'],
-    owns: ['src/commands/interaction/runtime/settle.ts'],
+    mutate: ['packages/command-runtime/src/commands/interaction/runtime/settle.ts'],
+    owns: ['packages/command-runtime/src/commands/interaction/runtime/settle.ts'],
   },
   {
     id: 'scroll-edge-state',
@@ -76,13 +77,12 @@ export const KERNEL_MODULES: readonly KernelModule[] = [
     mutate: [
       'packages/selectors/src/**/*.ts',
       '!packages/selectors/src/**/*.test.ts',
+      '!packages/selectors/src/**/*.fixtures.ts',
       '!packages/selectors/src/internal/__tests__/**',
     ],
     // Selector tests live under the owned package source, so the prefix covers them.
     owns: ['packages/selectors/src/'],
-    // ~1,280 mutants at the observed ~3s/mutant on a 2-core runner is ~64
-    // minutes in one job — past the acceptance budget and its own timeout.
-    shards: 4,
+    shards: 8,
   },
   {
     id: 'target-annotation-serde',
@@ -97,6 +97,18 @@ export const KERNEL_MODULES: readonly KernelModule[] = [
     owns: ['packages/capture-kit/src/snapshot-occlusion.ts'],
   },
 ];
+
+/**
+ * The most test files one kernel's mutation scope may hold. Every shard of a
+ * module replays its whole scope in Stryker's dry run before the first mutant,
+ * so this bounds a shard however many shards the module declares. Measured on
+ * ubuntu-latest (weekly run 40164641005): a 684-file scope dry-ran in 4–7 min
+ * and its shards finished in 9–19 min of the 22-minute step; a 1,471-file scope
+ * dry-ran in 8–11 min and a shard outran the step. The unit suite enforces it
+ * (`scripts/__tests__/mutation-scope-budget.test.ts`), so the PR that grows a
+ * scope past it fails instead of the next weekly sweep.
+ */
+export const MAX_MUTATION_TEST_SCOPE_FILES = 600;
 
 export const ALL_MODULE_IDS: readonly ModuleId[] = KERNEL_MODULES.map((module) => module.id);
 
@@ -118,12 +130,11 @@ export function mutateGlobs(ids: readonly ModuleId[] = ALL_MODULE_IDS): string[]
 }
 
 /**
- * The module a lane-tooling change proves itself against. `kernel-errors` is the
- * cheapest real sweep in the registry (one file, ~183 mutants), so a change to
- * the harness or the config runs actual mutants end to end without paying for
- * the full sweep.
+ * The module a lane-tooling change proves itself against. Keep this to a real
+ * end-to-end sweep whose observed owned-test scope fits the 30-minute job
+ * budget; mutant count alone does not capture replay cost.
  */
-export const LANE_CANARY: ModuleId = 'kernel-errors';
+export const LANE_CANARY: ModuleId = 'snapshot-occlusion';
 
 /** One mutation job: a module, optionally one slice of it. */
 export type ShardSpec = { name: string; module: ModuleId; shard?: string };
@@ -134,15 +145,17 @@ export type ShardSpec = { name: string; module: ModuleId; shard?: string };
  * without the workflow assertions noticing.
  */
 export function shardMatrix(ids: readonly ModuleId[] = ALL_MODULE_IDS): ShardSpec[] {
-  return KERNEL_MODULES.filter((module) => ids.includes(module.id)).flatMap((module) => {
-    const count = module.shards ?? 1;
-    if (count === 1) return [{ name: module.id, module: module.id }];
-    return Array.from({ length: count }, (_unused, index) => ({
-      name: `${module.id}-${index + 1}`,
-      module: module.id,
-      shard: `${index + 1}/${count}`,
-    }));
-  });
+  return KERNEL_MODULES.filter((module) => ids.includes(module.id)).flatMap(
+    (module): ShardSpec[] => {
+      const count = module.shards ?? 1;
+      if (count === 1) return [{ name: module.id, module: module.id }];
+      return Array.from({ length: count }, (_unused, index) => ({
+        name: `${module.id}-${index + 1}`,
+        module: module.id,
+        shard: `${index + 1}/${count}`,
+      }));
+    },
+  );
 }
 
 export function normalizePath(filePath: string): string {

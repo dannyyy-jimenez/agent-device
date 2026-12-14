@@ -1,7 +1,23 @@
 import path from 'node:path';
+import { DAEMON_SOURCE_ROOT } from './tracked-sources.ts';
 import { PLATFORMS } from '@agent-device/kernel/device';
+import { createGraph, genDFS, getStronglyConnectedComponents, getSubgraph } from '@statelyai/graph';
 import { parseSync } from 'oxc-parser';
-import { destructuredDynamicImportBindings, visitAst } from './layering-ast.ts';
+import {
+  asNode,
+  destructuredDynamicImportBindings,
+  memberName,
+  nodeList,
+  propertyName,
+  visitAst,
+  type AstNode,
+} from './layering-ast.ts';
+import { declaredRootModuleZone } from './root-module-zones.ts';
+import {
+  importGraphFromResolvedEdges,
+  STATIC_EDGES,
+  VALUE_EDGES,
+} from '../depgraph/import-graph.ts';
 
 export type ImportEdge = {
   spec: string;
@@ -13,11 +29,16 @@ export type ImportEdge = {
    * dynamic imports that do not destructure named bindings.
    */
   symbols: readonly string[];
+  /** A module namespace binding, an unqualified import type, or a wildcard re-export. */
+  wholeModule?: true;
   /**
-   * True when a dynamic-import destructure holds a binding the scanner cannot name (a rest element
-   * or a computed key); `symbols` then does not enumerate the full imported surface.
+   * The `symbols` written with a per-specifier `type` marker (`import { type A, b } from …`). Those
+   * names are erased at runtime, so a rule that polices what an import loads judges the rest. An edge
+   * whose every name is like this is reported as `typeOnly`, and `symbols` still lists them: that list
+   * is what the name is called, not what is loaded. A caller that builds an edge by hand leaves it
+   * empty.
    */
-  bindingResidue: boolean;
+  typeSymbols?: readonly string[];
 };
 
 export type ResolvedImportEdge = ImportEdge & {
@@ -44,28 +65,40 @@ export type BackEdgeMap = Record<string, string[]>;
 // ranked here or listed as unranked — `unclassifiedZones` and `model.test.ts` guard
 // that no zone is silently unclassified.
 const TARGET_DAG_RANK = new Map([
+  ['build-config', 1],
   ['ad-replay', 1],
   ['ad-script', 1],
   ['command-registry', 1],
   ['contracts', 1],
   ['device-selection', 1],
+  ['gestures', 1],
   ['maestro', 1],
+  ['replay-port', 1],
+  ['replay', 1],
   ['replay-test', 1],
-  ['screenshot-diff', 1],
   ['selectors', 1],
   ['session-journal', 1],
+  ['command-surface', 2],
   ['core', 2],
-  ['cli-schema', 3],
+  ['daemon-contracts', 2],
+  ['command-output', 3],
+  ['command-runtime', 3],
   ['commands', 3],
   ['mcp', 3],
-  ['ai-sdk', 4],
-  ['client', 4],
   ['daemon-server', 4],
-  ['metro', 4],
+  ['platform-runtime', 4],
   ['remote', 4],
-  ['sdk', 4],
+  ['plugins', 4],
   ['daemon-client', 5],
-  ['cli', 6],
+  // The client factory builds the typed client over the daemon-client transport.
+  ['client', 5],
+  // The SDK entries publish the typed client, which reaches the daemon through daemon-client.
+  ['ai-sdk', 6],
+  ['sdk', 6],
+  ['cli', 7],
+  // Reached only through `loadHost`'s import(), so every spine zone ranks below it.
+  ['platform-runtime-host', 8],
+  ['(root)', 9],
 ]);
 
 export const RANKED_ZONES: ReadonlySet<string> = new Set(TARGET_DAG_RANK.keys());
@@ -80,30 +113,41 @@ export function zoneRank(zone: string): number | null {
 }
 
 // Zones deliberately left OUT of the src folder spine. They are NOT unenforced:
-// every file remains under the global value-cycle rule (R4). `(root)` composes
-// the spine from above; extracted package zones are held by R11 package exports
-// and the no-root-back-import rule instead of their former src folder rank.
+// every file remains under the global value-cycle rule (R4) and the zone-level value DAG
+// (R80). Extracted package zones are held by R11 package exports and the no-root-back-import
+// rule instead of a src folder rank.
 //
-// The satellite zones used to be listed here too, on the grounds that ranking them would
-// invent an order the architecture had not committed to. Once `(root)` was emptied of shared
-// contracts, every one of them turned out to have a consistent rank already — so the order was
-// there, just unasserted. The former `utils` zone was retired into owning modules and packages.
-// Extracted workspace packages are not src/ zones: R11 owns their physical seams, and their zone
-// names only appear in workspace-aware graphs. The platform packages additionally carry R13's
+// Every other src/ zone is ranked, `(root)` included: root modules declare their zone in
+// `root-module-zones.ts`, and `(root)` ranks above the spine. Extracted workspace packages are
+// not src/ zones: R11 owns their physical seams, and their zone names only appear in
+// workspace-aware graphs. The platform packages additionally carry R13's
 // exact-family/composition/laziness policy.
 export const UNRANKED_ZONES: ReadonlySet<string> = new Set([
-  '(root)',
-  // Private implementation submodules of the canonical root composition. R13 owns their exact
-  // importer and concrete-platform authority; giving them a spine rank would duplicate that seam.
-  'platform-runtime',
   'kernel',
   'host-kit',
+  // macOS host Swift helpers, composed by capture-kit's recording post-processing.
+  'host-swift',
   'capture-kit',
-  'managed-allocation',
   'provision-kit',
+  // The Apple-family runner engine: composed by platform-apple, below it in the package graph.
+  'apple-runner',
   ...PLATFORMS.map((family) => `platform-${family}`),
+  // The managed macOS leaf of the Apple family: a platform package that holds no family.
+  'platform-macos',
   'provider-webdriver',
+  'provider-aws-device-farm',
+  'provider-browserstack',
+  'provider-adc',
   'provider-limrun',
+  'provider-revyl',
+  'provider-testmu',
+  'provider-webos',
+  'provider-tizen',
+  // The DeviceRouter package: it only collects the vendor plugin packages above.
+  'router',
+  'tv-cdp',
+  'proxy',
+  'react-native',
   'xml',
 ]);
 
@@ -154,127 +198,283 @@ function literalSpecifier(node: unknown): string | undefined {
   return undefined;
 }
 
-function scanDynamicImports(source: string): ImportEdge[] {
-  const edges: ImportEdge[] = [];
-  const parsed = parseSync('layering-imports.ts', source);
-  const destructured = destructuredDynamicImportBindings(parsed.program);
-  visitAst(parsed.program, (node) => {
-    if (node.type !== 'ImportExpression') return;
-    const spec = literalSpecifier(node.source);
-    if (spec === undefined) return;
-    const start = node.start as number | undefined;
-    const capture = typeof start === 'number' ? destructured.get(start) : undefined;
-    edges.push({
-      spec,
-      dynamic: true,
-      typeOnly: false,
-      line: sourceLine(source, start),
-      symbols: capture ? [...capture.symbols] : [],
-      bindingResidue: capture?.residue ?? false,
-    });
+type LocatedImportEdge = { edge: ImportEdge; start: number };
+
+/** The named symbols of an import or re-export, and the subset marked `type` per specifier. */
+function namedSymbols(
+  specifiers: readonly Record<string, unknown>[],
+  importedField: 'imported' | 'local',
+): Readonly<{ symbols: string[]; typeSymbols: string[] }> {
+  const kindField = importedField === 'imported' ? 'importKind' : 'exportKind';
+  const names = specifiers.flatMap((specifier) => {
+    const name = propertyName(specifier[importedField]);
+    const isNamed =
+      specifier.type === (importedField === 'imported' ? 'ImportSpecifier' : 'ExportSpecifier');
+    return isNamed && name !== undefined
+      ? [{ name, typeOnly: specifier[kindField] === 'type' }]
+      : [];
   });
-  return edges;
-}
-
-function scanSideEffectImport(line: string, lineNo: number): ImportEdge | null {
-  const match = /^\s*import\s+['"]([^'"]+)['"]/.exec(line);
-  return match
-    ? {
-        spec: match[1]!,
-        dynamic: false,
-        typeOnly: false,
-        line: lineNo,
-        symbols: [],
-        bindingResidue: false,
-      }
-    : null;
-}
-
-function withoutImportComments(statement: string): string {
-  return statement.replaceAll(
-    /(["'])(?:\\.|(?!\1)[^\\\r\n])*?\1|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,
-    (match) => (match.startsWith('/*') ? ' ' : match.startsWith('//') ? '\n' : match),
-  );
-}
-
-type NamedSpecifier = { name: string; typeOnly: boolean };
-type ParsedNamedSpecifiers = { index: number; specifiers: NamedSpecifier[] };
-
-function parseNamedSpecifiers(statement: string): ParsedNamedSpecifiers | null {
-  const named = /\{([\s\S]*?)\}/.exec(statement);
-  if (!named) return null;
-
-  const specifiers: NamedSpecifier[] = [];
-  for (const specifier of named[1]!.split(',')) {
-    const trimmed = specifier.trim();
-    const typeOnly = /^type\b/.test(trimmed);
-    const sourceName = trimmed.replace(/^type\s+/, '');
-    const name = /^[A-Za-z_$][\w$]*/.exec(sourceName)?.[0];
-    if (name) specifiers.push({ name, typeOnly });
-  }
-  return { index: named.index, specifiers };
-}
-
-function importedSymbols(statement: string): string[] {
-  const parsed = parseNamedSpecifiers(statement);
-  return [...new Set(parsed?.specifiers.map(({ name }) => name) ?? [])];
-}
-
-function statementIsTypeOnly(statement: string): boolean {
-  if (/^\s*(?:import|export)\s+type\b/.test(statement)) return true;
-  const parsed = parseNamedSpecifiers(statement);
-  if (!parsed) return false;
-  const prefix = statement
-    .slice(0, parsed.index)
-    .replace(/^\s*(?:import|export)\s+/, '')
-    .trim()
-    .replace(/,$/, '')
-    .trim();
-  if (prefix.length > 0) return false;
-  return parsed.specifiers.length > 0 && parsed.specifiers.every(({ typeOnly }) => typeOnly);
-}
-
-function scanFromImport(lines: string[], index: number): ImportEdge | null {
-  const fromMatch = /(?:^|[\s;}])from\s+['"]([^'"]+)['"]/.exec(lines[index]!);
-  if (!fromMatch) return null;
-
-  let start = index;
-  while (start >= 0 && !/^\s*(?:import|export)\b/.test(lines[start]!)) start--;
-  if (start < 0) return null;
-
-  const statement = lines.slice(start, index + 1).join('\n');
-  const normalizedStatement = withoutImportComments(statement);
+  const symbols = [...new Set(names.map(({ name }) => name))];
+  const valueSymbols = new Set(names.filter(({ typeOnly }) => !typeOnly).map(({ name }) => name));
   return {
-    spec: fromMatch[1]!,
+    symbols,
+    typeSymbols: symbols.filter((name) => !valueSymbols.has(name)),
+  };
+}
+
+function importTypeSourceName(qualifier: unknown): string | undefined {
+  if (qualifier === null || typeof qualifier !== 'object') return undefined;
+  const record = qualifier as Record<string, unknown>;
+  if (record.type === 'Identifier') return propertyName(qualifier);
+  return record.type === 'TSQualifiedName' ? importTypeSourceName(record.left) : undefined;
+}
+
+function specifierTypeOnly(
+  declaration: Record<string, unknown>,
+  specifiers: readonly Record<string, unknown>[],
+  kindField: 'importKind' | 'exportKind',
+): boolean {
+  if (declaration[kindField] === 'type') return true;
+  return specifiers.length > 0 && specifiers.every((specifier) => specifier[kindField] === 'type');
+}
+
+function staticImportEdge(
+  source: string,
+  node: Record<string, unknown>,
+  specifierNode: unknown,
+  typeOnly: boolean,
+  names: Readonly<{ symbols: string[]; typeSymbols: string[] }>,
+  wholeModule = false,
+): ImportEdge | null {
+  const spec = literalSpecifier(specifierNode);
+  if (spec === undefined) return null;
+  const start = node.start as number | undefined;
+  return {
+    spec,
     dynamic: false,
-    typeOnly: statementIsTypeOnly(normalizedStatement),
-    line: start + 1,
-    symbols: importedSymbols(normalizedStatement),
-    bindingResidue: false,
+    typeOnly,
+    line: sourceLine(source, start),
+    symbols: names.symbols,
+    typeSymbols: names.typeSymbols,
+    ...(wholeModule ? { wholeModule: true } : {}),
   };
 }
 
 export function parseImports(source: string): ImportEdge[] {
-  const lines = source.split('\n');
-  const dynamicImports = scanDynamicImports(source);
-  const dynamicImportsByLine = new Map<number, ImportEdge[]>();
-  for (const edge of dynamicImports) {
-    const lineEdges = dynamicImportsByLine.get(edge.line) ?? [];
-    lineEdges.push(edge);
-    dynamicImportsByLine.set(edge.line, lineEdges);
+  const parsed = parseSync('layering-imports.ts', source);
+  if (parsed.errors.length > 0) {
+    throw new SyntaxError(
+      `Cannot parse imports: ${parsed.errors.map(({ message }) => message).join('; ')}`,
+    );
   }
-  const edges: ImportEdge[] = [];
-  for (let index = 0; index < lines.length; index++) {
-    edges.push(...(dynamicImportsByLine.get(index + 1) ?? []));
-    const sideEffect = scanSideEffectImport(lines[index]!, index + 1);
-    if (sideEffect) {
-      edges.push(sideEffect);
+  const destructured = destructuredDynamicImportBindings(parsed.program);
+  const located: LocatedImportEdge[] = [];
+
+  visitAst(parsed.program, (node) => {
+    const start = typeof node.start === 'number' ? node.start : 0;
+    if (node.type === 'ImportExpression') {
+      const spec = literalSpecifier(node.source);
+      if (spec === undefined) return;
+      const capture = destructured.get(start);
+      located.push({
+        start,
+        edge: {
+          spec,
+          dynamic: true,
+          typeOnly: false,
+          line: sourceLine(source, start),
+          symbols: capture ? [...capture.symbols] : [],
+          typeSymbols: [],
+        },
+      });
+      return;
+    }
+
+    let edge: ImportEdge | null = null;
+    if (node.type === 'ImportDeclaration') {
+      const specifiers = Array.isArray(node.specifiers)
+        ? (node.specifiers as Record<string, unknown>[])
+        : [];
+      edge = staticImportEdge(
+        source,
+        node,
+        node.source,
+        specifierTypeOnly(node, specifiers, 'importKind'),
+        namedSymbols(specifiers, 'imported'),
+        specifiers.some((specifier) => specifier.type === 'ImportNamespaceSpecifier'),
+      );
+    } else if (node.type === 'ExportNamedDeclaration' && node.source) {
+      const specifiers = Array.isArray(node.specifiers)
+        ? (node.specifiers as Record<string, unknown>[])
+        : [];
+      edge = staticImportEdge(
+        source,
+        node,
+        node.source,
+        specifierTypeOnly(node, specifiers, 'exportKind'),
+        namedSymbols(specifiers, 'local'),
+      );
+    } else if (node.type === 'ExportAllDeclaration') {
+      edge = staticImportEdge(
+        source,
+        node,
+        node.source,
+        node.exportKind === 'type',
+        { symbols: [], typeSymbols: [] },
+        true,
+      );
+    } else if (node.type === 'TSImportType') {
+      const sourceName = importTypeSourceName(node.qualifier);
+      const symbols = sourceName === undefined ? [] : [sourceName];
+      edge = staticImportEdge(
+        source,
+        node,
+        node.source,
+        true,
+        { symbols, typeSymbols: symbols },
+        node.qualifier == null,
+      );
+    }
+    if (edge) located.push({ edge, start });
+  });
+
+  return located
+    .sort(
+      (left, right) =>
+        left.edge.line - right.edge.line ||
+        Number(right.edge.dynamic) - Number(left.edge.dynamic) ||
+        left.start - right.start,
+    )
+    .map(({ edge }) => edge);
+}
+
+const MODULE_MOCK_RECEIVERS = new Set(['vi', 'vitest']);
+// Vitest's module-path-taking APIs: every member of `vi` whose first argument names a module.
+const MODULE_MOCK_METHODS = new Set([
+  'mock',
+  'doMock',
+  'unmock',
+  'doUnmock',
+  'importActual',
+  'importMock',
+]);
+const EXPRESSION_WRAPPERS = new Set([
+  'ChainExpression',
+  'ParenthesizedExpression',
+  'TSAsExpression',
+  'TSSatisfiesExpression',
+  'TSNonNullExpression',
+  'TSTypeAssertion',
+]);
+
+/** Local names a file binds to Vitest's `vi`/`vitest` (`apis`) or to the whole module (`namespaces`). */
+type VitestBindings = { apis: ReadonlySet<string>; namespaces: ReadonlySet<string> };
+
+function unwrapExpression(node: unknown): AstNode | undefined {
+  let current = asNode(node);
+  while (current !== undefined && EXPRESSION_WRAPPERS.has(current.type as string)) {
+    current = asNode(current.expression);
+  }
+  return current;
+}
+
+function memberKey(member: AstNode): string | undefined {
+  return member.computed === true ? literalSpecifier(member.property) : memberName(member);
+}
+
+/**
+ * Value bindings from top-level `import ... from 'vitest'` declarations: `{ vi as x }` and
+ * `{ vitest as x }` name the mock API, `* as ns` names a namespace whose `vi`/`vitest` members are
+ * the mock API. Type-only declarations and specifiers bind no value, and every other export or
+ * module binds nothing here.
+ */
+function vitestImportBindings(program: unknown): VitestBindings {
+  const apis = new Set<string>();
+  const namespaces = new Set<string>();
+  for (const statement of nodeList(asNode(program)?.body)) {
+    const declaration = asNode(statement);
+    if (
+      declaration?.type !== 'ImportDeclaration' ||
+      declaration.importKind === 'type' ||
+      literalSpecifier(declaration.source) !== 'vitest'
+    ) {
       continue;
     }
-    const fromImport = scanFromImport(lines, index);
-    if (fromImport) edges.push(fromImport);
+    for (const entry of nodeList(declaration.specifiers)) {
+      const specifier = asNode(entry);
+      const local = asNode(specifier?.local)?.name;
+      if (specifier === undefined || specifier.importKind === 'type' || typeof local !== 'string') {
+        continue;
+      }
+      if (specifier.type === 'ImportNamespaceSpecifier') namespaces.add(local);
+      else if (MODULE_MOCK_RECEIVERS.has(propertyName(specifier.imported) ?? '')) apis.add(local);
+    }
   }
-  return edges;
+  return { apis, namespaces };
+}
+
+/**
+ * The global names `vi` and `vitest` always count, and so does every name `vitestImportBindings`
+ * found, wherever it appears in the file: a local that shadows an imported alias is still read as
+ * the mock API. That over-reports a rare shadowed name and never misses a mock call.
+ */
+function isMockApiReceiver(node: unknown, bindings: VitestBindings): boolean {
+  const receiver = unwrapExpression(node);
+  if (receiver?.type === 'Identifier') {
+    const name = receiver.name as string;
+    return MODULE_MOCK_RECEIVERS.has(name) || bindings.apis.has(name);
+  }
+  if (receiver?.type !== 'MemberExpression') return false;
+  const owner = unwrapExpression(receiver.object);
+  const key = memberKey(receiver);
+  return (
+    owner?.type === 'Identifier' &&
+    bindings.namespaces.has(owner.name as string) &&
+    key !== undefined &&
+    MODULE_MOCK_RECEIVERS.has(key)
+  );
+}
+
+function mockCallMethod(callee: unknown, bindings: VitestBindings): string | undefined {
+  const member = unwrapExpression(callee);
+  if (member?.type !== 'MemberExpression') return undefined;
+  if (!isMockApiReceiver(member.object, bindings)) return undefined;
+  const method = memberKey(member);
+  return method !== undefined && MODULE_MOCK_METHODS.has(method) ? method : undefined;
+}
+
+/**
+ * Module specifiers named by Vitest mock-family calls (`vi.mock('x')`, `vi.doMock`, `vi.unmock`,
+ * `vi.importActual`, `vi.importMock`, ...), with their 1-based lines. The loader resolves and
+ * instantiates the named module under test just as an `import` would, yet `parseImports` never
+ * sees a call expression. Only a literal first argument counts — a quoted string or a template
+ * without substitutions; `vi.mock(import('x'))` is already a dynamic `ImportExpression` edge.
+ *
+ * The receiver is the global `vi`/`vitest`, a name a top-level `import { vi as x } from 'vitest'`
+ * binds to either, or a member `vi`/`vitest` of a `import * as ns from 'vitest'` namespace. Only
+ * those import declarations are resolved, and a recognized name counts everywhere in the file. A
+ * value copied through a variable or a destructuring, reached through `globalThis`, `require` or
+ * a dynamic import, or called through `.call`/`.apply` or a comma expression is not followed.
+ */
+export function parseModuleMockSpecifiers(source: string): { spec: string; line: number }[] {
+  const parsed = parseSync('layering-mocks.ts', source);
+  if (parsed.errors.length > 0) {
+    throw new SyntaxError(
+      `Cannot parse mocks: ${parsed.errors.map(({ message }) => message).join('; ')}`,
+    );
+  }
+  const bindings = vitestImportBindings(parsed.program);
+  const sites: { spec: string; line: number }[] = [];
+  visitAst(parsed.program, (node) => {
+    if (node.type !== 'CallExpression') return;
+    if (mockCallMethod(node.callee, bindings) === undefined) return;
+    const args = node.arguments;
+    const spec = Array.isArray(args) ? literalSpecifier(args[0]) : undefined;
+    if (spec !== undefined) {
+      sites.push({ spec, line: sourceLine(source, node.start as number | undefined) });
+    }
+  });
+  return sites;
 }
 
 export function topFolder(file: string): string {
@@ -285,10 +485,10 @@ export function topFolder(file: string): string {
 }
 
 export function targetDagZone(file: string): string {
-  // #2342 relocated the daemon client to its own `src/daemon-client/` folder, so the
-  // client zone now falls out of the folder itself; `src/daemon/` is server-only.
-  if (file.startsWith('src/daemon/')) return 'daemon-server';
-  return topFolder(file);
+  // The daemon client is its own package, so the client zone falls out of the package folder;
+  // `packages/daemon/src/` is server-only.
+  if (file.startsWith(DAEMON_SOURCE_ROOT)) return 'daemon-server';
+  return declaredRootModuleZone(file) ?? topFolder(file);
 }
 
 // The set of zones every production file resolves into. A zone that is neither ranked
@@ -310,6 +510,39 @@ export function unclassifiedZones(files: readonly string[]): string[] {
 // a sibling file — unresolved and invisible to the value-cycle and reverse-reachability graphs).
 const PACKAGE_SRC_PREFIX = /^packages\/[^/]+\/src\//;
 
+/**
+ * Resolve a workspace specifier against an exports-derived targets map, mirroring
+ * Node's exports semantics: exact keys first, then `*` pattern entries with the
+ * longest matching prefix winning and the matched suffix filling the target's
+ * `*`. The map keeps a pattern entry as its literal key
+ * (`@agent-device/daemon/testing/handlers/__tests__/*`), so a plain `get` misses
+ * every concrete import of it — which is how the layering edges, the depgraph,
+ * mutation ownership, and R11's named-surface check each started resolving
+ * pattern-exported specifiers to nothing (#3546 review). This is the single
+ * semantics every in-repo consumer applies: `resolveTargetFile`, `namedByExports`,
+ * and — by ordering its Vite first-match list to this rule — `workspaceSourceAliases`.
+ */
+export function resolveWorkspaceSpecifier(
+  specifier: string,
+  targets: ReadonlyMap<string, string>,
+): string | undefined {
+  const exact = targets.get(specifier);
+  if (exact !== undefined) return exact;
+  let best: { prefix: string; target: string } | undefined;
+  for (const [key, target] of targets) {
+    if (!key.endsWith('*') || !target.includes('*')) continue;
+    const prefix = key.slice(0, -1);
+    if (!specifier.startsWith(prefix)) continue;
+    if (best && best.prefix.length >= prefix.length) continue;
+    best = { prefix, target };
+  }
+  if (!best) return undefined;
+  const star = best.target.indexOf('*');
+  return (
+    best.target.slice(0, star) + specifier.slice(best.prefix.length) + best.target.slice(star + 1)
+  );
+}
+
 function resolveTargetFile(
   fromFile: string,
   spec: string,
@@ -319,11 +552,12 @@ function resolveTargetFile(
   if (spec.startsWith('@agent-device/')) {
     // Workspace specifier (#1490 W0). Real runs pass the exports-derived map
     // (workspaceSpecifierTargets), which is authoritative — it handles '.'
-    // facade exports and any source layout. The positional fallback exists
-    // only for map-less fixtures (the P0-pinned depgraph contract) and cannot
-    // resolve a bare facade specifier by construction.
+    // facade exports, `*` pattern entries, and any source layout. The
+    // positional fallback exists only for map-less fixtures (the P0-pinned
+    // depgraph contract) and cannot resolve a bare facade specifier by
+    // construction.
     if (workspaceExportTargets) {
-      const target = workspaceExportTargets.get(spec);
+      const target = resolveWorkspaceSpecifier(spec, workspaceExportTargets);
       return target !== undefined && sourceFiles.has(target) ? target : null;
     }
     const [name, ...subParts] = spec.slice('@agent-device/'.length).split('/');
@@ -389,91 +623,32 @@ export function resolveImportEdges(
 }
 
 export function findValueImportCycles(edges: readonly ResolvedImportEdge[]): string[][] {
-  const graph = new Map<string, Set<string>>();
-  for (const edge of edges) {
-    if (edge.dynamic || edge.typeOnly) continue;
-    const targets = graph.get(edge.file) ?? new Set<string>();
-    targets.add(edge.target);
-    graph.set(edge.file, targets);
-    if (!graph.has(edge.target)) graph.set(edge.target, new Set());
-  }
-
-  const indexByFile = new Map<string, number>();
-  const lowLinkByFile = new Map<string, number>();
-  const stack: string[] = [];
-  const onStack = new Set<string>();
-  const components: string[][] = [];
-  let nextIndex = 0;
-
-  function visit(file: string): void {
-    const index = nextIndex++;
-    indexByFile.set(file, index);
-    lowLinkByFile.set(file, index);
-    stack.push(file);
-    onStack.add(file);
-
-    for (const target of graph.get(file) ?? []) {
-      if (!indexByFile.has(target)) {
-        visit(target);
-        lowLinkByFile.set(file, Math.min(lowLinkByFile.get(file)!, lowLinkByFile.get(target)!));
-      } else if (onStack.has(target)) {
-        lowLinkByFile.set(file, Math.min(lowLinkByFile.get(file)!, indexByFile.get(target)!));
-      }
+  const graph = importGraphFromResolvedEdges(edges, VALUE_EDGES);
+  const selfCycleFiles = new Set(
+    graph.edges.filter((edge) => edge.sourceId === edge.targetId).map((edge) => edge.sourceId),
+  );
+  const components = getStronglyConnectedComponents(graph).filter(
+    (component) => component.length > 1 || selfCycleFiles.has(component[0]!.id),
+  );
+  const cycles = components.map((component) => {
+    const memberIds = component.map(({ id }) => id);
+    const componentGraph = getSubgraph(graph, memberIds);
+    const firstEdgeByFile = new Map<string, (typeof graph.edges)[number]>();
+    for (const edge of componentGraph.edges) {
+      if (!firstEdgeByFile.has(edge.sourceId)) firstEdgeByFile.set(edge.sourceId, edge);
     }
+    // Inside an SCC every file has an outgoing edge. DFS finds its first back edge before
+    // backtracking, so following only the first outgoing edge preserves the reported cycle.
+    const firstEdgeGraph = createGraph({
+      nodes: componentGraph.nodes,
+      edges: [...firstEdgeByFile.values()],
+    });
+    const path = [...genDFS(firstEdgeGraph, [...memberIds].sort()[0]!)].map(({ id }) => id);
+    const target = firstEdgeByFile.get(path.at(-1)!)!.targetId;
+    return [...path.slice(path.indexOf(target)), target];
+  });
 
-    if (lowLinkByFile.get(file) !== indexByFile.get(file)) return;
-    const component: string[] = [];
-    let member: string;
-    do {
-      member = stack.pop()!;
-      onStack.delete(member);
-      component.push(member);
-    } while (member !== file);
-    const selfCycle = component.length === 1 && graph.get(file)?.has(file);
-    if (component.length > 1 || selfCycle) components.push(component);
-  }
-
-  for (const file of graph.keys()) {
-    if (!indexByFile.has(file)) visit(file);
-  }
-  return components
-    .map((component) => findCyclePath(component, graph))
-    .sort((left, right) => left[0]!.localeCompare(right[0]!));
-}
-
-function findCyclePath(
-  component: readonly string[],
-  graph: ReadonlyMap<string, Set<string>>,
-): string[] {
-  const members = new Set(component);
-  const visited = new Set<string>();
-  const active = new Map<string, number>();
-  const stack: string[] = [];
-
-  function visit(file: string): string[] | null {
-    visited.add(file);
-    active.set(file, stack.length);
-    stack.push(file);
-    for (const target of graph.get(file) ?? []) {
-      if (!members.has(target)) continue;
-      const activeIndex = active.get(target);
-      if (activeIndex !== undefined) return [...stack.slice(activeIndex), target];
-      if (!visited.has(target)) {
-        const path = visit(target);
-        if (path) return path;
-      }
-    }
-    stack.pop();
-    active.delete(file);
-    return null;
-  }
-
-  for (const file of [...component].sort()) {
-    if (visited.has(file)) continue;
-    const path = visit(file);
-    if (path) return path;
-  }
-  throw new Error(`Expected a cycle inside strongly connected component: ${component.join(', ')}`);
+  return cycles.sort((left, right) => left[0]!.localeCompare(right[0]!));
 }
 
 function spineInversionPair(edge: ResolvedImportEdge): string | null {
@@ -558,48 +733,10 @@ export function largestTypeCycleSize(edges: readonly ResolvedImportEdge[]): numb
 
 /** Members of the largest value+type strongly-connected component, sorted. */
 export function largestTypeCycleMembers(edges: readonly ResolvedImportEdge[]): string[] {
-  const successors = new Map<string, string[]>();
-  for (const edge of edges) {
-    if (edge.dynamic) continue;
-    const list = successors.get(edge.file) ?? [];
-    list.push(edge.target);
-    successors.set(edge.file, list);
-  }
-
-  const index = new Map<string, number>();
-  const lowLink = new Map<string, number>();
-  const stack: string[] = [];
-  const onStack = new Set<string>();
-  let next = 0;
-  let biggest: string[] = [];
-
-  function visit(file: string): void {
-    index.set(file, next);
-    lowLink.set(file, next);
-    next++;
-    stack.push(file);
-    onStack.add(file);
-
-    for (const target of successors.get(file) ?? []) {
-      if (!index.has(target)) {
-        visit(target);
-        lowLink.set(file, Math.min(lowLink.get(file)!, lowLink.get(target)!));
-      } else if (onStack.has(target)) {
-        lowLink.set(file, Math.min(lowLink.get(file)!, index.get(target)!));
-      }
-    }
-
-    if (lowLink.get(file) !== index.get(file)) return;
-    const component: string[] = [];
-    let member: string;
-    do {
-      member = stack.pop()!;
-      onStack.delete(member);
-      component.push(member);
-    } while (member !== file);
-    if (component.length > biggest.length) biggest = component;
-  }
-
-  for (const file of successors.keys()) if (!index.has(file)) visit(file);
-  return biggest.sort();
+  return getStronglyConnectedComponents(importGraphFromResolvedEdges(edges, STATIC_EDGES))
+    .reduce<string[]>((largest, component) => {
+      if (component.length > largest.length) largest = component.map(({ id }) => id);
+      return largest;
+    }, [])
+    .sort();
 }

@@ -1,14 +1,17 @@
+import type { HostEnvironment } from '@agent-device/kernel/source-value';
 import { randomBytes } from 'node:crypto';
-import { createDaemonProxyServer } from '../../remote/daemon-proxy.ts';
-import { buildDaemonHttpBaseUrl } from '@agent-device/contracts/daemon-http';
+import { createDaemonProxyServer } from '@agent-device/proxy';
 import {
-  ensureDaemon,
-  resolveClientSettings,
-} from '../../daemon-client/daemon-client-lifecycle.ts';
+  buildDaemonHttpBaseUrl,
+  normalizeDaemonPublicOrigin,
+} from '@agent-device/contracts/daemon-http';
+import { ensureProxyUpstreamDaemon, formatDaemonTakeoverNotice } from '@agent-device/daemon-client';
 import { AppError } from '@agent-device/kernel/errors';
-import { colorize, supportsColor } from '../../commands/output/color.ts';
+import { escapeTerminalText } from '@agent-device/kernel/redaction';
+import { colorize, supportsColor } from '@agent-device/command-output';
 import type { CliFlags } from '@agent-device/contracts/command';
 import { writeCommandOutput } from './shared.ts';
+import { writeStderr } from '../process-exit.ts';
 import type { ClientCommandHandler } from './router-types.ts';
 
 type ProxyStartup = {
@@ -19,35 +22,43 @@ type ProxyStartup = {
   stateDir: string;
 };
 
-export const proxyCommand: ClientCommandHandler = async ({ positionals, flags }) => {
+export const proxyCommand: ClientCommandHandler = async ({
+  positionals,
+  flags,
+  host: clientHost,
+}) => {
   if (positionals.length > 0) {
     throw new AppError('INVALID_ARGS', 'proxy does not accept positional arguments.');
   }
-  const startup = await startProxy(flags);
-  await writeCommandOutput(flags, startup, () => renderProxyStartup(startup));
+  const startup = await startProxy(flags, clientHost);
+  await writeCommandOutput(flags, startup, () => renderProxyStartup(startup), {
+    terminalSafe: true,
+  });
   await waitForever();
   return true;
 };
 
-async function startProxy(flags: CliFlags): Promise<ProxyStartup> {
-  const settings = resolveClientSettings({
-    session: 'default',
-    command: 'proxy',
-    positionals: [],
-    flags: {
-      stateDir: flags.stateDir,
-      daemonBaseUrl: '',
-      daemonTransport: 'http',
-      daemonServerMode: 'http',
-    },
+async function startProxy(flags: CliFlags, clientHost: HostEnvironment): Promise<ProxyStartup> {
+  let publicOrigin: string | undefined;
+  if (flags.publicOrigin !== undefined) {
+    try {
+      publicOrigin = normalizeDaemonPublicOrigin(flags.publicOrigin);
+    } catch (error) {
+      throw new AppError('INVALID_ARGS', 'Invalid --public-origin', {}, error);
+    }
+  }
+  const daemon = await ensureProxyUpstreamDaemon({
+    stateDir: flags.stateDir,
+    host: clientHost,
+    onTakeover: writeDaemonTakeoverNotice,
   });
-  const daemon = await ensureDaemon(settings);
-  const upstreamBaseUrl = resolveLocalDaemonBaseUrl(daemon.info.httpPort);
+  const upstreamBaseUrl = resolveLocalDaemonBaseUrl(daemon.httpPort);
   const token = resolveProxyClientToken(flags);
   const server = createDaemonProxyServer({
     upstreamBaseUrl,
-    upstreamToken: daemon.info.token,
+    upstreamToken: daemon.token,
     clientToken: token,
+    publicOrigin,
   });
   const host = flags.proxyHost?.trim() || '127.0.0.1';
   const port = flags.proxyPort ?? 0;
@@ -62,7 +73,7 @@ async function startProxy(flags: CliFlags): Promise<ProxyStartup> {
     agentDeviceBaseUrl: buildDaemonHttpBaseUrl(proxyBaseUrl),
     token,
     upstreamBaseUrl,
-    stateDir: settings.paths.baseDir,
+    stateDir: daemon.stateDir,
   };
 }
 
@@ -97,7 +108,7 @@ export function renderProxyStartup(
   startup: ProxyStartup,
   options: { useColor?: boolean } = {},
 ): string {
-  const useColor = options.useColor ?? supportsColor();
+  const useColor = options.useColor ?? supportsColor(process.env, process.stdout);
   const checkmark = formatProxyOutputValue('✓', 'green', useColor);
   const proxyBaseUrl = formatProxyOutputValue(startup.proxyBaseUrl, 'cyan', useColor);
   const daemonBaseUrl = formatProxyOutputValue('<tunnel URL>', 'cyan', useColor);
@@ -117,7 +128,13 @@ function formatProxyOutputValue(
   format: Parameters<typeof colorize>[1],
   useColor: boolean,
 ): string {
-  return useColor ? colorize(value, format, { validateStream: false }) : value;
+  // The startup text is written raw to keep its colors, so a value is escaped with color off too.
+  return useColor ? colorize(value, format, { validateStream: false }) : escapeTerminalText(value);
+}
+
+/** The daemon ensuring is about to retire, written through the escaping CLI writer. */
+function writeDaemonTakeoverNotice(notice: Parameters<typeof formatDaemonTakeoverNotice>[0]): void {
+  writeStderr(formatDaemonTakeoverNotice(notice));
 }
 
 function waitForever(): Promise<never> {

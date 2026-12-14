@@ -1,91 +1,44 @@
 import type { SnapshotRuntimeAcquiredResult } from '@agent-device/contracts/interactor-types';
 import type {
   IosAcquisitionResidue,
-  IosProviderAcquisitionCapabilities,
+  IosCollapsedTabBarProbeFailure,
   IosProviderAcquisitionProducer,
-  IosSnapshotEvidenceAvailability,
   IosSnapshotLineage,
-  IosSnapshotProducer,
   IosViewportEvidence,
 } from '@agent-device/contracts/ios-snapshot';
 import { normalizeType } from '@agent-device/contracts/snapshot';
+import { snapshotProducerFacts } from '@agent-device/contracts/snapshot-producers';
 import { isPositiveFiniteRect } from '@agent-device/kernel/rect';
-import type { RawSnapshotNode, Rect } from '@agent-device/kernel/snapshot';
+import type {
+  RawSnapshotNode,
+  Rect,
+  SnapshotKeyboardBandFact,
+} from '@agent-device/kernel/snapshot';
 
 /**
- * The facts a *provider* acquisition leaves unproven, keyed only by the producers whose residue
- * this module derives.
- *
- * `apple-runner` and `simulator-ax-bridge` are absent by construction, not by omission: each
- * builds its own residue at the source (the bridge adapter emits `unavailable-fact: hittability`
- * on every capture; the runner presents and reports its own facts), so a row here would be a
- * declaration with no reader — which is how the table came to claim the bridge had hittability
- * evidence while every bridge-served `snapshot -i` printed the opposite (#2199). Keying the
- * record on {@link IosProviderAcquisitionProducer} makes that claim not compile.
+ * What a provider-derived producer leaves unproven: it hands over a bare tree, so it reports neither
+ * traversal depth nor hittability, and truncation only when its registry row says it observes it.
+ * `apple-runner` and `simulator-ax-bridge` build their own residue at the source (the bridge reader
+ * derives geometric `hittable` and emits `unavailable-fact: hittability` only when the viewport is
+ * missing), which is why {@link IosProviderAcquisitionProducer} admits neither (#2199).
  */
-const IOS_PROVIDER_ACQUISITION_CAPABILITY_VALUES = {
-  'appium-source': {
-    producer: 'appium-source',
-    acquisitionDepth: {
-      rawTraversal: { kind: 'incomplete' },
-      regularPresented: { kind: 'incomplete' },
-    },
-    hittabilityEvidence: 'unavailable',
-  },
-  'limrun-ios-tree': {
-    producer: 'limrun-ios-tree',
-    acquisitionDepth: {
-      rawTraversal: { kind: 'incomplete' },
-      regularPresented: { kind: 'incomplete' },
-    },
-    hittabilityEvidence: 'unavailable',
-  },
-} as const satisfies Record<IosProviderAcquisitionProducer, IosProviderAcquisitionCapabilities>;
-
-/**
- * Whether a producer observes truncation at all, for every iOS producer.
- *
- * This is the one capability the runner and the bridge genuinely need declared: a capture that
- * reported nothing about truncation is only "not truncated" when its producer would have noticed
- * (#2188 invariant 5), and `snapshotTruncationForResult` has to answer that for all four. It is a
- * table of its own rather than a column of the provider capabilities so that each producer states
- * this fact exactly once, in the only place that asks.
- *
- * The runner payload carries a required `truncated` boolean, and the bridge adapter rejects an
- * envelope without one and turns a true into a `truncated` residue — so both observe it.
- */
-const IOS_SNAPSHOT_TRUNCATION_EVIDENCE = {
-  'apple-runner': 'available',
-  'simulator-ax-bridge': 'available',
-  'appium-source': 'unavailable',
-  'limrun-ios-tree': 'unavailable',
-} as const satisfies Record<IosSnapshotProducer, IosSnapshotEvidenceAvailability>;
-
-export function iosSnapshotTruncationEvidence(
-  producer: IosSnapshotProducer,
-): IosSnapshotEvidenceAvailability {
-  return IOS_SNAPSHOT_TRUNCATION_EVIDENCE[producer];
-}
-
 function deriveIosSnapshotAcquisitionResidue(
-  producer: IosProviderAcquisitionCapabilities,
+  producer: IosProviderAcquisitionProducer,
   viewport: IosViewportEvidence,
+  collapsedTabBarProbeFailure: IosCollapsedTabBarProbeFailure | undefined,
 ): readonly IosAcquisitionResidue[] {
-  const residue: IosAcquisitionResidue[] = [];
-  if (producer.hittabilityEvidence === 'unavailable') {
-    residue.push({ kind: 'unavailable-fact', fact: 'hittability' });
-  }
-  if (
-    producer.acquisitionDepth.rawTraversal.kind === 'incomplete' ||
-    producer.acquisitionDepth.regularPresented.kind === 'incomplete'
-  ) {
-    residue.push({ kind: 'unavailable-fact', fact: 'acquisition-depth' });
-  }
-  if (iosSnapshotTruncationEvidence(producer.producer) === 'unavailable') {
+  const residue: IosAcquisitionResidue[] = [
+    { kind: 'unavailable-fact', fact: 'hittability' },
+    { kind: 'unavailable-fact', fact: 'acquisition-depth' },
+  ];
+  if (snapshotProducerFacts(producer)?.truncation !== 'available') {
     residue.push({ kind: 'unavailable-fact', fact: 'truncation' });
   }
   if (viewport.kind === 'missing') {
     residue.push({ kind: 'missing-viewport', reason: viewport.reason });
+  }
+  if (collapsedTabBarProbeFailure) {
+    residue.push({ kind: 'collapsed-tab-bar-probe-failed', reason: collapsedTabBarProbeFailure });
   }
   return Object.freeze(residue);
 }
@@ -95,10 +48,15 @@ export function createIosSnapshotAcquisition(
     producer: IosProviderAcquisitionProducer;
     nodes: readonly RawSnapshotNode[];
     viewport: IosViewportEvidence;
+    keyboard?: SnapshotKeyboardBandFact;
     lineage: IosSnapshotLineage;
+    /**
+     * Set when the provider left a collapsed tab bar unexpanded: a hit-test was rejected or timed
+     * out, or the hit-test budget ran out before a candidate with a tab bar's height was checked.
+     */
+    collapsedTabBarProbeFailure?: IosCollapsedTabBarProbeFailure;
   }>,
 ): SnapshotRuntimeAcquiredResult {
-  const producer = IOS_PROVIDER_ACQUISITION_CAPABILITY_VALUES[input.producer];
   return {
     stage: 'acquired',
     acquisition: {
@@ -106,8 +64,13 @@ export function createIosSnapshotAcquisition(
       intent: 'full',
       nodes: input.nodes,
       viewport: input.viewport,
+      ...(input.keyboard ? { keyboard: input.keyboard } : {}),
       lineage: input.lineage,
-      residue: deriveIosSnapshotAcquisitionResidue(producer, input.viewport),
+      residue: deriveIosSnapshotAcquisitionResidue(
+        input.producer,
+        input.viewport,
+        input.collapsedTabBarProbeFailure,
+      ),
     },
   };
 }

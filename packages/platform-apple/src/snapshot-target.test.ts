@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import { expect, test, vi } from 'vitest';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { createLocalAppleToolProvider, withAppleToolProvider } from './core/tool-provider.ts';
@@ -17,13 +18,12 @@ const signal = () => new AbortController().signal;
 
 function targetFixture() {
   const state = { pid: 42, launch: 'launch-a', start: 'start-a' as string | null };
-  const run = vi.fn(async (args: string[], _options?: { timeoutMs?: number }) => ({
-    stdout:
-      args[0] === 'spawn'
-        ? `90\t0\tUIKitApplication:com.example.app.beta[wrong][rb-legacy]\n${state.pid}\t0\tUIKitApplication:${app}[${state.launch}][rb-legacy]`
-        : JSON.stringify({
-            devices: { 'com.apple.CoreSimulator.SimRuntime.iOS-26-0': [{ udid: ios.id }] },
-          }),
+  const run = vi.fn(async (args: readonly string[], _options?: { timeoutMs?: number }) => ({
+    stdout: args.includes('spawn')
+      ? `90\t0\tUIKitApplication:com.example.app.beta[wrong][rb-legacy]\n${state.pid}\t0\tUIKitApplication:${app}[${state.launch}][rb-legacy]`
+      : JSON.stringify({
+          devices: { 'com.apple.CoreSimulator.SimRuntime.iOS-26-0': [{ udid: ios.id }] },
+        }),
     stderr: '',
     exitCode: 0,
   }));
@@ -35,14 +35,16 @@ function targetFixture() {
     }),
   );
   const provider = createLocalAppleToolProvider({ simctl: { run }, runCommand });
-  const resolve = createSimulatorSnapshotTargetResolver();
+  const { resolveTarget: resolve, refreshTarget: refresh } =
+    createSimulatorSnapshotTargetResolver();
   return {
     state,
     run,
     runCommand,
     provider,
     resolve,
-    discoveryCount: () => run.mock.calls.filter(([args]) => args[0] === 'spawn').length,
+    refresh,
+    discoveryCount: () => run.mock.calls.filter(([args]) => args.includes('spawn')).length,
   };
 }
 
@@ -53,7 +55,7 @@ test('an unchanged OS process reuses its exact app target without another simctl
     const second = await fixture.resolve(ios, app, signal());
     expect(second).toBe(first);
     expect(first).toEqual({
-      udid: ios.id,
+      simulator: { udid: ios.id, simulatorSetPath: undefined },
       runtime: 'com.apple.CoreSimulator.SimRuntime.iOS-26-0',
       pid: 42,
       generation: `42:UIKitApplication:${app}[launch-a][rb-legacy]:start-a`,
@@ -62,6 +64,22 @@ test('an unchanged OS process reuses its exact app target without another simctl
     });
     expect(fixture.discoveryCount()).toBe(1);
     expect(fixture.runCommand).toHaveBeenCalledTimes(2);
+  });
+});
+
+test('a target in a scoped simulator set carries that set to the bridge', async () => {
+  const fixture = targetFixture();
+  await withAppleToolProvider(fixture.provider, async () => {
+    const target = await fixture.resolve(
+      { ...ios, simulatorSetPath: '/tmp/scoped-set' },
+      app,
+      signal(),
+    );
+    expect(target.simulator.simulatorSetPath).toBe('/tmp/scoped-set');
+    expect(fixture.run.mock.calls.map(([args]) => args.slice(0, 2))).toEqual([
+      ['--set', '/tmp/scoped-set'],
+      ['--set', '/tmp/scoped-set'],
+    ]);
   });
 });
 
@@ -114,7 +132,7 @@ test('stale acquisition refresh explicitly bypasses an otherwise live cached tar
     await fixture.resolve(ios, app, signal());
     fixture.state.pid = 84;
     fixture.state.launch = 'launch-b';
-    const next = await fixture.resolve(ios, app, signal(), 'refresh');
+    const next = await fixture.refresh(ios, app, signal());
     expect(next.pid).toBe(84);
     expect(fixture.discoveryCount()).toBe(2);
   });
@@ -124,7 +142,7 @@ test('target facts stay within their runtime owner', async () => {
   const fixture = targetFixture();
   await withAppleToolProvider(fixture.provider, async () => {
     await fixture.resolve(ios, app, signal());
-    await createSimulatorSnapshotTargetResolver()(ios, app, signal());
+    await createSimulatorSnapshotTargetResolver().resolveTarget(ios, app, signal());
     expect(fixture.discoveryCount()).toBe(2);
   });
 });
@@ -140,13 +158,18 @@ test('an aborted request cannot reuse a cached target', async () => {
   });
 });
 
+/** The abort listeners still attached to a caller's signal, once its call has returned. */
+function abortListeners(signal: AbortSignal): number {
+  return getEventListeners(signal, 'abort').length;
+}
+
 function deferredSpawn(fixture: ReturnType<typeof targetFixture>) {
   let release!: () => void;
   const released = new Promise<void>((resolve) => {
     release = resolve;
   });
   const respond = fixture.run.getMockImplementation()!;
-  fixture.run.mockImplementation(async (args: string[]) =>
+  fixture.run.mockImplementation(async (args: readonly string[]) =>
     args[0] === 'spawn' ? await released.then(() => respond(args)) : await respond(args),
   );
   return release;
@@ -196,10 +219,34 @@ test('a cancelled caller leaves discovery running for the next capture', async (
   await withAppleToolProvider(fixture.provider, async () => {
     const controller = new AbortController();
     const cancelled = fixture.resolve(ios, app, controller.signal);
-    controller.abort(new Error('request-ended'));
-    await expect(cancelled).rejects.toThrow('request-ended');
+    const reason = new Error('request-ended');
+    controller.abort(reason);
+    // The caller spent its time waiting on discovery, so its cancellation names that readiness
+    // work (#2343) and keeps the caller's own reason as the cause.
+    await expect(cancelled).rejects.toMatchObject({
+      details: { reason: 'request_canceled', readinessPhase: 'target-discovery' },
+      cause: reason,
+    });
 
     release();
+    expect(await fixture.resolve(ios, app, signal())).toMatchObject({ pid: 42 });
+    expect(fixture.discoveryCount()).toBe(1);
+  });
+});
+
+test('a cancelled re-check of a known target keeps it and names no readiness work', async () => {
+  const fixture = targetFixture();
+  await withAppleToolProvider(fixture.provider, async () => {
+    await fixture.resolve(ios, app, signal());
+    const controller = new AbortController();
+    const reason = new Error('wait-deadline');
+    fixture.runCommand.mockImplementationOnce(async () => {
+      controller.abort(reason);
+      return { stdout: '', stderr: '', exitCode: 1 };
+    });
+
+    await expect(fixture.resolve(ios, app, controller.signal)).rejects.toBe(reason);
+
     expect(await fixture.resolve(ios, app, signal())).toMatchObject({ pid: 42 });
     expect(fixture.discoveryCount()).toBe(1);
   });
@@ -234,7 +281,7 @@ test('a failed runtime probe does not release the slot while the launch-job prob
   const fixture = targetFixture();
   const release = deferredSpawn(fixture);
   const respond = fixture.run.getMockImplementation()!;
-  fixture.run.mockImplementation(async (args: string[], options) =>
+  fixture.run.mockImplementation(async (args: readonly string[], options) =>
     args[0] === 'list'
       ? { stdout: '', stderr: 'simctl list failed', exitCode: 1 }
       : await respond(args, options),
@@ -258,6 +305,31 @@ test('a failed runtime probe does not release the slot while the launch-job prob
       await expect(fixture.resolve(ios, app, signal())).rejects.toMatchObject({
         details: { reason: 'simulator-runtime-probe-failed' },
       });
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('a discovery that settles leaves no timer or abort listener behind for its waiters', async () => {
+  const fixture = targetFixture();
+  const release = deferredSpawn(fixture);
+  vi.useFakeTimers();
+  try {
+    await withAppleToolProvider(fixture.provider, async () => {
+      const starting = new AbortController();
+      const joining = new AbortController();
+      const first = fixture.resolve(ios, app, starting.signal);
+      const second = fixture.resolve(ios, app, joining.signal);
+      await vi.advanceTimersByTimeAsync(0);
+
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.all([first, second]);
+
+      expect(abortListeners(starting.signal)).toBe(0);
+      expect(abortListeners(joining.signal)).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
     });
   } finally {
     vi.useRealTimers();

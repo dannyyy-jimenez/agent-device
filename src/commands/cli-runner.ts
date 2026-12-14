@@ -1,10 +1,19 @@
-import type { AgentDeviceClient, CommandRequestResult } from '../agent-device-client.ts';
-import { formatCliOutput } from './cli-output.ts';
-import { readInputFromCli } from './cli-grammar.ts';
-import { runCommand, type CommandName } from './command-surface.ts';
-import type { CliOutput } from './command-contract.ts';
+import {
+  formatCliOutput,
+  type CliOutput,
+  type CommandProgressState,
+} from '@agent-device/command-output';
+import { registerDiagnosticSensitiveValue } from '@agent-device/host-kit/diagnostics';
+import type { EnvMap } from '@agent-device/kernel/source-value';
+import type { CommandRequestResult } from '@agent-device/contracts/client';
+import { readFillTextFromStdin } from './interaction/fill-text-stdin.ts';
+import {
+  readInputFromCli,
+  runCommand,
+  type AgentDeviceClient,
+  type CommandName,
+} from '@agent-device/command-surface';
 import type { CliFlags } from '@agent-device/contracts/command';
-import type { CommandProgressState } from './command-progress.ts';
 
 type CliRunOptions = {
   client: AgentDeviceClient;
@@ -12,6 +21,8 @@ type CliRunOptions = {
   positionals: string[];
   flags: CliFlags;
   commandProgress?: CommandProgressState;
+  /** The CLI run's own host environment; output formatters read styling from it (#3794). */
+  env: EnvMap;
 };
 
 export async function runCliCommand(options: CliRunOptions): Promise<CommandRequestResult> {
@@ -23,6 +34,11 @@ export async function runCliCommandWithOutput(options: CliRunOptions): Promise<{
   cliOutput?: CliOutput;
 }> {
   const input = readInputFromCli(options.command, options.positionals, options.flags);
+  if (options.flags.textStdin) {
+    const text = await readFillTextFromStdin(process.stdin);
+    registerDiagnosticSensitiveValue(text);
+    input.text = text;
+  }
   const result = (await runCommand(options.client, options.command, input)) as CommandRequestResult;
   return {
     result,
@@ -31,6 +47,8 @@ export async function runCliCommandWithOutput(options: CliRunOptions): Promise<{
       input,
       result,
       progress: options.commandProgress,
+      env: options.env,
+      stderrIsTTY: Boolean(process.stderr.isTTY),
     }),
   };
 }

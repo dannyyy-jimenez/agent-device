@@ -1,7 +1,8 @@
 import { AppError } from '@agent-device/kernel/errors';
 import { buildInPageSwipeGesturePlan } from '@agent-device/contracts/scroll-gesture';
-import { isPositiveFiniteRect, pickLargestRect } from '@agent-device/kernel/rect';
-import type { Rect, SnapshotState } from '@agent-device/kernel/snapshot';
+import { intersectRects, isPositiveFiniteRect, pickLargestRect } from '@agent-device/kernel/rect';
+import type { Rect } from '@agent-device/kernel/snapshot';
+import type { SnapshotState } from '@agent-device/contracts/snapshot-model';
 import { pointInsideRect } from './shared.ts';
 import {
   findNearestScrollableAncestor,
@@ -18,7 +19,10 @@ import type {
 } from './program-ir.ts';
 import { operationContext } from './runtime-port-context.ts';
 import { resolveMaestroTarget } from './runtime-port-observation.ts';
-import { filterVisibleMaestroMatches, type MaestroPlatform } from './runtime-target-policy.ts';
+import {
+  filterVisibleMaestroMatches,
+  type MaestroRuntimePlatform,
+} from './runtime-target-policy.ts';
 import { createMaestroResolver } from './runtime-target-ranking.ts';
 import { resolveMaestroClickability } from './runtime-clickability.ts';
 import type { MaestroResolutionProbe } from './runtime-selector-resolution.ts';
@@ -26,7 +30,7 @@ import type {
   MaestroRuntimeOperations,
   MaestroSinglePointerGestureInput,
   MaestroSwipeOperation,
-  MaestroTargetResolution,
+  MaestroInputTargetResolution,
 } from './runtime-port-types.ts';
 
 /**
@@ -40,7 +44,7 @@ export function resolveMaestroScrollableGesture(
   selector: MaestroSelector,
   direction: MaestroDirection,
   durationMs: number,
-  platform: MaestroPlatform,
+  platform: MaestroRuntimePlatform,
   probe: MaestroResolutionProbe = {},
 ): { gesture: MaestroSinglePointerGestureInput; viewport: Rect } | undefined {
   const viewport = selectMaestroScrollableViewport(snapshot, selector, direction, platform, probe);
@@ -60,7 +64,7 @@ function selectMaestroScrollableViewport(
   snapshot: SnapshotState,
   selector: MaestroSelector,
   direction: MaestroDirection,
-  platform: MaestroPlatform,
+  platform: MaestroRuntimePlatform,
   probe: MaestroResolutionProbe,
 ): Rect | undefined {
   const vertical = direction === 'up' || direction === 'down';
@@ -121,14 +125,6 @@ function findLargestPositiveRect(
     }
   }
   return largest;
-}
-
-function intersectRects(left: Rect, right: Rect): Rect | undefined {
-  const x = Math.max(left.x, right.x);
-  const y = Math.max(left.y, right.y);
-  const width = Math.min(left.x + left.width, right.x + right.width) - x;
-  const height = Math.min(left.y + left.height, right.y + right.height) - y;
-  return width > 0 && height > 0 ? { x, y, width, height } : undefined;
 }
 
 function compareViewportAreaDescending(
@@ -307,7 +303,7 @@ function pointInViewport(
 }
 
 function targetSwipeEndpoints(
-  target: MaestroTargetResolution,
+  target: MaestroInputTargetResolution,
   direction: MaestroDirection,
   viewport: {
     readonly x: number;

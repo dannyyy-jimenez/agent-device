@@ -19,6 +19,25 @@ function action(
   };
 }
 
+test.each(['volume-down', 'android-keycode:300'])(
+  'TV action events retain button %s in summaries and details',
+  (button) => {
+    const press = action('tv-remote', { button, durationMs: 500 });
+    assert.equal(buildActionSummary(press), `Pressed TV remote ${button}`);
+    assert.equal(buildActionDetails(press).button, button);
+    assert.equal(buildActionDetails(press).durationMs, 500);
+  },
+);
+
+test.each(['volume-sideways', 'android-keycode:2147483648'])(
+  'TV action events omit invalid button %s',
+  (button) => {
+    const press = action('tv-remote', { button });
+    assert.equal(buildActionSummary(press), 'Used TV remote');
+    assert.equal(buildActionDetails(press).button, undefined);
+  },
+);
+
 test('scroll action events describe direction and distance', () => {
   const byPixels = action('scroll', {
     direction: 'down',
@@ -192,6 +211,24 @@ test('structural action events preserve navigation, viewport, keyboard, and gest
 
   assert.equal(buildActionSummary(back), 'Went back using system navigation');
   assert.equal(buildActionSummary(orientation), 'Rotated to landscape-left');
+
+  // An owner that reported no resulting rotation keeps the requested value, so
+  // the recorded action must not claim the device rotated.
+  const unconfirmedOrientation = action('orientation', {
+    action: 'orientation',
+    orientation: 'portrait',
+    confirmed: false,
+    warning:
+      'Requested portrait; the device owner reported no resulting orientation, so the rotation is unconfirmed.',
+    message: 'Rotation requested: portrait (unconfirmed)',
+  });
+  assert.equal(buildActionSummary(unconfirmedOrientation), 'Requested portrait (unconfirmed)');
+  const sensorOrientation = action('orientation', { action: 'orientation', orientation: 'auto' });
+  assert.equal(buildActionSummary(sensorOrientation), 'Rotation follows the device sensor');
+  assert.deepEqual(buildActionDetails(sensorOrientation), {
+    command: 'orientation',
+    orientation: 'auto',
+  });
   assert.equal(buildActionSummary(viewport), 'Set viewport to 402×874');
   assert.equal(buildActionSummary(keyboard), 'Dismissed keyboard');
   assert.equal(buildActionSummary(gesture), 'Ran pan gesture');
@@ -214,6 +251,13 @@ test('structural action events preserve navigation, viewport, keyboard, and gest
     x1: 10,
     y1: 20,
   });
+});
+
+test('argumentless system commands summarize without reading the result', () => {
+  assert.equal(buildActionSummary(action('home', {})), 'Went home');
+  assert.equal(buildActionSummary(action('app-switcher', {})), 'Opened app switcher');
+  assert.equal(buildActionSummary(action('action-button', {})), 'Pressed Action Button');
+  assert.equal(buildActionSummary(action('shake', {})), 'Shook the device');
 });
 
 // #1598: the keyboard-dismiss mechanism must show up in both the human
@@ -286,5 +330,84 @@ test('record and trace events expose only bounded artifact basenames', () => {
     action: 'stop',
     fileName: 'demo.mp4',
     showTouches: false,
+  });
+});
+
+test('lock-screen action events name the verified lock state', () => {
+  const lock = action('lock-screen', { action: 'lock-screen', state: 'locked' });
+  assert.equal(buildActionSummary(lock), 'Locked the screen');
+  assert.equal(
+    buildActionSummary(action('lock-screen', { action: 'lock-screen', state: 'unlocked' })),
+    'Unlocked the screen',
+  );
+  assert.equal(buildActionSummary(action('lock-screen', {})), 'Changed the lock screen');
+  assert.deepEqual(buildActionDetails(lock), { command: 'lock-screen', state: 'locked' });
+});
+
+test('lock-screen status action events report the state read, not a change', () => {
+  const status = (result: Record<string, unknown>) =>
+    action('lock-screen', result, { positionals: ['status'] });
+  assert.equal(
+    buildActionSummary(status({ action: 'lock-screen', state: 'locked' })),
+    'The screen is locked',
+  );
+  assert.equal(
+    buildActionSummary(status({ action: 'lock-screen', state: 'unlocked' })),
+    'The screen is unlocked',
+  );
+  assert.equal(buildActionSummary(status({})), 'Read the lock screen state');
+});
+
+test('telephony action events name the simulated event and carry neither number nor text', () => {
+  const sms = action(
+    'telephony',
+    {
+      action: 'sms',
+      number: '5551234',
+      textLength: 11,
+      message: 'Simulated an incoming SMS from 5551234',
+    },
+    { positionals: ['sms', '5551234', 'private msg'] },
+  );
+  const call = action('telephony', { action: 'call', number: '5551234' });
+  const cancel = action('telephony', { action: 'cancel', number: '5551234' });
+
+  assert.equal(buildActionSummary(sms), 'Simulated an incoming SMS');
+  assert.equal(buildActionSummary(call), 'Simulated an incoming call');
+  assert.equal(
+    buildActionSummary(action('telephony', { action: 'accept', number: '5551234' })),
+    'Accepted the simulated call',
+  );
+  assert.equal(buildActionSummary(cancel), 'Ended the simulated call');
+  assert.equal(buildActionSummary(action('telephony', {})), 'Simulated a telephony event');
+  assert.deepEqual(buildActionDetails(sms), {
+    command: 'telephony',
+    action: 'sms',
+    positionals: ['<arg>', '<arg>', '<arg>'],
+  });
+  const serialized = JSON.stringify(buildActionDetails(sms));
+  assert.equal(serialized.includes('5551234'), false);
+  assert.equal(serialized.includes('private msg'), false);
+});
+
+test('a cancelled multi-finger tap series records its kind and how many repetitions completed', () => {
+  const tap = action('gesture', {
+    kind: 'tap',
+    durationMs: 50,
+    pointerCount: 5,
+    count: 3,
+    completed: 1,
+    pauseMs: 100,
+    message: 'Tapped 5 points 1 of 3 times; the request was cancelled',
+  });
+  assert.equal(buildActionSummary(tap), 'Ran tap gesture');
+  assert.deepEqual(buildActionDetails(tap), {
+    command: 'gesture',
+    kind: 'tap',
+    durationMs: 50,
+    pointerCount: 5,
+    count: 3,
+    completed: 1,
+    pauseMs: 100,
   });
 });

@@ -23,7 +23,8 @@ export type MaestroControlCommandDescriptor =
   | {
       readonly kind: 'repeat';
       readonly source: MaestroSourceLocation;
-      readonly times: number | string;
+      readonly times?: number | string;
+      readonly while?: Extract<MaestroControlCommand, { kind: 'repeat' }>['while'];
     }
   | {
       readonly kind: 'retry';
@@ -138,6 +139,8 @@ export type MaestroEngineObserver = {
       runtimeMetrics?: MaestroRuntimeMetrics;
       error: unknown;
       artifactPaths: readonly string[];
+      /** Warnings accumulated before this failure, including skipped `optional` steps. */
+      warnings: readonly string[];
     },
   ): void;
 };
@@ -162,6 +165,14 @@ export type MaestroEngineOptions = {
   signal?: AbortSignal;
   observer?: MaestroEngineObserver;
   now?: () => number;
+  /**
+   * False for a flow accepted over the daemon's remote HTTP surface. `runScript`,
+   * `evalScript`, and JavaScript conditions run caller code through `node:vm`, which is not a
+   * security boundary — the bound context's prototype chain still resolves to host
+   * `Object`/`Function`, so an untrusted expression can escape. Undefined/true is
+   * trusted: CLI-invoked and daemon-local flows never carry this as false.
+   */
+  trustedScripts?: boolean;
 };
 
 export type MaestroEngineResult = {

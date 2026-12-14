@@ -1,7 +1,20 @@
-import { centerOfRect, type Point, type Rect } from '@agent-device/kernel/snapshot';
+import {
+  centerOfRect,
+  type Point,
+  type Rect,
+  type RawSnapshotNode,
+} from '@agent-device/kernel/snapshot';
 
 const RECT_COMPARE_FIELDS = ['x', 'y', 'width', 'height'] as const;
 const RECT_EQUALITY_TOLERANCE = 0.5;
+
+/**
+ * The band within which two independently captured rects count as ONE position. Wider than
+ * {@link areRectsApproximatelyEqual}'s band, which asks whether two values denote one point: this
+ * one asks whether capture rounding counts as motion, and 1 px is the drift a backend's own
+ * rounding can produce on a node that never moved.
+ */
+const CAPTURE_RECT_TOLERANCE_PX = 1;
 
 export function resolveRectCenter(rect: Rect | undefined): { x: number; y: number } | null {
   const normalized = normalizeRect(rect);
@@ -39,6 +52,46 @@ export function areRectsApproximatelyEqual(
   );
 }
 
+/**
+ * Whether two observations put a target at the SAME POSITION — the one rule that decides whether
+ * capture rounding counts as motion, for every comparison of rects captured at different instants.
+ *
+ * Normalizes through {@link normalizeRect} first, so a rect that reports no position (absent,
+ * non-finite, inverted) never compares equal to anything: absence is the surface having changed
+ * under the point, never agreement.
+ */
+export function areCapturedRectsAtSamePosition(
+  first: Rect | undefined,
+  second: Rect | undefined,
+): boolean {
+  const left = normalizeRect(first);
+  const right = normalizeRect(second);
+  if (!left || !right) return false;
+  return RECT_COMPARE_FIELDS.every(
+    (key) => Math.abs(left[key] - right[key]) <= CAPTURE_RECT_TOLERANCE_PX,
+  );
+}
+
+/**
+ * Whether `nested` lies inside `container` once the band of
+ * {@link areCapturedRectsAtSamePosition} absorbs capture rounding at each edge. The rects are
+ * observations captured at different instants, so the same normalization applies.
+ */
+export function isCapturedRectWithin(
+  nested: Rect | undefined,
+  container: Rect | undefined,
+): boolean {
+  const inner = normalizeRect(nested);
+  const outer = normalizeRect(container);
+  if (!inner || !outer) return false;
+  return (
+    inner.x >= outer.x - CAPTURE_RECT_TOLERANCE_PX &&
+    inner.y >= outer.y - CAPTURE_RECT_TOLERANCE_PX &&
+    inner.x + inner.width <= outer.x + outer.width + CAPTURE_RECT_TOLERANCE_PX &&
+    inner.y + inner.height <= outer.y + outer.height + CAPTURE_RECT_TOLERANCE_PX
+  );
+}
+
 export function pointInsideRect(rect: Rect): Point {
   return {
     x: interiorCoordinate(rect.x, rect.width),
@@ -47,10 +100,36 @@ export function pointInsideRect(rect: Rect): Point {
 }
 
 export function interiorCoordinate(origin: number, size: number): number {
-  // Preserve one-pixel edge controls instead of nudging coordinates outside
-  // tiny rects through normal center/bounds clamping.
-  if (size <= 1) return Math.floor(origin);
   const min = Math.ceil(origin);
-  const max = Math.floor(origin + size - 1);
+  const max = Math.ceil(origin + size) - 1;
+  if (min > max) return origin + size / 2;
   return Math.round(Math.min(max, Math.max(min, origin + size / 2)));
+}
+
+const nodeInteractionBounds = Symbol('snapshotNodeInteractionBounds');
+type NodeWithInteractionBounds = RawSnapshotNode & { [nodeInteractionBounds]?: Rect };
+
+/** Enumerable symbols survive node spreads while staying outside JSON snapshot output. */
+export function attachSnapshotNodeInteractionBounds<T extends RawSnapshotNode>(
+  node: T,
+  bounds: Rect,
+): T {
+  Object.defineProperty(node, nodeInteractionBounds, { value: bounds, enumerable: true });
+  return node;
+}
+
+export function readSnapshotNodeInteractionBounds(node: RawSnapshotNode): Rect | undefined {
+  return (node as NodeWithInteractionBounds)[nodeInteractionBounds];
+}
+
+/** structuredClone omits symbol properties, so cloned session nodes need their input authority restored. */
+export function copySnapshotNodeInteractionBounds(
+  source: readonly RawSnapshotNode[],
+  target: readonly RawSnapshotNode[],
+): void {
+  for (const [index, node] of source.entries()) {
+    const bounds = readSnapshotNodeInteractionBounds(node);
+    const copy = target[index];
+    if (bounds && copy) attachSnapshotNodeInteractionBounds(copy, bounds);
+  }
 }

@@ -5,7 +5,13 @@ import type { BackMode } from './back-mode.ts';
 import type { SelectorSnapshotCommandOptions } from './client-capture.ts';
 import type { DeviceCommandBaseOptions } from './client-connection.ts';
 import type { SettleCommandOptions } from './client-gesture.ts';
-import type { DeviceRotation } from './device-rotation.ts';
+import type {
+  HardwareButtonName,
+  OrientationRequest,
+  SetFoldPoseInput,
+  LockScreenAction,
+} from './device-rotation.ts';
+import type { TelephonyEventInput } from './telephony-input.ts';
 import type { TvRemoteButton } from './tv-remote.ts';
 
 export type WaitCommandTarget =
@@ -87,19 +93,38 @@ export type BackCommandOptions = DeviceCommandBaseOptions & {
 export type HomeCommandOptions = DeviceCommandBaseOptions;
 
 export type OrientationCommandOptions = DeviceCommandBaseOptions & {
-  orientation: DeviceRotation;
+  /** A fixed rotation, or `auto` to hand rotation back to the sensor (ADB-backed Android only). */
+  orientation: OrientationRequest;
 };
 
+export type FoldCommandOptions = DeviceCommandBaseOptions & SetFoldPoseInput;
+
 export type AppSwitcherCommandOptions = DeviceCommandBaseOptions;
+
+export type ActionButtonCommandOptions = DeviceCommandBaseOptions;
+
+export type ShakeCommandOptions = DeviceCommandBaseOptions;
 
 export type TvRemoteCommandOptions = DeviceCommandBaseOptions & {
   button: TvRemoteButton;
   durationMs?: number;
 };
 
-export type KeyboardCommandOptions = DeviceCommandBaseOptions & {
-  action?: 'status' | 'dismiss' | 'enter' | 'return';
+export type HardwareButtonCommandOptions = DeviceCommandBaseOptions & {
+  button: HardwareButtonName;
 };
+
+export type LockScreenCommandOptions = DeviceCommandBaseOptions & {
+  action: LockScreenAction;
+};
+
+export type TelephonyCommandOptions = DeviceCommandBaseOptions & TelephonyEventInput;
+
+export type KeyboardCommandOptions = DeviceCommandBaseOptions &
+  (
+    | { action?: 'status' | 'dismiss' | 'enter' | 'return'; key?: never; modifiers?: never }
+    | { action: 'press'; key: string; modifiers?: string }
+  );
 
 export type ClipboardCommandOptions =
   | (DeviceCommandBaseOptions & {
@@ -117,6 +142,12 @@ export type ReactNativeCommandOptions = DeviceCommandBaseOptions & {
 export type PrepareCommandOptions = DeviceCommandBaseOptions & {
   action: 'ios-runner';
   timeoutMs?: number;
+  /**
+   * Build or reuse the iOS simulator runner cache and stop, without resolving, booting, or claiming
+   * a device. Refuses an active session, an explicit device selector, a platform other than
+   * iOS, or a target other than mobile. The build is awaited (#5510).
+   */
+  prepareBuildOnly?: boolean;
 };
 
 export type DoctorCommandOptions = DeviceCommandBaseOptions & {

@@ -1,0 +1,36 @@
+import { AppError } from '@agent-device/kernel/errors';
+import type { SnapshotState } from '@agent-device/contracts/snapshot-model';
+import type { AgentDeviceRuntime, CommandContext } from '@agent-device/contracts/runtime-contract';
+import { toBackendContext } from '../../runtime-common.ts';
+
+/**
+ * A leaf shared by every interaction runtime module that needs a fresh (or session-cached) tree:
+ * `resolution.ts`'s ref/selector resolution, `selector-target-resolution.ts`'s acting selector lookup,
+ * `moving-target-gate.ts`'s re-observation, and `gestures.ts`'s viewport resolution.
+ * Deliberately self-contained — it imports no sibling of this directory, so those siblings can
+ * import it without ever risking a cycle back.
+ */
+
+export type InteractionSnapshot = {
+  snapshot: SnapshotState;
+};
+
+export async function captureInteractionSnapshot(
+  runtime: AgentDeviceRuntime,
+  options: CommandContext,
+  interactiveOnly: boolean,
+): Promise<InteractionSnapshot> {
+  if (!runtime.backend.captureSnapshot) {
+    throw new AppError('UNSUPPORTED_OPERATION', 'snapshot is not supported by this backend');
+  }
+  const sessionName = options.session ?? 'default';
+  const session = await runtime.sessions.get(sessionName);
+  if (!session) throw new AppError('SESSION_NOT_FOUND', 'No active session. Run open first.');
+  const result = await runtime.backend.captureSnapshot(toBackendContext(runtime, options), {
+    interactiveOnly,
+    includeRects: true,
+  });
+  const snapshot = result.snapshot;
+  await runtime.sessions.set({ ...session, snapshot });
+  return { snapshot };
+}

@@ -1,7 +1,7 @@
 /**
  * Progress events the daemon streams to a connected client while a request runs.
  *
- * These are wire values: `src/daemon/request-progress-protocol.ts` serializes them onto the
+ * These are wire values: `packages/daemon-contracts/src/request-progress-protocol.ts` serializes them onto the
  * response stream and the CLI reconstructs them before handing them to the replay-test
  * reporter registry. They therefore belong to neither side — the daemon's request-global
  * progress plumbing carries them, and the replay-test scheduler produces and interprets
@@ -48,6 +48,11 @@ export type CommandProgressEvent = {
   type: 'command';
   status: 'progress';
   message: string;
+  /**
+   * The status of a line that starts with a status marker (a doctor check). The message stays uncolored, and a client
+   * that renders color colors the marker after escaping the text.
+   */
+  marker?: 'pass' | 'fail' | 'warn' | 'skip';
 };
 
 export type RequestProgressEvent =

@@ -1,19 +1,38 @@
 import type { CommandFlags } from '@agent-device/contracts/command';
 import {
+  copySnapshotViewportEvidence,
   readSnapshotOcclusionContextEvidence,
+  readSnapshotTextInputGeometry,
+  attachSnapshotTextInputGeometry,
   snapshotCaptureAnnotationsFrom,
+  publicSnapshotCaptureAnnotations,
+  type AndroidSnapshotBackendMetadata,
 } from '@agent-device/contracts/capture';
 import { isAndroidInputMethodNode } from '@agent-device/contracts/android-input-ownership';
 import {
   attachRefs,
   buildSnapshotPresentationKey,
-  snapshotPresentationOptionsFromFlags,
+  SNAPSHOT_PRESENTATION_OPTION_KEYS,
+  snapshotOptionsFromFlags,
+  type SnapshotPresentation,
+  type SnapshotPresentationFlagInput,
+  type IosTargetActivation,
+  type PresentedSurface,
   type RawSnapshotNode,
+  type SnapshotKeyboardBandFact,
+  type SnapshotCaptureScale,
+  type SnapshotViewportSize,
+  type SnapshotQualityNote,
+} from '@agent-device/kernel/snapshot';
+import { isPositiveFiniteRect } from '@agent-device/kernel/rect';
+import {
+  snapshotRefMinting,
+  snapshotRoleDialect,
   type SnapshotBackend,
   type SnapshotCaptureProvenance,
   snapshotStateProvenance,
   type SnapshotState,
-} from '@agent-device/kernel/snapshot';
+} from '@agent-device/contracts/snapshot';
 import {
   annotateCoveredSnapshotNodes,
   annotateSnapshotNodesCoveredByPolicy,
@@ -21,8 +40,16 @@ import {
 import { coveredAndroidReplacementNodeIndexes } from './snapshot/android-replacement-surface-occlusion.ts';
 import { scopeSnapshotNodes } from './snapshot-desktop-projection.ts';
 import { normalizeSnapshotTree, pruneGroupNodes } from './snapshot-tree-ingestion.ts';
-import { iosSnapshotComparisonIdentityKey } from './ios-snapshot-planning.ts';
+import { iosSnapshotComparisonFacts } from './ios-snapshot-planning.ts';
+import type { IosSystemSurfaceProvenance } from '@agent-device/contracts/ios-system-surface';
 import type { IosSnapshotComparisonIdentity } from '@agent-device/contracts/ios-snapshot';
+
+/** The presentation `flags` capture with; absent flags read as the default full tree. */
+export function snapshotPresentationOptionsFromFlags(
+  flags: SnapshotPresentationFlagInput | undefined,
+): SnapshotPresentation {
+  return snapshotOptionsFromFlags(flags, SNAPSHOT_PRESENTATION_OPTION_KEYS);
+}
 
 /**
  * The ONE daemon assembly of a captured tree (ADR 0004 / #1797): normalize, group prune,
@@ -42,7 +69,22 @@ export function buildSnapshotState(
     nodes?: RawSnapshotNode[];
     truncated?: boolean;
     quality?: unknown;
+    qualityNotes?: SnapshotQualityNote[];
     comparisonIdentity?: IosSnapshotComparisonIdentity;
+    systemSurface?: IosSystemSurfaceProvenance;
+    /** Foreground repair this capture's own command performed (#2682). */
+    targetActivation?: IosTargetActivation;
+    /** The keyboard band the producer measured, carried to the state the tap guards read (#2660). */
+    keyboard?: SnapshotKeyboardBandFact;
+    /** The box the producer measured the rects in (#3182), carried to the response that reads this state. */
+    viewport?: SnapshotViewportSize;
+    /** Screenshot pixels per rect unit, carried beside `viewport` to every projection of this state. */
+    captureScale?: SnapshotCaptureScale;
+    /**
+     * iOS: the producer's reading of a modal presentation over the app (#3565), decided on the
+     * acquired tree so every projection of one screen carries the same value.
+     */
+    presentedSurface?: PresentedSurface;
   } & SnapshotCaptureProvenance,
   flags:
     | (Pick<CommandFlags, 'snapshotDepth' | 'snapshotInteractiveOnly' | 'snapshotRaw'> &
@@ -63,27 +105,84 @@ export function buildSnapshotState(
     flags?.snapshotScope && backendScopesAfterWire(data?.backend)
       ? scopeSnapshotNodes(normalizedNodes, flags.snapshotScope)
       : normalizedNodes;
-  const snapshotQuality = snapshotCaptureAnnotationsFrom(data).quality;
+  const annotations = snapshotCaptureAnnotationsFrom(data);
+  const presentation = snapshotPresentationOptionsFromFlags(flags);
+  const roleDialect = snapshotRoleDialect(data?.backend);
   const nodes = attachRefs(
     snapshotRaw
       ? scopedNodes
-      : annotateCoveredSnapshotNodes(scopedNodes, overlayOptionsForBackend(data?.backend)),
+      : annotateUnmeasuredSnapshotNodes(
+          annotateCoveredSnapshotNodes(scopedNodes, {
+            ...overlayOptionsForBackend(data?.backend),
+            producer: data?.producer,
+            roleDialect,
+          }),
+        ),
+    snapshotRefMinting(data),
+    roleDialect,
   );
+  const textInputGeometry = readSnapshotTextInputGeometry(data.nodes);
+  if (textInputGeometry) attachSnapshotTextInputGeometry(nodes, textInputGeometry);
+  copySnapshotViewportEvidence(data.nodes, nodes);
   return {
     nodes,
     truncated: data?.truncated,
     createdAt: Date.now(),
     ...snapshotStateProvenance(data),
-    ...(snapshotQuality ? { snapshotQuality } : {}),
-    ...(data.comparisonIdentity
-      ? { comparisonKey: iosSnapshotComparisonIdentityKey(data.comparisonIdentity) }
-      : {}),
-    presentationKey: buildSnapshotPresentationKey(snapshotPresentationOptionsFromFlags(flags)),
+    ...publicSnapshotCaptureAnnotations({
+      quality: annotations.quality,
+      qualityNotes: annotations.qualityNotes,
+    }),
+    ...iosSnapshotComparisonFacts(data.comparisonIdentity),
+    ...(data.systemSurface ? { systemSurface: data.systemSurface } : {}),
+    ...(data.presentedSurface ? { presentedSurface: data.presentedSurface } : {}),
+    ...(data.targetActivation ? { targetActivation: data.targetActivation } : {}),
+    ...(data.keyboard ? { keyboard: data.keyboard } : {}),
+    ...snapshotStateGeometry(data, annotations),
+    presentationKey: buildSnapshotPresentationKey(presentation),
+    presentation,
     // Only broad Android snapshots become freshness baselines. If the user asked for a scoped
     // or filtered view, preserve that output contract but avoid pretending it is safe for
     // route-level comparisons on the next capture.
     comparisonSafe: isAndroidComparisonSafeSnapshot(data?.backend, flags),
   };
+}
+
+function snapshotStateGeometry(
+  data: Readonly<{ viewport?: SnapshotViewportSize; captureScale?: SnapshotCaptureScale }>,
+  annotations: Readonly<{ androidSnapshot?: AndroidSnapshotBackendMetadata }>,
+): Pick<SnapshotState, 'viewport' | 'captureScale' | 'rectUnitsPerDp'> {
+  return {
+    ...(data.viewport ? { viewport: data.viewport } : {}),
+    ...(data.captureScale ? { captureScale: data.captureScale } : {}),
+    ...(isUsableUnitScale(annotations.androidSnapshot?.pixelDensity)
+      ? { rectUnitsPerDp: annotations.androidSnapshot?.pixelDensity }
+      : {}),
+  };
+}
+
+/** Only a real density read converts a dp constant; anything else leaves the rects in their own units. */
+function isUsableUnitScale(value: number | undefined): boolean {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+/**
+ * The hint a node carries when the rect it is published with has no area. That is not evidence
+ * that the node is off screen, but nothing confirms that it is on screen either: a scroll view
+ * keeps its scrolled-out content in the tree with a zero-area frame (#4451), as SpringBoard keeps
+ * another page's icons (#3841).
+ */
+const UNMEASURED_PRESENTATION_HINT = 'unmeasured';
+
+function annotateUnmeasuredSnapshotNodes(nodes: RawSnapshotNode[]): RawSnapshotNode[] {
+  return nodes.map((node) =>
+    node.rect && !isPositiveFiniteRect(node.rect)
+      ? {
+          ...node,
+          presentationHints: [...(node.presentationHints ?? []), UNMEASURED_PRESENTATION_HINT],
+        }
+      : node,
+  );
 }
 
 function annotateBackendReplacementSurfaces(

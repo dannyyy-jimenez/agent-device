@@ -1,4 +1,12 @@
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
+
+export const SCREENSHOT_SCREEN_MASKS = ['black'] as const;
+export type ScreenshotScreenMask = (typeof SCREENSHOT_SCREEN_MASKS)[number];
+
+export function readScreenshotScreenMask(value: unknown): ScreenshotScreenMask | undefined {
+  if (value === undefined || value === 'black') return value;
+  throw new AppError('INVALID_ARGS', '--screen-mask must be black');
+}
 
 export const SCREENSHOT_SCALE_LIMITS = { min: 0.01, max: 1 } as const;
 
@@ -52,51 +60,91 @@ export function validateNoRetiredScreenshotMaxSize(
  * reason, not a runtime failure.
  */
 export const SCREENSHOT_CROP_REASONS = {
-  selectorInvalid: 'CROP_SELECTOR_INVALID',
-  targetNotFound: 'CROP_TARGET_NOT_FOUND',
-  targetAmbiguous: 'CROP_TARGET_AMBIGUOUS',
-  captureUnreadable: 'CROP_CAPTURE_UNREADABLE',
-  captureIncomplete: 'CROP_CAPTURE_INCOMPLETE',
-  emptyIntersection: 'CROP_EMPTY_INTERSECTION',
-  partialIntersection: 'CROP_PARTIAL_INTERSECTION',
-  targetNotAccepted: 'CROP_TARGET_NOT_ACCEPTED',
-  frameMismatch: 'CROP_FRAME_MISMATCH',
-  pendingPixelIdentityEvidence: 'PENDING_PIXEL_IDENTITY_EVIDENCE',
-} as const;
+  // The `--crop-on` value is not a valid selector expression.
+  selectorInvalid: { reason: 'CROP_SELECTOR_INVALID' },
+  // No element matches the `--crop-on` selector.
+  targetNotFound: { reason: 'CROP_TARGET_NOT_FOUND' },
+  // More than one element matches the `--crop-on` selector.
+  targetAmbiguous: { reason: 'CROP_TARGET_AMBIGUOUS' },
+  // The snapshot taken for `--crop-on` was too sparse to read as the screen.
+  captureUnreadable: { reason: 'CROP_CAPTURE_UNREADABLE' },
+  // The snapshot taken for `--crop-on` was truncated, so a missing match is not proven.
+  captureIncomplete: { reason: 'CROP_CAPTURE_INCOMPLETE' },
+  // The target frame covers no pixel of the capture.
+  emptyIntersection: { reason: 'CROP_EMPTY_INTERSECTION' },
+  // The target frame extends past the image, so the crop was clipped; a warning, not a failure.
+  partialIntersection: { reason: 'CROP_PARTIAL_INTERSECTION' },
+  // `--crop-on` is not supported on this device, surface, or snapshot backend.
+  targetNotAccepted: { reason: 'CROP_TARGET_NOT_ACCEPTED' },
+  // `--crop-on` was combined with `--overlay-refs` or `--fullscreen`, which move the captured
+  // frame.
+  frameMismatch: { reason: 'CROP_FRAME_MISMATCH' },
+  // The `details.rejectionReason` of a target whose crop is not yet verified against an independent
+  // capture.
+  pendingPixelIdentityEvidence: { reason: 'PENDING_PIXEL_IDENTITY_EVIDENCE' },
+} as const satisfies ReasonTable<'screenshot'>;
 
 export type ScreenshotCropReason =
-  (typeof SCREENSHOT_CROP_REASONS)[keyof typeof SCREENSHOT_CROP_REASONS];
+  (typeof SCREENSHOT_CROP_REASONS)[keyof typeof SCREENSHOT_CROP_REASONS]['reason'];
+
+/**
+ * Machine-readable `screenshot --fullscreen` refusal reason. Every macOS surface captured through
+ * the helper (every `--surface` other than `app`) always reads the main display; an explicit
+ * `--fullscreen` on one of them names a frame the capture cannot vary, so it is refused with this
+ * reason in `error.details.reason` rather than silently ignored.
+ */
+export const SCREENSHOT_FULLSCREEN_REASONS = {
+  // `--fullscreen` names a macOS helper surface, which always captures the main display.
+  macOsHelperSurfaceFixedFrame: {
+    reason: 'SCREENSHOT_FULLSCREEN_MACOS_HELPER_SURFACE_FIXED_FRAME',
+  },
+} as const satisfies ReasonTable<'screenshot'>;
+
+export type ScreenshotFullscreenReason =
+  (typeof SCREENSHOT_FULLSCREEN_REASONS)[keyof typeof SCREENSHOT_FULLSCREEN_REASONS]['reason'];
+
+/** The capture paths a screenshot can name instead of the platform default. */
+export const SCREENSHOT_CAPTURE_BACKENDS = ['runner'] as const;
+
+export type ScreenshotCaptureBackend = (typeof SCREENSHOT_CAPTURE_BACKENDS)[number];
 
 export const SCREENSHOT_COMMAND_FLAG_KEYS = [
   'out',
   'overlayRefs',
   'screenshotCropOn',
   'screenshotPixelDensity',
+  'screenshotScreenMask',
   'screenshotFullscreen',
   'screenshotScale',
   'screenshotNoStabilize',
   'screenshotNormalizeStatusBar',
+  'screenshotCaptureBackend',
 ] as const;
 
 export const SCREENSHOT_ACTION_FLAG_KEYS = [
   'screenshotCropOn',
   'screenshotPixelDensity',
+  'screenshotScreenMask',
   'screenshotFullscreen',
   'screenshotScale',
   'screenshotNoStabilize',
   'screenshotNormalizeStatusBar',
+  'screenshotCaptureBackend',
 ] as const;
 
 type ScreenshotSpecificFlagKey = (typeof SCREENSHOT_ACTION_FLAG_KEYS)[number];
 
 type ScreenshotSpecificFlagDefinition = {
   key: ScreenshotSpecificFlagKey;
-  names: readonly string[];
-  type: 'boolean' | 'int' | 'number' | 'string';
+  names: readonly [string, ...string[]];
+  type: 'boolean' | 'int' | 'number' | 'string' | 'enum';
+  enumValues?: readonly string[];
   min?: number;
   max?: number;
   usageLabel: string;
   usageDescription: string;
+  projectConfig: boolean;
+  recorded: boolean;
 };
 
 export const SCREENSHOT_SPECIFIC_FLAG_DEFINITIONS: readonly ScreenshotSpecificFlagDefinition[] = [
@@ -107,6 +155,8 @@ export const SCREENSHOT_SPECIFIC_FLAG_DEFINITIONS: readonly ScreenshotSpecificFl
     usageLabel: '--crop-on <selector-expression>',
     usageDescription:
       'Screenshot: crop the capture to the frame of the selector resolved on the same screen',
+    projectConfig: false,
+    recorded: true,
   },
   {
     key: 'screenshotPixelDensity',
@@ -115,7 +165,20 @@ export const SCREENSHOT_SPECIFIC_FLAG_DEFINITIONS: readonly ScreenshotSpecificFl
     min: 1,
     usageLabel: '--pixel-density <n>',
     usageDescription:
-      'Screenshot: output PNG pixel density in pixels per logical point (currently supported on iOS simulators)',
+      'Screenshot: output PNG pixel density in pixels per logical point; iOS-family simulators only, other targets refuse it',
+    projectConfig: true,
+    recorded: true,
+  },
+  {
+    key: 'screenshotScreenMask',
+    names: ['--screen-mask'],
+    type: 'enum',
+    enumValues: SCREENSHOT_SCREEN_MASKS,
+    usageLabel: '--screen-mask <black>',
+    usageDescription:
+      'Screenshot or live screenshot diff: fill the iOS simulator screen outline with black; requires simctl capture',
+    projectConfig: false,
+    recorded: true,
   },
   {
     key: 'screenshotFullscreen',
@@ -124,6 +187,8 @@ export const SCREENSHOT_SPECIFIC_FLAG_DEFINITIONS: readonly ScreenshotSpecificFl
     usageLabel: '--fullscreen, --full, -f',
     usageDescription:
       'Screenshot: on web capture the full page; on macOS app sessions capture the full desktop instead of the app window',
+    projectConfig: true,
+    recorded: true,
   },
   {
     key: 'screenshotScale',
@@ -134,6 +199,8 @@ export const SCREENSHOT_SPECIFIC_FLAG_DEFINITIONS: readonly ScreenshotSpecificFl
     usageLabel: '--scale <0.01-1>',
     usageDescription:
       'Screenshot: resize both dimensions by this factor (or use AGENT_DEVICE_SCREENSHOT_SCALE)',
+    projectConfig: true,
+    recorded: true,
   },
   {
     key: 'screenshotNoStabilize',
@@ -141,7 +208,9 @@ export const SCREENSHOT_SPECIFIC_FLAG_DEFINITIONS: readonly ScreenshotSpecificFl
     type: 'boolean',
     usageLabel: '--no-stabilize',
     usageDescription:
-      'Screenshot: skip Android demo-mode/status-bar stabilization and settle delay for low-latency capture loops',
+      'Screenshot: capture immediately without Android status-bar stabilization (the default)',
+    projectConfig: true,
+    recorded: true,
   },
   {
     key: 'screenshotNormalizeStatusBar',
@@ -149,7 +218,20 @@ export const SCREENSHOT_SPECIFIC_FLAG_DEFINITIONS: readonly ScreenshotSpecificFl
     type: 'boolean',
     usageLabel: '--normalize-status-bar',
     usageDescription:
-      'Screenshot: on iOS simulators temporarily normalize status-bar chrome for deterministic screenshot diffs',
+      'Screenshot: temporarily normalize iOS simulator or ADB-backed Android status-bar chrome for deterministic screenshot diffs; ADB-backed Android waits for transient UI to fade',
+    projectConfig: true,
+    recorded: true,
+  },
+  {
+    key: 'screenshotCaptureBackend',
+    names: ['--capture-backend'],
+    type: 'enum',
+    enumValues: SCREENSHOT_CAPTURE_BACKENDS,
+    usageLabel: '--capture-backend runner',
+    usageDescription:
+      'Screenshot: on Apple targets capture through the XCTest runner (XCUIScreen), which leaves out the simulator-drawn Dynamic Island, instead of simctl; refused on other platforms, provider sessions and macOS surfaces the helper captures, and with --pixel-density, --screen-mask and --normalize-status-bar',
+    projectConfig: true,
+    recorded: false,
   },
 ];
 
@@ -190,48 +272,58 @@ export type ScreenshotRequestFlags = {
   overlayRefs?: boolean;
   screenshotCropOn?: string;
   screenshotPixelDensity?: number;
+  screenshotScreenMask?: ScreenshotScreenMask;
   screenshotFullscreen?: boolean;
   screenshotScale?: number;
   screenshotNoStabilize?: boolean;
   screenshotNormalizeStatusBar?: boolean;
+  screenshotCaptureBackend?: ScreenshotCaptureBackend;
 };
 
 export type ScreenshotDispatchFlags = Pick<
   ScreenshotRequestFlags,
   | 'screenshotPixelDensity'
+  | 'screenshotScreenMask'
   | 'screenshotFullscreen'
   | 'screenshotNoStabilize'
   | 'screenshotNormalizeStatusBar'
+  | 'screenshotCaptureBackend'
 >;
 
 export type ScreenshotRuntimeFlags = Pick<
   ScreenshotRequestFlags,
   | 'screenshotCropOn'
   | 'screenshotPixelDensity'
+  | 'screenshotScreenMask'
   | 'screenshotFullscreen'
   | 'screenshotScale'
   | 'screenshotNoStabilize'
   | 'screenshotNormalizeStatusBar'
+  | 'screenshotCaptureBackend'
 >;
 
 export type ScreenshotPublicOptions = {
   overlayRefs?: boolean;
   cropOn?: string;
   pixelDensity?: number;
+  screenMask?: ScreenshotScreenMask;
   fullscreen?: boolean;
   scale?: number;
   stabilize?: boolean;
   normalizeStatusBar?: boolean;
+  captureBackend?: ScreenshotCaptureBackend;
 };
 
 export type ScreenshotRuntimeOptions = {
   overlayRefs?: boolean;
   cropOn?: string;
   pixelDensity?: number;
+  screenMask?: ScreenshotScreenMask;
   fullscreen?: boolean;
   scale?: number;
   stabilize?: boolean;
   normalizeStatusBar?: boolean;
+  captureBackend?: ScreenshotCaptureBackend;
 };
 
 export function screenshotOptionsFromFlags(
@@ -241,10 +333,13 @@ export function screenshotOptionsFromFlags(
     overlayRefs: flags?.overlayRefs,
     cropOn: flags?.screenshotCropOn,
     pixelDensity: flags?.screenshotPixelDensity,
+    screenMask: readScreenshotScreenMask(flags?.screenshotScreenMask),
     fullscreen: flags?.screenshotFullscreen,
     scale: flags?.screenshotScale,
-    stabilize: flags?.screenshotNoStabilize ? false : undefined,
+    stabilize:
+      flags?.screenshotNoStabilize === undefined ? undefined : !flags.screenshotNoStabilize,
     normalizeStatusBar: flags?.screenshotNormalizeStatusBar,
+    captureBackend: flags?.screenshotCaptureBackend,
   });
 }
 
@@ -255,12 +350,17 @@ export function screenshotFlagsFromOptions(
     overlayRefs: options.overlayRefs,
     screenshotCropOn: options.screenshotCropOn ?? options.cropOn,
     screenshotPixelDensity: options.screenshotPixelDensity ?? options.pixelDensity,
+    screenshotScreenMask: readScreenshotScreenMask(
+      options.screenshotScreenMask ?? options.screenMask,
+    ),
     screenshotFullscreen: options.screenshotFullscreen ?? options.fullscreen,
     screenshotScale: options.screenshotScale,
     screenshotNoStabilize:
-      options.screenshotNoStabilize ?? (options.stabilize === false ? true : undefined),
+      options.screenshotNoStabilize ??
+      (options.stabilize === undefined ? undefined : !options.stabilize),
     screenshotNormalizeStatusBar:
       options.screenshotNormalizeStatusBar ?? options.normalizeStatusBar,
+    screenshotCaptureBackend: options.screenshotCaptureBackend ?? options.captureBackend,
   });
 }
 
@@ -295,11 +395,15 @@ export function appendScreenshotScriptFlags(
   if (typeof flags?.screenshotPixelDensity === 'number') {
     parts.push('--pixel-density', String(flags.screenshotPixelDensity));
   }
+  if (flags?.screenshotScreenMask !== undefined) {
+    parts.push('--screen-mask', readScreenshotScreenMask(flags.screenshotScreenMask)!);
+  }
   if (flags?.screenshotFullscreen) parts.push('--fullscreen');
   if (typeof flags?.screenshotScale === 'number') {
     parts.push('--scale', String(flags.screenshotScale));
   }
   if (flags?.screenshotNoStabilize) parts.push('--no-stabilize');
+  if (flags?.screenshotNoStabilize === false) parts.push('--no-stabilize=false');
   if (flags?.screenshotNormalizeStatusBar) parts.push('--normalize-status-bar');
 }
 
@@ -310,6 +414,12 @@ export function readScreenshotScriptFlag(params: {
 }): { handled: true; nextIndex: number } | { handled: false } {
   const { args, flags, index } = params;
   const token = args[index];
+  if (token === '--screen-mask') {
+    const value = args[index + 1];
+    if (value === undefined) throw new AppError('INVALID_ARGS', '--screen-mask requires black');
+    flags.screenshotScreenMask = readScreenshotScreenMask(value);
+    return { handled: true, nextIndex: index + 1 };
+  }
   if (token === RETIRED_SCREENSHOT_MAX_SIZE.cliToken) {
     throw new AppError('INVALID_ARGS', RETIRED_SCREENSHOT_MAX_SIZE.migration.screenshot);
   }
@@ -330,6 +440,10 @@ function readScreenshotBooleanScriptFlag(
   flags: Partial<ScreenshotRequestFlags>,
   index: number,
 ): { handled: true; nextIndex: number } | undefined {
+  if (token === '--no-stabilize=false') {
+    flags.screenshotNoStabilize = false;
+    return { handled: true, nextIndex: index };
+  }
   const definition = SCREENSHOT_SCRIPT_BOOLEAN_FLAGS.find((entry) =>
     entry.tokens.some((candidate) => candidate === token),
   );

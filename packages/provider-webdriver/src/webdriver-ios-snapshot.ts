@@ -1,23 +1,19 @@
+import { interpretIosNode } from '@agent-device/capture-kit/ios-node-interpretation';
 import {
   createIosSnapshotAcquisition,
   resolveIosViewportEvidenceFromRoots,
 } from '@agent-device/capture-kit/ios-snapshot-acquisition';
 import type { SnapshotRuntimeAcquiredResult } from '@agent-device/contracts/interactor-types';
-import type { WebDriverClient } from './webdriver-client.ts';
+import { acquireProviderKeyboard } from '@agent-device/contracts/tap-keyboard-occlusion';
 import { parseWebDriverSourceFacts } from './webdriver-source.ts';
 
 const APPIUM_PRODUCER = 'appium-source' as const;
 
-export async function captureWebDriverIosSnapshot(
-  client: Pick<WebDriverClient, 'source'>,
-  targetId?: string,
-): Promise<SnapshotRuntimeAcquiredResult> {
-  return acquireWebDriverIosSnapshot(await client.source(), targetId);
-}
-
+/** Turns one already-read Appium page source into acquired iOS facts. */
 export function acquireWebDriverIosSnapshot(
   source: string,
   targetId?: string,
+  visibility?: boolean | 'unsupported' | 'failed',
 ): SnapshotRuntimeAcquiredResult {
   const sourceFacts = parseWebDriverSourceFacts(source);
   const viewport =
@@ -25,8 +21,12 @@ export function acquireWebDriverIosSnapshot(
     ({ kind: 'missing', reason: 'not-provided' } as const);
   return createIosSnapshotAcquisition({
     producer: APPIUM_PRODUCER,
-    nodes: sourceFacts.nodes,
     viewport,
+    ...acquireProviderKeyboard({
+      nodes: sourceFacts.nodes.map((node) => interpretIosNode(node)),
+      viewport: viewport.kind === 'missing' ? null : viewport.rect,
+      visibility,
+    }),
     lineage: targetId ? { targetId } : {},
   });
 }

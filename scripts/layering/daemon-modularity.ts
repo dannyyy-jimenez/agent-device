@@ -1,10 +1,11 @@
 import path from 'node:path';
+import { DAEMON_SOURCE_ROOT } from './tracked-sources.ts';
 import {
   INTERACTION_RETIRED_HANDLER_PATHS,
   LOGICAL_MODULE_POLICIES,
   matchesDeclaredRoot,
-  SESSION_LIFECYCLE_RETIRED_HANDLER_PATHS,
-  SESSION_OBSERVABILITY_RETIRED_HANDLER_PATHS,
+  SESSION_LIFECYCLE_RETIRED_PATHS,
+  SESSION_OBSERVABILITY_RETIRED_PATHS,
   SNAPSHOT_EXECUTION_RETIRED_HANDLER_PATHS,
   type LogicalModulePolicy,
 } from './architecture-ownership.ts';
@@ -12,40 +13,21 @@ import { targetDagZone, type LayeringViolation, type ResolvedImportEdge } from '
 import type { LayeringRatchets } from './ratchet-reference.ts';
 
 // R7 ownership pressure and the largest type cycle (whole and per zone) are ratcheted against the
-// merge-base with origin/main (`ratchet-reference.ts`); the importer membership below stays a
-// recorded list, because it names files rather than counting them.
-export const DAEMON_MODULARITY_BASELINE = {
-  externalDaemonTypesImporters: [
-    'src/client/client-normalizers.ts',
-    // #2342 relocated the daemon client to `src/daemon-client/`. These five edges are unchanged
-    // by that move — the client has always built `DaemonRequest` and read `DaemonResponse`, it
-    // simply sat inside `src/daemon/` and so fell under the prefix skip below. Naming the files
-    // is stronger than letting a folder prefix hide them: the set can only shrink, so a new
-    // `src/daemon-client/` module reaching `session-state.ts` or the daemon-private request half
-    // still fails this gate. Reducing these five means giving the client a neutral request
-    // contract, which is a type change, not a relocation.
-    'src/daemon-client/daemon-client-lifecycle.ts',
-    'src/daemon-client/daemon-client-progress.ts',
-    'src/daemon-client/daemon-client-rpc.ts',
-    'src/daemon-client/daemon-client-transport.ts',
-    'src/daemon-client/daemon-client.ts',
-    'src/remote/daemon-artifacts.ts',
-  ],
-} as const;
+// merge-base with origin/main (`ratchet-reference.ts`).
 
 // The modules that own the daemon's dispatch vocabulary since #2338 split `daemon/types.ts`:
-// the request shape, its wire-only half, and the live session record. All three are ratcheted
-// together, so moving a symbol between them cannot reopen the boundary to a new outside zone.
+// the request shape and the live session record (the wire-only half moved to
+// `@agent-device/contracts/command` as `DaemonWireRequest`). Production code
+// outside the daemon may import neither.
 const DAEMON_TYPE_MODULES: readonly string[] = [
-  'src/daemon/daemon-request.ts',
-  'src/daemon/daemon-request-wire.ts',
-  'src/daemon/session-state.ts',
+  'packages/daemon/src/core/daemon-request.ts',
+  'packages/daemon/src/core/session-state.ts',
 ];
 
 const ENGINE_FILE_PREFIXES = [
   'packages/ad-replay/src/',
   'packages/maestro/src/',
-  'src/daemon/replay/internal/',
+  'packages/replay-port/src/daemon-port/',
   'packages/replay-test/src/',
 ] as const;
 
@@ -81,8 +63,8 @@ export function checkRetiredSessionLifecyclePaths(
 ): LayeringViolation[] {
   return checkRetiredHandlerPaths(
     sourceFiles,
-    SESSION_LIFECYCLE_RETIRED_HANDLER_PATHS,
-    /^src\/daemon\/handlers\/session-(?:open|close)(?:-[^/]+)?\.ts$/,
+    SESSION_LIFECYCLE_RETIRED_PATHS,
+    /^packages\/daemon\/src\/handlers\/session-(?:open|close)(?:-[^/]+)?\.ts$/,
     'session lifecycle',
   );
 }
@@ -92,8 +74,8 @@ export function checkRetiredSessionObservabilityPaths(
 ): LayeringViolation[] {
   return checkRetiredHandlerPaths(
     sourceFiles,
-    SESSION_OBSERVABILITY_RETIRED_HANDLER_PATHS,
-    /^src\/daemon\/handlers\/session-(?:observability|perf|logs|events|network|audio)(?:-[^/]+)?\.ts$/,
+    SESSION_OBSERVABILITY_RETIRED_PATHS,
+    /^packages\/daemon\/src\/handlers\/session-(?:observability|perf|logs|events|network|audio)(?:-[^/]+)?\.ts$/,
     'session observability',
   );
 }
@@ -131,9 +113,9 @@ export function checkRetiredInteractionPaths(sourceFiles: readonly string[]): La
   return checkRetiredHandlerPaths(
     sourceFiles,
     INTERACTION_RETIRED_HANDLER_PATHS,
-    /^src\/daemon\/handlers\/(?:find|interaction)(?:-[^/]+)?\.ts$/,
+    /^packages\/daemon\/src\/handlers\/(?:find|interaction)(?:-[^/]+)?\.ts$/,
     'interaction handler',
-    'Keep route implementations behind src/daemon/interaction/index.ts instead of rebuilding a handler-owned interaction surface.',
+    'Keep route implementations behind packages/daemon/src/execution/interaction/index.ts instead of rebuilding a handler-owned interaction surface.',
   );
 }
 
@@ -222,30 +204,22 @@ function checkTypeCycleBaseline(
 }
 
 function checkDaemonTypesImporters(edges: readonly ResolvedImportEdge[]): LayeringViolation[] {
-  const allowed = new Set<string>(DAEMON_MODULARITY_BASELINE.externalDaemonTypesImporters);
-  const importers = new Map<string, ResolvedImportEdge>();
+  const violations: LayeringViolation[] = [];
+  const reported = new Set<string>();
   for (const edge of edges) {
-    if (!DAEMON_TYPE_MODULES.includes(edge.target) || edge.file.startsWith('src/daemon/')) continue;
-    importers.set(edge.file, edge);
-  }
-  const violations = [...importers]
-    .filter(([file]) => !allowed.has(file))
-    .map(([file, edge]) => ({
-      rule: 'R10 daemon-modularity',
-      file,
-      line: edge.line,
-      message:
-        `external production imports of the daemon request/session-state modules may only shrink ` +
-        `from the recorded ${allowed.size}. ` +
-        'Use an existing neutral contract; do not move DaemonRequest into contracts to satisfy this gate.',
-    }));
-  for (const file of allowed) {
-    if (importers.has(file)) continue;
+    if (!DAEMON_TYPE_MODULES.includes(edge.target) || edge.file.startsWith(DAEMON_SOURCE_ROOT))
+      continue;
+    // A module whose policy forbids the whole daemon package is held to that, not to this list.
+    if (forbidsDaemonPackage(edge.file) || reported.has(edge.file)) continue;
+    reported.add(edge.file);
     violations.push({
       rule: 'R10 daemon-modularity',
-      file: 'scripts/layering/daemon-modularity.ts',
-      line: 1,
-      message: `${file} no longer imports a daemon request/session-state module — delete it from externalDaemonTypesImporters in the same change so the dependency cannot return.`,
+      file: edge.file,
+      line: edge.line,
+      message:
+        `${edge.file} imports a daemon request/session-state module. Production code outside the ` +
+        'daemon reads the wire shapes in @agent-device/contracts/command (DaemonWireRequest) and ' +
+        '@agent-device/kernel/contracts (DaemonResponse).',
     });
   }
   return violations;
@@ -259,8 +233,10 @@ function checkLogicalModuleImports(edges: readonly ResolvedImportEdge[]): Layeri
     if (
       sourceModule &&
       isInsideInternalTree(edge.file, sourceModule.roots) &&
-      sourceModule.internalForbiddenTargetRoots?.some((root) =>
-        matchesDeclaredRoot(edge.target, root),
+      forbiddenTargetMatches(
+        sourceModule.internalForbiddenTargetRoots,
+        sourceModule.internalForbiddenTargetShapes,
+        edge.target,
       )
     ) {
       violations.push({
@@ -276,7 +252,8 @@ function checkLogicalModuleImports(edges: readonly ResolvedImportEdge[]): Layeri
     if (
       targetModule &&
       sourceModule !== targetModule &&
-      isInsideInternalTree(edge.target, targetModule.roots)
+      isInsideInternalTree(edge.target, targetModule.roots) &&
+      !targetModule.facades?.some(({ root }) => edge.target === root)
     ) {
       violations.push({
         rule: 'R10 daemon-modularity',
@@ -290,7 +267,13 @@ function checkLogicalModuleImports(edges: readonly ResolvedImportEdge[]): Layeri
     if (!sourceModule) continue;
     // A module's own files are never a forbidden target.
     if (sourceModule.roots.some((root) => matchesDeclaredRoot(edge.target, root))) continue;
-    if (!sourceModule.forbiddenTargetRoots.some((root) => matchesDeclaredRoot(edge.target, root)))
+    if (
+      !forbiddenTargetMatches(
+        sourceModule.forbiddenTargetRoots,
+        sourceModule.forbiddenTargetShapes,
+        edge.target,
+      )
+    )
       continue;
     violations.push({
       rule: 'R10 daemon-modularity',
@@ -302,9 +285,24 @@ function checkLogicalModuleImports(edges: readonly ResolvedImportEdge[]): Layeri
   return violations;
 }
 
+function forbidsDaemonPackage(file: string): boolean {
+  return moduleForFile(file)?.forbiddenTargetRoots.includes(DAEMON_SOURCE_ROOT) ?? false;
+}
+
 function moduleForFile(file: string): LogicalModulePolicy | undefined {
   return LOGICAL_MODULE_POLICIES.find((module) =>
     module.roots.some((root) => matchesDeclaredRoot(file, root)),
+  );
+}
+
+function forbiddenTargetMatches(
+  roots: readonly string[] | undefined,
+  shapes: readonly ((file: string) => boolean)[] | undefined,
+  target: string,
+): boolean {
+  return (
+    (roots?.some((root) => matchesDeclaredRoot(target, root)) ?? false) ||
+    (shapes?.some((matches) => matches(target)) ?? false)
   );
 }
 
@@ -331,7 +329,6 @@ export function daemonModularitySummary(reference: LayeringRatchets): string {
   return (
     `R10 holds R7 at the merge-base's ${session.writerOwnedFields} writer-owned fields / ` +
     `${session.ownerFileClaims} owner claims, R9 at its ${reference.largestTypeCycle.length} files per zone, ` +
-    `${DAEMON_MODULARITY_BASELINE.externalDaemonTypesImporters.length} external daemon request/session-state importers, ` +
-    'and zero forbidden logical-module imports'
+    'no external daemon request/session-state importers, and zero forbidden logical-module imports'
   );
 }

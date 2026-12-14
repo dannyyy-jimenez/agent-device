@@ -1,20 +1,40 @@
-import type { RawSnapshotNode, Rect, SnapshotNode } from '@agent-device/kernel/snapshot';
+import type {
+  PresentedSurface,
+  RawSnapshotNode,
+  Rect,
+  SnapshotNode,
+  SnapshotQualityNote,
+  SnapshotKeyboardBandFact,
+} from '@agent-device/kernel/snapshot';
+import type {
+  KnownSnapshotProducerOnChannel,
+  SnapshotProducerRegistry,
+  ThirdPartySnapshotProducer,
+} from './snapshot-producers.ts';
 
-export type IosSnapshotProducer =
-  | 'apple-runner'
-  | 'simulator-ax-bridge'
-  | 'appium-source'
-  | 'limrun-ios-tree';
+export type KnownIosSnapshotProducer = KnownSnapshotProducerOnChannel<'xctest'>;
+
+/** Any producer whose trees arrive on the iOS (`xctest`) channel, including a third-party tree. */
+export type IosSnapshotProducer = KnownIosSnapshotProducer | ThirdPartySnapshotProducer;
 
 export type IosAcquisitionProducer = Exclude<IosSnapshotProducer, 'apple-runner'>;
-export type IosProviderAcquisitionProducer = Extract<
-  IosAcquisitionProducer,
-  'appium-source' | 'limrun-ios-tree'
->;
+
+/**
+ * A provider hands over a bare tree, so capture-kit derives its residue. `apple-runner` and
+ * `simulator-ax-bridge` build their own residue at the source and are absent by construction:
+ * a declaration for them would have no reader (#2199).
+ */
+type KnownIosProviderAcquisitionProducer = {
+  [
+    Producer in KnownIosSnapshotProducer
+  ]: SnapshotProducerRegistry[Producer]['residue'] extends 'provider-derived' ? Producer : never;
+}[KnownIosSnapshotProducer];
+
+export type IosProviderAcquisitionProducer =
+  | KnownIosProviderAcquisitionProducer
+  | ThirdPartySnapshotProducer;
 export type IosAcquisitionIntent = 'full' | 'surface-observation';
 export type IosSnapshotProjection = 'regular' | 'raw';
-export type IosSnapshotEvidenceAvailability = 'available' | 'unavailable';
-
 export type IosSnapshotGeneration = string;
 
 export type IosSnapshotLineage = Readonly<{
@@ -58,15 +78,6 @@ export type CaptureHint = Readonly<{
   acquisitionIntent: IosAcquisitionIntent;
 }>;
 
-export type IosSnapshotDepthSupport =
-  | Readonly<{ kind: 'complete'; maxDepth?: number }>
-  | Readonly<{ kind: 'incomplete' }>;
-
-export type IosSnapshotAcquisitionDepthCapability = Readonly<{
-  rawTraversal: IosSnapshotDepthSupport;
-  regularPresented: IosSnapshotDepthSupport;
-}>;
-
 export type IosSnapshotFact =
   | 'acquisition-depth'
   | 'scope'
@@ -75,28 +86,6 @@ export type IosSnapshotFact =
   | 'hittability'
   | 'generation'
   | 'truncation';
-
-/**
- * What a *provider* acquisition leaves unproven, declared so capture-kit can derive the residue
- * for a producer that hands over a bare tree and nothing else.
- *
- * The producer axis is `IosProviderAcquisitionProducer` — Appium page source and the Limrun
- * element tree — and deliberately not every {@link IosSnapshotProducer}. `apple-runner` and
- * `simulator-ax-bridge` build their own residue at the source, so a capability declared for
- * them here would be a claim nothing consults: exactly the shape that let the table say the
- * Simulator bridge had hittability evidence while the bridge adapter emitted
- * `unavailable-fact: hittability` on every capture (#2199). Narrowing the producer makes that
- * claim unrepresentable rather than merely wrong.
- *
- * Truncation is not a field here: it is the one fact the runner and the bridge also need
- * answered, so it has a single owner over all four producers instead
- * (`iosSnapshotTruncationEvidence`).
- */
-export type IosProviderAcquisitionCapabilities = Readonly<{
-  producer: IosProviderAcquisitionProducer;
-  acquisitionDepth: IosSnapshotAcquisitionDepthCapability;
-  hittabilityEvidence: IosSnapshotEvidenceAvailability;
-}>;
 
 export type IosViewportEvidence =
   | Readonly<{ kind: 'reported'; rect: Rect }>
@@ -114,7 +103,15 @@ export type IosHittabilityEvidence =
     }>;
 
 export type IosProviderPrunedField = 'nodes' | 'depth' | 'scope' | 'interactive-only';
-export type IosTruncationDimension = 'nodes' | 'depth' | 'payload';
+
+/**
+ * Why a provider left a collapsed tab bar unexpanded:
+ * - `rejected`: a hit-test across the bar failed.
+ * - `timed-out`: a hit-test across the bar did not answer in time.
+ * - `budget-exhausted`: the hit-test budget ran out before a candidate with a tab bar's height
+ *   was checked.
+ */
+export type IosCollapsedTabBarProbeFailure = 'rejected' | 'timed-out' | 'budget-exhausted';
 
 export type IosAcquisitionResidue =
   | Readonly<{
@@ -127,8 +124,6 @@ export type IosAcquisitionResidue =
     }>
   | Readonly<{
       kind: 'truncated';
-      dimension: IosTruncationDimension;
-      limit?: number;
     }>
   | Readonly<{
       kind: 'stale-generation';
@@ -146,6 +141,10 @@ export type IosAcquisitionResidue =
   | Readonly<{
       kind: 'fallback-source';
       producer: IosSnapshotProducer;
+    }>
+  | Readonly<{
+      kind: 'collapsed-tab-bar-probe-failed';
+      reason: IosCollapsedTabBarProbeFailure;
     }>;
 
 type IosSnapshotAcquisitionForIntent<Intent extends IosAcquisitionIntent> = Readonly<{
@@ -155,6 +154,7 @@ type IosSnapshotAcquisitionForIntent<Intent extends IosAcquisitionIntent> = Read
   nodes: readonly RawSnapshotNode[];
   truncated?: boolean;
   viewport: IosViewportEvidence;
+  keyboard?: SnapshotKeyboardBandFact;
   lineage: IosSnapshotLineage;
   residue: readonly IosAcquisitionResidue[];
 }>;
@@ -216,10 +216,25 @@ export type IosSnapshotComparisonIdentity = Readonly<{
 }>;
 
 export type IosSnapshotPublication = Readonly<{
+  qualityNotes?: SnapshotQualityNote[];
   payload: IosSnapshotPublishedPayload;
   presentationKey: IosSnapshotPresentationKey;
   comparisonIdentity: IosSnapshotComparisonIdentity;
   residue: readonly IosAcquisitionResidue[];
+  /**
+   * The box the regular projection validated this tree against (#3182), handed over by the engine
+   * that measured against it. A raw projection validates no box and carries none.
+   */
+  validatedViewport?: Rect;
+  /**
+   * Whether this capture read a modal presentation over the app (#3565), classified on the acquired
+   * tree so every projection of one acquisition — interactive, full, depth-cut, scoped — answers the
+   * same value. A raw `--depth` bounds the acquisition itself, so it can read too little and answer
+   * `unknown`. Only an acquisition the engine itself classified carries it: a runner-declared capture
+   * arrives already presented, and the runner's own reading of its pre-presentation acquisition
+   * travels on the payload beside it.
+   */
+  presentedSurface?: PresentedSurface;
 }>;
 
 export type IosSnapshotEngine = Readonly<{

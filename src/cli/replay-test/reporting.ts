@@ -3,6 +3,7 @@ import type { ReplaySuiteResult } from '@agent-device/contracts/replay';
 import {
   getReplayTestReporterExitCode,
   resolveReplayTestReporters,
+  runReplayTestCommandProgress,
   runReplayTestReporterProgress,
   runReplayTestReporters,
 } from './reporters/registry.ts';
@@ -38,11 +39,12 @@ export async function renderReplayTestResponse(options: {
     options.reporterRuntime ??
     (await createReplayTestReporterRuntime({ debug, verbose, reporter, reportJunit, json }));
   await runReplayTestReporters(runtime.reporters, suite, runtime.context);
+  const exitCode = getReplayTestReporterExitCode(runtime.reporters, suite);
   if (json) {
     const { printJson } = await import('../../commands/output/json.ts');
     printJson({ success: true, data: suite });
   }
-  return getReplayTestReporterExitCode(runtime.reporters, suite);
+  return exitCode;
 }
 
 export async function createReplayTestReporterRuntime(options: {
@@ -65,7 +67,9 @@ export async function createReplayTestReporterRuntime(options: {
     reporters,
     context,
     onProgress(event) {
-      runReplayTestReporterProgress(reporters, event, context);
+      // A command progress line (an upload, for one) is not a reporter event.
+      if (event.type === 'command') runReplayTestCommandProgress(reporters, event.message, context);
+      else runReplayTestReporterProgress(reporters, event, context);
     },
   };
 }

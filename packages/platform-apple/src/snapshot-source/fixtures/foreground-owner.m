@@ -5,17 +5,38 @@
 #import <dlfcn.h>
 
 static id primaryApplication;
+static id systemApplicationElement;
+// The screen frame stops being measurable once the primary app has been read this many times.
+static NSUInteger systemFrameLostAfterReads;
+// The primary app's window reads as windowed at exactly this primary-app read, full screen otherwise.
+static NSUInteger windowedAtRead;
 static id replacementApplication;
 static NSUInteger captureCount;
+static NSUInteger primaryAppReads;
 static NSString *captureScenario;
 
 @interface AXElement : NSObject
 @property(nonatomic) pid_t pid;
+@property(nonatomic) CGRect frame;
 + (id)primaryApp;
++ (id)systemApplication;
 @end
 
 @implementation AXElement
-+ (id)primaryApp { return primaryApplication; }
++ (id)primaryApp
+{
+  primaryAppReads++;
+  if (windowedAtRead > 0) {
+    AXElement *app = primaryApplication;
+    app.frame = primaryAppReads == windowedAtRead ? CGRectMake(223, 290, 375, 486) : CGRectMake(0, 0, 820, 1180);
+  }
+  return primaryApplication;
+}
++ (id)systemApplication
+{
+  if (systemFrameLostAfterReads > 0 && primaryAppReads > systemFrameLostAfterReads) return nil;
+  return systemApplicationElement;
+}
 @end
 
 @interface XCAccessibilityElement : NSObject
@@ -41,7 +62,7 @@ static NSString *captureScenario;
   if ([captureScenario isEqual:@"runtime-budget"]) {
     BOOL root = ![element isKindOfClass:NSNumber.class];
     NSMutableArray *children = [NSMutableArray array];
-    for (NSUInteger i = 0; i < (root ? 40 : 1); i++) [children addObject:@{
+    for (NSUInteger i = 0; i < (root ? 80 : 1); i++) [children addObject:@{
         @"UIAccessibilitySnapshotKeyAttributes": @{}, @"UIAccessibilitySnapshotKeyChildren": @[],
         @"UIAccessibilitySnapshotKeyElement": @(i), @"UIAccessibilitySnapshotKeyChildrenCount": @(root ? 1 : 0)}];
     return @{@"UIAccessibilitySnapshotKeyAttributes": @{}, @"UIAccessibilitySnapshotKeyChildren": children};
@@ -58,7 +79,7 @@ static NSString *captureScenario;
   if ([captureScenario hasPrefix:@"wide-"] || [captureScenario isEqual:@"zero-depth"]) {
     NSMutableArray *children = [NSMutableArray array];
     NSUInteger limit = [options[@"maxChildren"] unsignedIntegerValue];
-    if ([captureScenario isEqual:@"wide-continuation"] && captureCount == 1) limit = 0;
+    if ([captureScenario hasSuffix:@"continuation"] && captureCount == 1) limit = 0;
     for (NSUInteger i = 0; i < MIN(10, limit); i++) {
       [children addObject:@{@"UIAccessibilitySnapshotKeyAttributes": @{@2: @(i).stringValue},
                             @"UIAccessibilitySnapshotKeyChildren": @[]}];
@@ -93,8 +114,34 @@ static NSString *captureScenario;
       else frontier[@"UIAccessibilitySnapshotKeyChildrenCount"] = [captureScenario isEqual:@"depth-fractional-count"] ? @0.5 : [captureScenario isEqual:@"depth-nan-count"] ? @(NAN) : [captureScenario isEqual:@"depth-negative-count"] ? @(-1) : [NSNull null];
     }
     if ([captureScenario isEqual:@"depth-incomplete"] && level > 0) tree[@"UIAccessibilitySnapshotKeyChildren"] = @[];
+    if ([captureScenario isEqual:@"depth-malformed-continuation"] && level > 0) tree[@"UIAccessibilitySnapshotKeyChildren"] = @"not an array";
     if ([captureScenario isEqual:@"depth-owner-change"] && level > 0) primaryApplication = replacementApplication;
     return tree;
+  }
+  if ([captureScenario isEqual:@"owner-lost-failed-read"]) {
+    // The app loses the screen during a read that returns no tree.
+    primaryApplication = replacementApplication;
+    if (error) *error = [NSError errorWithDomain:@"unavailable" code:5 userInfo:nil];
+    return nil;
+  }
+  if ([captureScenario isEqual:@"owner-lost-before-dimming"]) {
+    // The app loses the screen during a read whose tree holds a dimming view; probing it would be a
+    // native read of an app that no longer owns the screen.
+    primaryApplication = replacementApplication;
+    return @{ @"UIAccessibilitySnapshotKeyAttributes": @{ @0: @"UIDimmingView", @2: @"fixture app" },
+              @"UIAccessibilitySnapshotKeyElement": element,
+              @"UIAccessibilitySnapshotKeyChildren": @[] };
+  }
+  if ([captureScenario isEqual:@"proof-dimming"]) {
+    // The dimming view's interaction probe is a native read of its own; the screen stops being
+    // measurable during it, so only a proof taken after the probe can see that.
+    if ([options[@"maxDepth"] isEqual:@0]) {
+      systemApplicationElement = nil;
+      return @{ @"UIAccessibilitySnapshotKeyAttributes": @{ @0: @YES } };
+    }
+    return @{ @"UIAccessibilitySnapshotKeyAttributes": @{ @0: @"UIDimmingView", @2: @"fixture app" },
+              @"UIAccessibilitySnapshotKeyElement": element,
+              @"UIAccessibilitySnapshotKeyChildren": @[] };
   }
   if (replacementApplication) primaryApplication = replacementApplication;
   return @{ @"UIAccessibilitySnapshotKeyAttributes": @{ @2: @"fixture app" },
@@ -147,9 +194,9 @@ int main(int argc, const char *argv[])
     NSString *scenario = @(argv[1]);
     if ([scenario isEqual:@"identity"] || [scenario isEqual:@"request-budget"] || [scenario hasPrefix:@"api-depth-"]) {
       BOOL budget = [scenario isEqual:@"request-budget"];
-      NSUInteger depth = [scenario hasPrefix:@"api-depth-"] ? [[scenario substringFromIndex:10] integerValue] : 64;
+      NSUInteger depth = [scenario hasPrefix:@"api-depth-"] ? [[scenario substringFromIndex:10] integerValue] : kMaximumRequestLevels - 1;
       NSMutableArray *children = [NSMutableArray array];
-      for (NSUInteger i = 0; i < (budget ? 40 : 2); i++) {
+      for (NSUInteger i = 0; i < (budget ? 80 : 2); i++) {
         [children addObject:@{@"UIAccessibilitySnapshotKeyAttributes": @{}, @"UIAccessibilitySnapshotKeyChildren": @[],
             @"UIAccessibilitySnapshotKeyElement": @(i), @"UIAccessibilitySnapshotKeyChildrenCount": @(budget ? 1 : 0)}];
       }
@@ -160,20 +207,23 @@ int main(int argc, const char *argv[])
       NSDictionary *result = captureSnapshotTree(@"root", depth, 1000, 0, ^id(id element, NSUInteger levels, NSUInteger nodes, NSError **error) {
         requests++;
         if ([scenario hasPrefix:@"api-depth-"]) {
-          require(levels == depth + 1, @"native levels must include the root exactly once");
+          NSUInteger start = [element isKindOfClass:NSNumber.class] ? [element unsignedIntegerValue] : 0;
+          require(levels == MIN(depth + 1 - start, kMaximumRequestLevels), [NSString stringWithFormat:@"native levels must include the root exactly once, at most %lu per request", (unsigned long)kMaximumRequestLevels]);
+          NSUInteger end = MIN(start + levels, depth + 1);
           NSDictionary *tree = nil;
-          for (NSUInteger i = 0; i < levels; i++) tree = @{@"UIAccessibilitySnapshotKeyAttributes": @{}, @"UIAccessibilitySnapshotKeyChildrenCount": [scenario isEqual:@"api-depth-unknown"] ? [NSNull null] : @(tree ? 1 : 0), @"UIAccessibilitySnapshotKeyChildren": tree ? @[tree] : @[]};
+          for (NSUInteger level = end; level-- > start;) tree = @{@"UIAccessibilitySnapshotKeyAttributes": @{}, @"UIAccessibilitySnapshotKeyElement": @(level), @"UIAccessibilitySnapshotKeyChildrenCount": [scenario isEqual:@"api-depth-unknown"] ? [NSNull null] : @(level < depth ? 1 : 0), @"UIAccessibilitySnapshotKeyChildren": tree ? @[tree] : @[]};
           return tree;
         }
         if ([element isEqual:@"root"]) return root;
         return @{@"UIAccessibilitySnapshotKeyAttributes": @{}, @"UIAccessibilitySnapshotKeyChildren": @[@{@"UIAccessibilitySnapshotKeyAttributes": @{}, @"UIAccessibilitySnapshotKeyChildren": @[]}]};
       }, &truncated, NULL, &failure);
-      if (budget) require(!result && failure.code == 1 && requests == 32, @"request budget must fail without publishing partial content");
+      if (budget) require(!result && failure.code == 1 && requests == kMaximumRequestsPerCapture, @"request budget must fail without publishing partial content");
       else if ([scenario isEqual:@"identity"]) require(result == root && requests == 1, @"healthy capture must reuse the native tree");
       else {
         NSUInteger count = 0;
         for (NSDictionary *node = result; node; node = [node[@"UIAccessibilitySnapshotKeyChildren"] firstObject]) count++;
-        require(count == depth + 1 && truncated == [scenario isEqual:@"api-depth-unknown"] && requests == 1, @"every requested depth must include root plus permitted descendants");
+        // Each continuation re-reads its root, so one request adds at most kMaximumRequestLevels - 1 edges.
+        require(count == depth + 1 && truncated == [scenario isEqual:@"api-depth-unknown"] && requests == MAX(1, (depth + kMaximumRequestLevels - 2) / (kMaximumRequestLevels - 1)), @"every requested depth must include root plus permitted descendants");
       }
       return 0;
     }
@@ -187,15 +237,24 @@ int main(int argc, const char *argv[])
     NSString *expectedCode = nil;
     NSUInteger expectedCaptures = 0;
     if ([scenario isEqual:@"runtime-budget"]) {
-      expectedCaptures = 32;
+      expectedCaptures = kMaximumRequestsPerCapture;
       expectedCode = @"continuation-budget-exhausted";
+    } else if ([scenario isEqual:@"wide-proof-windowed-continuation"]) {
+      // Full screen before the read and after it, windowed at the continuation's own check.
+      system.frame = CGRectMake(0, 0, 820, 1180);
+      systemApplicationElement = system;
+      windowedAtRead = 2;
+      expectedCode = @"app-window-geometry-unproven";
+      expectedCaptures = 1;
     } else if ([scenario hasPrefix:@"wide-"] || [scenario isEqual:@"zero-depth"]) {
       expectedCaptures = [scenario isEqual:@"wide-continuation"] ? 2 : 1;
     } else if ([scenario hasPrefix:@"depth-"]) {
       expectedCaptures = [scenario isEqual:@"depth-bound"] ? 5 : [scenario isEqual:@"depth-nodes"] ? 2 : 3;
-      if ([@[@"depth-missing-element", @"depth-incomplete", @"depth-missing-count", @"depth-invalid-count", @"depth-continuation-count", @"depth-fractional-count", @"depth-nan-count", @"depth-negative-count"] containsObject:scenario]) {
+      if ([@[@"depth-missing-element", @"depth-incomplete", @"depth-malformed-continuation", @"depth-missing-count", @"depth-invalid-count", @"depth-continuation-count", @"depth-fractional-count", @"depth-nan-count", @"depth-negative-count"] containsObject:scenario]) {
         expectedCode = @"snapshot-tree-malformed";
-        if (![scenario isEqual:@"depth-incomplete"] && ![scenario isEqual:@"depth-continuation-count"]) expectedCaptures = 2;
+        if (![scenario isEqual:@"depth-incomplete"] && ![scenario isEqual:@"depth-malformed-continuation"] && ![scenario isEqual:@"depth-continuation-count"]) expectedCaptures = 2;
+        // The continuation found fewer children than the first read counted: the tree changed.
+        if ([scenario isEqual:@"depth-incomplete"]) expectedCode = @"snapshot-tree-changed";
       }
       if ([scenario isEqual:@"depth-owner-change"]) {
         replacementApplication = system;
@@ -206,6 +265,34 @@ int main(int argc, const char *argv[])
       expectedCode = @"application-server-unavailable";
     } else if ([scenario isEqualToString:@"stable"]) {
       expectedCaptures = 1;
+    } else if ([scenario isEqualToString:@"full-screen"] || [scenario isEqualToString:@"windowed"]) {
+      // Frames an iPad Air 11-inch simulator reports for a full-screen app and for a windowed one.
+      system.frame = CGRectMake(0, 0, 820, 1180);
+      systemApplicationElement = system;
+      BOOL windowed = [scenario isEqualToString:@"windowed"];
+      target.frame = windowed ? CGRectMake(223, 290, 375, 486) : system.frame;
+      expectedCode = windowed ? @"app-window-not-full-screen" : nil;
+      expectedCaptures = windowed ? 0 : 1;
+    } else if ([scenario hasPrefix:@"owner-lost-"]) {
+      replacementApplication = system;
+      expectedCode = @"foreground-owner-changed";
+      expectedCaptures = 1;
+    } else if ([scenario isEqual:@"proof-dimming"]) {
+      system.frame = CGRectMake(0, 0, 820, 1180);
+      target.frame = system.frame;
+      systemApplicationElement = system;
+      expectedCode = @"app-window-geometry-unproven";
+      expectedCaptures = 2;
+    } else if ([scenario hasPrefix:@"proof-"]) {
+      // A proof-required read needs a window measured to fill the screen before and after the read.
+      system.frame = CGRectMake(0, 0, 820, 1180);
+      target.frame = system.frame;
+      BOOL unmeasured = [scenario isEqualToString:@"proof-unmeasured"];
+      BOOL lostAfterRead = [scenario isEqualToString:@"proof-geometry-lost"];
+      systemApplicationElement = unmeasured ? nil : system;
+      systemFrameLostAfterReads = lostAfterRead ? 1 : 0;
+      expectedCode = (unmeasured || lostAfterRead) ? @"app-window-geometry-unproven" : nil;
+      expectedCaptures = unmeasured ? 0 : 1;
     } else if ([scenario isEqualToString:@"changed"]) {
       replacementApplication = system;
       expectedCode = @"foreground-owner-changed";
@@ -221,11 +308,17 @@ int main(int argc, const char *argv[])
     BridgeRuntime *runtime = [[FixtureRuntime alloc] initWithError:&setupError];
     require(runtime != nil, setupError ?: @"fixture initialization failed");
     NSDictionary *error = nil;
-    NSDictionary *result = [runtime snapshotForProcess:42 maxDepth:([scenario isEqual:@"zero-depth"] ? 0 : [scenario isEqual:@"depth-bound"] ? 4 : 8) maxNodes:(([scenario isEqual:@"depth-nodes"] || [scenario hasPrefix:@"wide-"]) ? 3 : [scenario isEqual:@"runtime-budget"] ? 1000 : 10)
-        nativeLevelsHint:0 requestId:@"capture-1" generation:@"generation-1" maxDurationMs:4000 error:&error];
+    SnapshotBridgeRead read = {
+      .maxDepth = [scenario isEqual:@"zero-depth"] ? 0 : [scenario isEqual:@"depth-bound"] ? 4 : 8,
+      .maxNodes = ([scenario isEqual:@"depth-nodes"] || [scenario hasPrefix:@"wide-"]) ? 3 : [scenario isEqual:@"runtime-budget"] ? 1000 : 10,
+      .nativeLevelsHint = 0,
+      .maxDurationMs = 4000,
+      .requireFullScreenWindow = [scenario containsString:@"proof"],
+    };
+    NSDictionary *result = [runtime snapshotForProcess:42 read:read requestId:@"capture-1" generation:@"generation-1" error:&error];
     if (expectedCode) {
       require(result == nil, @"refused capture must not publish the app tree");
-      require([error[@"error_kind"] isEqual:([expectedCode isEqual:@"application-server-unavailable"] ? @"application_unavailable" : [expectedCode isEqual:@"snapshot-tree-malformed"] ? @"malformed_tree" : [expectedCode isEqual:@"continuation-budget-exhausted"] ? @"reader_unavailable" : @"unsupported")], @"refusal must preserve the typed failure kind");
+      require([error[@"error_kind"] isEqual:([expectedCode isEqual:@"application-server-unavailable"] ? @"application_unavailable" : ([expectedCode isEqual:@"snapshot-tree-malformed"] || [expectedCode isEqual:@"snapshot-tree-changed"]) ? @"malformed_tree" : [expectedCode isEqual:@"continuation-budget-exhausted"] ? @"reader_unavailable" : @"unsupported")], @"refusal must preserve the typed failure kind");
       require([error[@"error_code"] isEqual:expectedCode], @"refusal must name the ownership phase");
       require([error[@"requestId"] isEqual:@"capture-1"], @"refusal must preserve request identity");
     } else {
@@ -249,6 +342,10 @@ int main(int argc, const char *argv[])
       } else require([result[@"tree"][@"XC_kAXXCAttributeLabel"] isEqual:@"fixture app"], @"stable capture must publish the materialized app tree");
     }
     require(captureCount == expectedCaptures, @"covered apps must be refused before native acquisition");
+    // One read answers ownership and window placement before acquisition, the first request needs no
+    // read of its own, each later request reads once, and so does the check after acquisition.
+    if ([scenario isEqual:@"stable"]) require(primaryAppReads == 2, @"a one-request capture reads the primary app twice");
+    if ([scenario isEqual:@"wide-continuation"]) require(primaryAppReads == 3, @"a continuation reads the primary app once more");
   }
   return 0;
 }

@@ -1,0 +1,80 @@
+import { performance } from 'node:perf_hooks';
+import { pathToFileURL } from 'node:url';
+import type { AgentDeviceDaemonTransport } from '@agent-device/contracts/client';
+import { createRequestId } from '@agent-device/host-kit/diagnostics';
+import type { SnapshotPreferredBackend } from '@agent-device/kernel/snapshot';
+import { sendToRecordedDaemon } from '../lib/recorded-daemon.ts';
+import { captureHostEnvironment } from '@agent-device/host-kit/environment';
+import { SDK_ENTRY } from './config.ts';
+import type { CliResult } from './types.ts';
+
+type AgentDeviceSdk = typeof import('../../src/sdk/index.ts');
+
+const FORCED_CAPTURE_TIMEOUT_MS = 90_000;
+
+/**
+ * Captures one snapshot with the internal backend pin that the CLI does not expose. The
+ * transport talks to the daemon that the built CLI already started and never starts or replaces
+ * it, so the measured daemon stays the daemon under test.
+ */
+export async function captureWithForcedBackend(options: {
+  stateDir: string;
+  session: string;
+  udid: string;
+  backend: SnapshotPreferredBackend;
+}): Promise<{ result: CliResult; requestId: string }> {
+  const requestId = createRequestId();
+  const sdk = (await import(pathToFileURL(SDK_ENTRY).href)) as AgentDeviceSdk;
+  const client = sdk.createAgentDeviceClient(
+    { session: options.session, stateDir: options.stateDir },
+    { transport: forcedBackendTransport(options.backend, requestId) },
+  );
+  const t0 = performance.now();
+  try {
+    const snapshot = await client.capture.snapshot({
+      platform: 'ios',
+      udid: options.udid,
+      timeoutMs: FORCED_CAPTURE_TIMEOUT_MS,
+    });
+    const json = { success: true, data: snapshot };
+    const wallClockMs = performance.now() - t0;
+    return {
+      result: { exitCode: 0, wallClockMs, stdout: '', stderr: '', json, ok: true },
+      requestId,
+    };
+  } catch (error) {
+    const normalized = sdk.normalizeAgentDeviceError(error);
+    const json = { success: false, error: normalized };
+    const wallClockMs = performance.now() - t0;
+    return {
+      result: { exitCode: 1, wallClockMs, stdout: '', stderr: normalized.message, json, ok: false },
+      requestId,
+    };
+  }
+}
+
+function forcedBackendTransport(
+  backend: SnapshotPreferredBackend,
+  requestId: string,
+): AgentDeviceDaemonTransport {
+  return async (request, context) => {
+    const stateDir = request.flags?.stateDir;
+    if (request.session === undefined || typeof stateDir !== 'string') {
+      throw new Error('A forced-backend capture requires an explicit session and state dir.');
+    }
+    return await sendToRecordedDaemon(
+      {
+        ...request,
+        session: request.session,
+        flags: { ...request.flags, snapshotPreferredBackend: backend },
+        meta: { ...request.meta, debug: true, requestId },
+      },
+      {
+        host: captureHostEnvironment(process),
+        stateDir,
+        timeoutMs: FORCED_CAPTURE_TIMEOUT_MS,
+        signal: context?.signal,
+      },
+    );
+  };
+}

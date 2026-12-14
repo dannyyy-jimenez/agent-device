@@ -68,6 +68,8 @@ export type AppLogStartInput = Readonly<{
 export type AppLogStartResult = Readonly<{
   pendingHandle: PendingTransferGuard<AppLogLiveHandle>;
   envelope: DurableResourceEnvelope<typeof APP_LOG_RESOURCE_KIND>;
+  /** Set when the capture relaunched the session app to attach to it; stopping it ends the app. */
+  relaunched?: true;
 }>;
 
 type AppLogReattachInput = Readonly<{
@@ -110,13 +112,18 @@ export type AppLogBackgroundProcess = AsyncDisposable &
 export type AppLogProcessCommand =
   | Readonly<{
       kind: 'host';
-      request: HostCommandRequest;
+      /**
+       * A streamed log tail is stopped by its owner, so a host command here has no deadline to
+       * honour: the background exec drops `timeoutMs`. It stays out of the type so a producer
+       * cannot pass a budget that silently never fires.
+       */
+      request: Omit<HostCommandRequest, 'timeoutMs'>;
     }>
   | Readonly<{
       kind: 'android-adb';
       serial: string;
       args: readonly string[];
-      options?: Pick<HostCommandRequest, 'allowFailure' | 'cwd' | 'env' | 'timeoutMs'>;
+      options?: Pick<HostCommandRequest, 'allowFailure' | 'cwd' | 'env'>;
     }>;
 
 export type AppLogBackgroundProcessRequest = Readonly<{

@@ -1,12 +1,13 @@
+import { stubLimrunRuntimeDependencies } from './runtime-dependencies.fixtures.ts';
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
-import type { AppsFilter, DeviceLease } from '@agent-device/contracts/device';
-import type { Interactor } from '@agent-device/contracts/interactor-types';
+import type { DeviceLease } from '@agent-device/contracts/device';
 import type { DeviceInfo } from '@agent-device/kernel/device';
-import { AppError } from '@agent-device/kernel/errors';
+import { testIosRunner } from './ios-runner.fixtures.ts';
 import type {
   LimrunAdbExecutor,
   LimrunAdbProvider,
+  LimrunFileDownload,
   LimrunRuntimeDependencies,
 } from './runtime-dependencies.ts';
 import type { LimrunAndroidSession } from './android.ts';
@@ -18,23 +19,15 @@ const IOS_APPS = [
   { bundleId: 'com.example.ios', name: 'Example', installType: 'User' },
 ];
 
+const downloadFile = vi.fn(async (_options: LimrunFileDownload) => undefined);
+
+const baseDependencies = stubLimrunRuntimeDependencies();
 const TEST_DEPENDENCIES = {
-  clientVersion: 'test-version',
+  ...baseDependencies,
   android: {
-    createInteractor: () => ({}) as Interactor,
-    createPortReverse: async () => ({
-      ensure: async () => undefined,
-      remove: async () => undefined,
-      removeAllOwned: async () => undefined,
-    }),
-    inferAppName: async () => 'Example',
-    listApps: async (_adb: LimrunAdbExecutor, _filter: AppsFilter) => [
-      { id: 'com.example.android', name: 'Example' },
-    ],
-    getForegroundApp: async () => ({
-      appId: 'com.example.android',
-      activity: '.MainActivity',
-    }),
+    ...baseDependencies.android,
+    listApps: async () => [{ id: 'com.example.android', name: 'Example' }],
+    getForegroundApp: async () => ({ appId: 'com.example.android', activity: '.MainActivity' }),
     getKeyboardState: async () => ({ visible: false, inputOwner: 'unknown' as const }),
     dismissKeyboard: async () => ({
       visible: false,
@@ -43,24 +36,16 @@ const TEST_DEPENDENCIES = {
       wasVisible: false,
       dismissed: false,
     }),
-    readLogs: async () => 'log line\n',
-    adbError: async (message) => new AppError('COMMAND_FAILED', message),
+    readLogs: async () => 'log line android-instance-token\n',
   },
-  host: {
-    runAdb: async () => adbResult(''),
-    archiveDirectory: async () => undefined,
-  },
-  ios: {
-    resolveAppAlias: async (app: string) => app,
-    readBundleAppName: async () => undefined,
-  },
+  host: { ...baseDependencies.host, runAdb: async () => adbResult(''), downloadFile },
 } satisfies LimrunRuntimeDependencies;
 
 test('iOS device session exposes reusable capabilities without its raw client', async () => {
   const pressKey = vi.fn(async () => undefined);
   const readLogs = vi.fn(async () => 'line one\nline two\n');
-  const startRecording = vi.fn(async () => undefined);
-  const stopRecording = vi.fn(async () => 'https://ios.example/recording');
+  const startRecordingSession = vi.fn(async () => 'recording-id');
+  const stopRecordingSession = vi.fn(async () => 'https://ios.example/recording');
   const simctlWait = vi.fn(async () => ({ code: 0, stdout: 'ok', stderr: '' }));
   const simctl = vi.fn(() => commandExecution(simctlWait));
   const session = createLimrunDeviceSession(
@@ -69,8 +54,8 @@ test('iOS device session exposes reusable capabilities without its raw client', 
       listApps: vi.fn(async () => IOS_APPS),
       pressKey,
       appLogTail: readLogs,
-      startRecording,
-      stopRecording,
+      startRecordingSession,
+      stopRecordingSession,
       simctl,
     }),
   );
@@ -89,11 +74,14 @@ test('iOS device session exposes reusable capabilities without its raw client', 
   assert.deepEqual(session.viewport, { width: 402, height: 874 });
   await session.pressKey('enter', ['command']);
   assert.equal(await session.readLogs('com.example.ios', 200), 'line one\nline two\n');
-  await session.startRecording({ quality: 8 });
-  assert.equal(
-    await session.stopRecording({ outPath: '/tmp/ios-recording.mp4' }),
-    'https://ios.example/recording',
-  );
+  await session.startRecording({ recordingId: 'recording-id', quality: 8 });
+  assert.deepEqual(await session.stopRecording('recording-id'), {
+    downloadUrl: 'https://ios.example/recording',
+  });
+  await session.downloadRecording({
+    downloadUrl: 'https://ios.example/recording',
+    outPath: '/tmp/ios-recording.mp4',
+  });
   assert.deepEqual(await session.runSimctl(['listapps', 'booted']).wait(), {
     code: 0,
     stdout: 'ok',
@@ -102,13 +90,41 @@ test('iOS device session exposes reusable capabilities without its raw client', 
 
   assert.deepEqual(pressKey.mock.calls[0], ['enter', ['command']]);
   assert.deepEqual(readLogs.mock.calls[0], ['com.example.ios', 200]);
-  assert.deepEqual(startRecording.mock.calls[0], [{ quality: 8 }]);
-  assert.deepEqual(stopRecording.mock.calls[0], [{ localPath: '/tmp/ios-recording.mp4' }]);
+  assert.deepEqual(startRecordingSession.mock.calls[0], [
+    { recordingId: 'recording-id', quality: 8 },
+  ]);
+  assert.deepEqual(stopRecordingSession.mock.calls[0], ['recording-id']);
+  assert.deepEqual(downloadFile.mock.calls.at(-1), [
+    {
+      url: 'https://ios.example/recording',
+      instance: { apiUrl: 'https://ios.example', token: 'ios-instance-token' },
+      destinationPath: '/tmp/ios-recording.mp4',
+      timeoutMs: 60_000,
+    },
+  ]);
   assert.deepEqual(simctl.mock.calls[0], [['listapps', 'booted']]);
   assert.equal('client' in session, false);
 });
 
-test('iOS remote install waits for eventually consistent app inventory', async () => {
+test.each([
+  ['attached', { recordingId: 'rec', quality: 5, persist: { ttlSeconds: 172_800 } }],
+  ['created', { recordingId: 'rec', quality: 5 }],
+] as const)(
+  'a %s instance starts recordings with the matching persistence',
+  async (ownership, expected) => {
+    const startRecordingSession = vi.fn(async () => 'rec');
+    const session = createLimrunDeviceSession({
+      ...iosSession({ deviceInfo: { screenWidth: 1, screenHeight: 1 }, startRecordingSession }),
+      ownership,
+    });
+
+    await session.startRecording({ recordingId: 'rec', quality: 5 });
+
+    assert.deepEqual(startRecordingSession.mock.calls[0], [expected]);
+  },
+);
+
+test('iOS remote install bypasses stale digest caching and waits for app inventory', async () => {
   const staleApps = IOS_APPS.slice(0, 1);
   const installedApps = [...staleApps, IOS_APPS[1]];
   const listApps = vi
@@ -136,7 +152,7 @@ test('iOS remote install waits for eventually consistent app inventory', async (
   assert.equal(listApps.mock.calls.length, 3);
   assert.deepEqual(installApp.mock.calls[0], [
     'https://assets.example/example.zip',
-    { md5: 'example-md5', launchMode: 'RelaunchIfRunning' },
+    { launchMode: 'RelaunchIfRunning' },
   ]);
 });
 
@@ -152,11 +168,11 @@ test('Android device session exposes semantic ADB capabilities without its raw c
     },
   };
   const pressKey = vi.fn(async () => undefined);
-  const startRecording = vi.fn(async () => undefined);
-  const stopRecording = vi.fn(async () => 'https://android.example/recording');
+  const startRecordingSession = vi.fn(async () => 'recording-id');
+  const stopRecordingSession = vi.fn(async () => 'https://android.example/recording');
   const sendAsset = vi.fn(async () => undefined);
   const session = createLimrunDeviceSession(
-    androidSession(provider, { pressKey, startRecording, stopRecording, sendAsset }),
+    androidSession(provider, { pressKey, startRecordingSession, stopRecordingSession, sendAsset }),
   );
 
   assert.equal(session.platform, 'android');
@@ -169,20 +185,33 @@ test('Android device session exposes semantic ADB capabilities without its raw c
   });
   assert.equal((await session.getKeyboardState()).visible, false);
   assert.equal((await session.dismissKeyboard()).dismissed, false);
-  assert.equal(await session.readLogs(20), 'log line\n');
+  assert.equal(await session.readLogs(20), 'log line [REDACTED]\n');
   assert.equal(await session.installRemoteApp('https://assets.example/android.apk'), undefined);
   await session.pressKey('KEYCODE_ENTER', ['shift']);
-  await session.startRecording({ quality: 7 });
-  assert.equal(
-    await session.stopRecording({ outPath: '/tmp/android-recording.mp4' }),
-    'https://android.example/recording',
-  );
+  await session.startRecording({ recordingId: 'recording-id', quality: 7 });
+  assert.deepEqual(await session.stopRecording('recording-id'), {
+    downloadUrl: 'https://android.example/recording',
+  });
+  await session.downloadRecording({
+    downloadUrl: 'https://android.example/recording',
+    outPath: '/tmp/android-recording.mp4',
+  });
   await session.adb.reverse?.remove('tcp:8081');
 
   assert.deepEqual(sendAsset.mock.calls[0], ['https://assets.example/android.apk']);
   assert.deepEqual(pressKey.mock.calls[0], ['KEYCODE_ENTER', ['shift']]);
-  assert.deepEqual(startRecording.mock.calls[0], [{ quality: 7 }]);
-  assert.deepEqual(stopRecording.mock.calls[0], [{ localPath: '/tmp/android-recording.mp4' }]);
+  assert.deepEqual(startRecordingSession.mock.calls[0], [
+    { recordingId: 'recording-id', quality: 7 },
+  ]);
+  assert.deepEqual(stopRecordingSession.mock.calls[0], ['recording-id']);
+  assert.deepEqual(downloadFile.mock.calls.at(-1), [
+    {
+      url: 'https://android.example/recording',
+      instance: { apiUrl: 'https://android.example', token: 'android-instance-token' },
+      destinationPath: '/tmp/android-recording.mp4',
+      timeoutMs: 60_000,
+    },
+  ]);
   assert.deepEqual(removeReverse.mock.calls[0], ['tcp:8081']);
   assert.equal(session.adb, provider);
   assert.equal('client' in session, false);
@@ -191,10 +220,13 @@ test('Android device session exposes semantic ADB capabilities without its raw c
 function iosSession(client: Record<string, unknown>): LimrunIosSession {
   return {
     platform: 'ios',
+    runner: testIosRunner,
     lease: lease('ios-instance'),
     instanceId: 'ios-instance',
     device: device('ios'),
     client,
+    apiUrl: 'https://ios.example',
+    token: 'ios-instance-token',
     dependencies: TEST_DEPENDENCIES,
   } as unknown as LimrunIosSession;
 }
@@ -210,6 +242,8 @@ function androidSession(
     device: device('android'),
     client,
     adbProvider,
+    apiUrl: 'https://android.example',
+    token: 'android-instance-token',
     dependencies: TEST_DEPENDENCIES,
   } as unknown as LimrunAndroidSession;
 }
@@ -254,3 +288,22 @@ function commandExecution(
 function adbResult(stdout: string) {
   return { stdout, stderr: '', exitCode: 0, stdoutBuffer: undefined };
 }
+
+test('iOS install verification errors redact the SDK identifier and inventory', async () => {
+  const rawSession = iosSession({
+    deviceInfo: { screenWidth: 402, screenHeight: 874 },
+    listApps: async () => [
+      { bundleId: 'com.example.echo.ios-instance-token', name: 'Existing', installType: 'User' },
+    ],
+    installApp: async () => ({ bundleId: 'ios-instance-token' }),
+  });
+  const session = createLimrunDeviceSession(rawSession);
+  if (session.platform !== 'ios') throw new Error('Expected iOS');
+  await assert.rejects(session.installRemoteApp('https://assets.example/example.zip'), {
+    details: {
+      resultBundleId: '[REDACTED]',
+      requestedBundleId: undefined,
+      installedUserApps: ['com.example.echo.[REDACTED]'],
+    },
+  });
+});

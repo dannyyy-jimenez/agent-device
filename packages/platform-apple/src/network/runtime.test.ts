@@ -2,6 +2,7 @@ import { expect, test, vi } from 'vitest';
 import type { NetworkDumpInput } from '@agent-device/contracts/network-runtime';
 import type { PlatformRuntimeHost } from '@agent-device/contracts/platform-runtime-operations';
 import type { DeviceInfo } from '@agent-device/kernel/device';
+import { AppError } from '@agent-device/kernel/errors';
 import { dumpAppleNetworkTraffic } from './runtime.ts';
 
 const simulator: DeviceInfo = {
@@ -48,6 +49,46 @@ test('recovers an empty iOS simulator dump from bounded simctl log history', asy
   );
 });
 
+test.each([
+  ['a session start', { state: 'active', startedAt: 1_000 } as const, ['--start', '@1']],
+  ['no session start', undefined, ['--last', '5m']],
+])(
+  'scopes the whole log-show argv of a scoped-set simulator after %s',
+  async (_label, snapshot, window) => {
+    const runSimctl = vi.fn(async () => ({ stdout: '', stderr: '', exitCode: 0 }));
+    await dumpAppleNetworkTraffic(
+      host({ runSimctl }),
+      { ...simulator, simulatorSetPath: '/tmp/scoped-set' },
+      input(snapshot ? { appLogSnapshot: snapshot } : {}),
+      new AbortController().signal,
+    );
+
+    expect(runSimctl).toHaveBeenCalledWith(
+      {
+        tool: 'simctl',
+        args: [
+          '--set',
+          '/tmp/scoped-set',
+          'spawn',
+          'sim-1',
+          'log',
+          'show',
+          '--style',
+          'compact',
+          '--info',
+          '--predicate',
+          expect.any(String),
+          ...window,
+        ],
+        allowFailure: true,
+        timeoutMs: 4_000,
+        maxStdoutChars: 2_048_000,
+      },
+      expect.any(AbortSignal),
+    );
+  },
+);
+
 test('preserves the simulator no-HTTP explanation after recovery returns app lines', async () => {
   const result = await dumpAppleNetworkTraffic(
     host({
@@ -66,6 +107,25 @@ test('preserves the simulator no-HTTP explanation after recovery returns app lin
   expect(result.notes).toEqual([
     expect.stringContaining('none looked like HTTP traffic'),
     expect.stringContaining('No HTTP(s) entries were found in recent iOS simulator app logs'),
+  ]);
+});
+
+test('a simulator log history that times out degrades the dump instead of failing it', async () => {
+  const runSimctl = vi.fn(async () => {
+    throw new AppError('COMMAND_FAILED', 'xcrun timed out after 4000ms', { timeoutMs: 4_000 });
+  });
+  const result = await dumpAppleNetworkTraffic(
+    host({ runSimctl }),
+    simulator,
+    input({ appLogSnapshot: { state: 'active', startedAt: 1_000 } }),
+    new AbortController().signal,
+  );
+
+  if (result.source !== 'app-log') throw new Error('expected app-log result');
+  expect(result.dump.entries).toEqual([]);
+  expect(result.notes).toEqual([
+    expect.stringContaining('did not answer within 4 s'),
+    expect.stringContaining('react-devtools inspect @c<id>'),
   ]);
 });
 
@@ -88,6 +148,286 @@ test('parses macOS session app-log traffic without loading simulator recovery', 
   expect(runSimctl).not.toHaveBeenCalled();
 });
 
+// Lines from `simctl log show` for a React Native app whose process is named after its executable
+// ("shopapp"), not its bundle id ("com.example.app"). Sanitized from a real capture on iOS 27.0.
+const EXECUTABLE_PROCESS_LINES = [
+  '2026-12-08 18:22:54.452 Df launchd_sim[49265:289dd03] [user/501/UIKitApplication:com.example.app[3a4d][rb-legacy]:] internal event: WILL_SPAWN, code = 0',
+  '2026-12-08 18:23:18.949 Df shopapp[54060:289df32] [com.apple.network:connection] [C8 19FC8AD4 IPv4#d14d88ad:8797 tcp, url: http://127.0.0.1:8797/products, definite, attribution: developer, context: com.apple.CFNetwork.NSURLSession.{AE870274}{(null)}{Y}{2}{0x0} (private), proc: 4376A7C1, delegated upid: 0] start',
+  '2026-12-08 18:23:18.950 Df shopapp[54060:289df32] [com.apple.network:connection] [C9 C60250F8 IPv4#d14d88ad:8797 tcp, url: http://127.0.0.1:8797/stock, definite, attribution: developer, context: com.apple.CFNetwork.NSURLSession.{AE870274}{(null)}{Y}{2}{0x0} (private), proc: 4376A7C1, delegated upid: 0] start',
+  '2026-12-08 18:23:19.052 Df shopapp[54060:289f072] [com.apple.CFNetwork:Summary] Task <6B0E8553>.<2> summary for task success {transaction_duration_ms=103, response_status=200, connection=9, protocol="http/1.1", request_bytes=208, response_bytes=230, cache_hit=false}',
+  '2026-12-08 18:23:19.753 Df shopapp[54060:289f072] [com.apple.CFNetwork:Summary] Task <10B685ED>.<1> summary for task success {transaction_duration_ms=805, response_status=200, connection=8, protocol="http/1.1", request_bytes=209, response_bytes=383, cache_hit=false}',
+];
+const LOG_HEADER = 'Timestamp               Ty Process[PID:TID]';
+
+/** Runs one recovery and returns the log show predicate it sent. */
+async function recoveryPredicate(
+  options: Omit<Parameters<typeof host>[0], 'runSimctl' | 'text'> & { appBundleId?: string },
+  stdout = '',
+) {
+  const predicates: string[] = [];
+  await dumpAppleNetworkTraffic(
+    host({
+      ...options,
+      text: '',
+      runSimctl: async (request) => {
+        predicates.push(request.args[request.args.indexOf('--predicate') + 1] ?? '');
+        return { stdout, stderr: '', exitCode: 0 };
+      },
+    }),
+    simulator,
+    input({
+      appLogSnapshot: { state: 'ended', startedAt: 1_000 },
+      ...(options.appBundleId ? { appBundleId: options.appBundleId } : {}),
+    }),
+    new AbortController().signal,
+  );
+  expect(predicates).toHaveLength(1);
+  return predicates[0] as string;
+}
+
+test('simulator recovery scopes the log show to the app install path and parses its CFNetwork lines', async () => {
+  const containerRequests: unknown[] = [];
+  const logShowPredicates: string[] = [];
+  const result = await dumpAppleNetworkTraffic(
+    host({
+      text: '',
+      appContainer: '/containers/Bundle/AAAA/Shop.app',
+      containerRequests,
+      runSimctl: async (request) => {
+        logShowPredicates.push(request.args[request.args.indexOf('--predicate') + 1] ?? '');
+        return {
+          stdout: [LOG_HEADER, ...EXECUTABLE_PROCESS_LINES].join('\n'),
+          stderr: '',
+          exitCode: 0,
+        };
+      },
+    }),
+    { ...simulator, simulatorSetPath: '/tmp/scoped-set' },
+    input({ appLogSnapshot: { state: 'ended', startedAt: 1_000 } }),
+    new AbortController().signal,
+  );
+
+  expect(containerRequests).toEqual([
+    {
+      tool: 'simctl',
+      args: ['--set', '/tmp/scoped-set', 'get_app_container', 'sim-1', 'com.example.app', 'app'],
+      allowFailure: true,
+      timeoutMs: 4_000,
+    },
+  ]);
+  expect(logShowPredicates).toEqual([
+    'processImagePath BEGINSWITH "/containers/Bundle/AAAA/Shop.app/"',
+  ]);
+  if (result.source !== 'app-log') throw new Error('expected app-log result');
+  expect(result.dump.entries).toEqual([
+    expect.objectContaining({ url: 'http://127.0.0.1:8797/stock', status: 200, durationMs: 103 }),
+    expect.objectContaining({
+      url: 'http://127.0.0.1:8797/products',
+      status: 200,
+      durationMs: 805,
+    }),
+  ]);
+  expect(result.notes.join(' ')).not.toContain('none looked like HTTP traffic');
+});
+
+test('apps that share an executable name or overlap in bundle id and subsystem get only their own install', async () => {
+  const shop = await recoveryPredicate({
+    appBundleId: 'com.example.shop',
+    appContainer: '/containers/Bundle/AAAA/Runner.app',
+  });
+  const beta = await recoveryPredicate({
+    appBundleId: 'com.example.shop.beta',
+    appContainer: '/containers/Bundle/BBBB/Runner.app',
+  });
+
+  expect(shop).toBe('processImagePath BEGINSWITH "/containers/Bundle/AAAA/Runner.app/"');
+  expect(beta).toBe('processImagePath BEGINSWITH "/containers/Bundle/BBBB/Runner.app/"');
+  // `subsystem CONTAINS "com.example.shop"` would admit the beta app's lines, and a name clause
+  // would admit any other Runner; neither is part of the predicate.
+  for (const predicate of [shop, beta]) {
+    expect(predicate).not.toMatch(/subsystem|process ==|senderImagePath|ENDSWITH|\bOR\b/);
+  }
+});
+
+test.each([
+  ['an empty answer', { stdout: '\n', stderr: '', exitCode: 0 }],
+  ['the (null) sentinel', { stdout: '(null)\n', stderr: '', exitCode: 0 }],
+  ['a failed lookup', { stdout: '', stderr: 'not installed', exitCode: 1 }],
+  ['a parent of app bundles', { stdout: '/Applications\n', stderr: '', exitCode: 0 }],
+  [
+    'a path that is not an app bundle',
+    { stdout: '/containers/Bundle/AAAA\n', stderr: '', exitCode: 0 },
+  ],
+  ['a relative path', { stdout: 'Shop.app\n', stderr: '', exitCode: 0 }],
+  [
+    'a path with a parent segment',
+    { stdout: '/containers/../Shop.app\n', stderr: '', exitCode: 0 },
+  ],
+  ['a bare .app name', { stdout: '/containers/.app\n', stderr: '', exitCode: 0 }],
+  ['a timed-out lookup', new AppError('COMMAND_FAILED', 'simctl timed out', { timeoutMs: 4_000 })],
+  ['a lookup that cannot start', new AppError('COMMAND_FAILED', 'spawn simctl ENOENT', {})],
+])(
+  'simulator recovery skips history after %s instead of widening its scope',
+  async (_label, lookup) => {
+    const logShow = vi.fn(async () => ({ stdout: '', stderr: '', exitCode: 0 }));
+    const result = await dumpAppleNetworkTraffic(
+      host({ text: '', containerLookup: lookup, runSimctl: logShow }),
+      simulator,
+      input({ appLogSnapshot: { state: 'ended', startedAt: 1_000 } }),
+      new AbortController().signal,
+    );
+
+    expect(logShow).not.toHaveBeenCalled();
+    if (result.source !== 'app-log') throw new Error('expected app-log result');
+    expect(result.notes).toContainEqual(expect.stringContaining('install path of the app'));
+  },
+);
+
+test.each(['-h', '--help', '-x'])(
+  'an app id that starts with a dash never reaches simctl: %s',
+  async (appBundleId) => {
+    const containerRequests: unknown[] = [];
+    const logShow = vi.fn();
+
+    await expect(
+      dumpAppleNetworkTraffic(
+        host({ text: '', containerRequests, runSimctl: logShow }),
+        simulator,
+        input({ appBundleId, appLogSnapshot: { state: 'ended', startedAt: 1_000 } }),
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({
+      code: 'INVALID_ARGS',
+      details: { reason: 'network-history-app-id-invalid' },
+    });
+    expect(containerRequests).toEqual([]);
+    expect(logShow).not.toHaveBeenCalled();
+  },
+);
+
+test('history asks the runner for output capped by the scan budget', async () => {
+  const requests: { maxStdoutChars?: number }[] = [];
+  const result = await dumpAppleNetworkTraffic(
+    host({
+      text: '',
+      runSimctl: async (request) => {
+        requests.push(request);
+        return { stdout: `${EXECUTABLE_PROCESS_LINES[1]}\n`, stderr: '', exitCode: 0 };
+      },
+    }),
+    simulator,
+    input({ maxScanLines: 100, appLogSnapshot: { state: 'ended', startedAt: 1_000 } }),
+    new AbortController().signal,
+  );
+
+  expect(requests).toEqual([expect.objectContaining({ maxStdoutChars: 51_200 })]);
+  if (result.source !== 'app-log') throw new Error('expected app-log result');
+  expect(result.dump.entries.map((entry) => entry.url)).toEqual(['http://127.0.0.1:8797/products']);
+});
+
+test('a canceled request is not swallowed by the app lookup', async () => {
+  const controller = new AbortController();
+  const cancellation = new Error('canceled');
+  controller.abort(cancellation);
+
+  await expect(
+    dumpAppleNetworkTraffic(
+      host({ text: '', containerLookup: cancellation, runSimctl: vi.fn() }),
+      simulator,
+      input({ appLogSnapshot: { state: 'ended', startedAt: 1_000 } }),
+      controller.signal,
+    ),
+  ).rejects.toBe(cancellation);
+});
+
+const TOKEN_LINE =
+  '2026-12-08 18:23:18.949 Df shopapp[54060:289df32] [com.apple.network:connection] [C8 19FC8AD4 IPv4#d14d88ad:443 tcp, url: https://api.example.test/v1/items?token=abc123, definite] start';
+
+// A secret at the end of the line, so a pattern can end in the line terminator.
+const TRAILING_SECRET_LINE = `${TOKEN_LINE} secret=xyz789`;
+
+test.each([
+  ['a pattern inside the line', String.raw`token=\w+`, TOKEN_LINE, 'abc123'],
+  [
+    'a pattern that consumes the line terminator',
+    String.raw`secret=\w+\n`,
+    TRAILING_SECRET_LINE,
+    'xyz789',
+  ],
+])('simulator recovery redacts recovered lines with %s', async (_label, pattern, line, secret) => {
+  const result = await dumpAppleNetworkTraffic(
+    host({
+      text: '',
+      env: { AGENT_DEVICE_APP_LOG_REDACT_PATTERNS: pattern },
+      runSimctl: async () => ({
+        stdout: `${LOG_HEADER}\n${line}\n`,
+        stderr: '',
+        exitCode: 0,
+      }),
+    }),
+    simulator,
+    input({ appLogSnapshot: { state: 'ended', startedAt: 1_000 } }),
+    new AbortController().signal,
+  );
+
+  if (result.source !== 'app-log') throw new Error('expected app-log result');
+  expect(JSON.stringify(result.dump)).not.toContain(secret);
+  expect(result.dump.entries[0]?.url).toContain('https://api.example.test/v1/items');
+});
+
+test('a final recovery fragment without a newline is redacted without one', async () => {
+  const result = await dumpAppleNetworkTraffic(
+    host({
+      text: '',
+      env: { AGENT_DEVICE_APP_LOG_REDACT_PATTERNS: String.raw`token=\w+` },
+      runSimctl: async () => ({ stdout: TOKEN_LINE, stderr: '', exitCode: 0 }),
+    }),
+    simulator,
+    input({ appLogSnapshot: { state: 'ended', startedAt: 1_000 } }),
+    new AbortController().signal,
+  );
+
+  expect(JSON.stringify(result)).not.toContain('abc123');
+});
+
+test('an invalid redaction pattern leaves an empty history window as empty', async () => {
+  const result = await dumpAppleNetworkTraffic(
+    host({
+      text: '',
+      env: { AGENT_DEVICE_APP_LOG_REDACT_PATTERNS: '(' },
+      runSimctl: async () => ({ stdout: `${LOG_HEADER}\n`, stderr: '', exitCode: 0 }),
+    }),
+    simulator,
+    input({ appLogSnapshot: { state: 'ended', startedAt: 1_000 } }),
+    new AbortController().signal,
+  );
+
+  if (result.source !== 'app-log') throw new Error('expected app-log result');
+  expect(result.notes.join(' ')).not.toContain('AGENT_DEVICE_APP_LOG_REDACT_PATTERNS');
+});
+
+test('an invalid redaction pattern skips history instead of failing the dump', async () => {
+  const result = await dumpAppleNetworkTraffic(
+    host({
+      text: '',
+      env: { AGENT_DEVICE_APP_LOG_REDACT_PATTERNS: '(' },
+      runSimctl: async () => ({
+        stdout: `${LOG_HEADER}\n${TOKEN_LINE}\n`,
+        stderr: '',
+        exitCode: 0,
+      }),
+    }),
+    simulator,
+    input({ appLogSnapshot: { state: 'ended', startedAt: 1_000 } }),
+    new AbortController().signal,
+  );
+
+  if (result.source !== 'app-log') throw new Error('expected app-log result');
+  expect(result.dump.entries).toEqual([]);
+  expect(JSON.stringify(result)).not.toContain('abc123');
+  expect(result.notes).toContainEqual(expect.stringContaining('Skipped iOS simulator log history'));
+});
+
 function input(overrides: Partial<NetworkDumpInput> = {}): NetworkDumpInput {
   return {
     sessionId: 'one',
@@ -100,19 +440,48 @@ function input(overrides: Partial<NetworkDumpInput> = {}): NetworkDumpInput {
   };
 }
 
+/** Stands in for simctl: the app container lookup is answered, every other call is the log show under test. */
+function simctlWithLogShow(options: {
+  logShow: PlatformRuntimeHost['appleTools']['run'];
+  appContainer?: string;
+  containerLookup?: Error | { stdout: string; stderr: string; exitCode: number };
+  containerRequests?: unknown[];
+}): PlatformRuntimeHost['appleTools']['run'] {
+  return async (request, signal) => {
+    if (!request.args.includes('get_app_container')) return await options.logShow(request, signal);
+    options.containerRequests?.push(request);
+    if (options.containerLookup instanceof Error) throw options.containerLookup;
+    return (
+      options.containerLookup ?? {
+        stdout: `${options.appContainer ?? '/containers/Example.app'}\n`,
+        stderr: '',
+        exitCode: 0,
+      }
+    );
+  };
+}
+
 function host(options: {
   text?: string;
   runSimctl: PlatformRuntimeHost['appleTools']['run'];
+  appContainer?: string;
+  containerLookup?: Error | { stdout: string; stderr: string; exitCode: number };
+  containerRequests?: unknown[];
+  env?: NodeJS.ProcessEnv;
 }): PlatformRuntimeHost {
   return {
     ...unusedAppLogHost(),
+    hostEnvironment: { env: options.env ?? {}, cwd: '/tmp' },
     commands: {
       which: async () => undefined,
       run: async () => {
         throw new Error('generic command runner must not own Apple network recovery');
       },
     },
-    appleTools: { isXcrunAvailable: async () => true, run: options.runSimctl },
+    appleTools: {
+      isXcrunAvailable: async () => true,
+      run: simctlWithLogShow({ logShow: options.runSimctl, ...options }),
+    },
     appLogs: {
       readRecent: async () => ({
         path: '/sessions/one/app.log',
@@ -128,7 +497,7 @@ function host(options: {
 
 function unusedAppLogHost(): Omit<
   PlatformRuntimeHost,
-  'appleTools' | 'commands' | 'appLogs' | 'networkTransports'
+  'appleTools' | 'commands' | 'appLogs' | 'networkTransports' | 'hostEnvironment'
 > {
   return {
     toolchains: { prepare: async () => {} },
@@ -162,7 +531,11 @@ function unusedAppLogHost(): Omit<
         markBooted: () => {},
         wasRecentlyObservedBooted: async () => false,
       },
-      androidEmulator: { discover: async () => [], launch: () => 1, terminate: async () => {} },
+      androidEmulator: {
+        discover: async () => [],
+        launch: async () => 1,
+        terminate: async () => {},
+      },
     },
     deviceShutdown: {
       apple: {
@@ -210,3 +583,119 @@ function unusedAppLogHost(): Omit<
     'appleTools' | 'commands' | 'appLogs' | 'networkTransports'
   >;
 }
+
+// Real iOS simulator lines: `/init` reused the connection `/v4/messages/en_US`
+// opened, and CFNetwork logged no URL for it.
+const CONNECTION_START =
+  '2026-09-09 18:22:27.805 Df app[1:2] [com.apple.network:connection] [C9 EA66F890 Hostname#c6f77afc:3040 tcp, url: http://localhost:3040/v4/messages/en_US, definite] start';
+const REUSED_SUMMARY =
+  '2026-09-09 18:22:28.167 Df app[1:2] [com.apple.CFNetwork:Summary] Task <2FAEF670>.<2> summary for task success {transaction_duration_ms=1, response_status=200, connection=9, reused=1, request_bytes=236, response_bytes=624}';
+
+test('a keep-alive request reported against its origin does not silence lifecycle guidance', async () => {
+  const result = await dumpAppleNetworkTraffic(
+    host({
+      text: `${[CONNECTION_START, REUSED_SUMMARY].join('\n')}\n`,
+      runSimctl: vi.fn(),
+    }),
+    simulator,
+    input({ appLogSnapshot: { state: 'ended', startedAt: 1_000 } }),
+    new AbortController().signal,
+  );
+
+  if (result.source !== 'app-log') throw new Error('expected app-log result');
+  expect(result.notes).toEqual([
+    expect.stringContaining('Session app log stream is inactive'),
+    expect.stringContaining('reused a keep-alive connection'),
+  ]);
+  expect(result.notes[1]).toContain('1 listed against the origin');
+});
+
+test('a keep-alive request whose connection predates the window keeps the dump from reading empty', async () => {
+  const result = await dumpAppleNetworkTraffic(
+    host({
+      text: `${REUSED_SUMMARY}\n`,
+      runSimctl: vi.fn(async () => ({ stdout: '', stderr: '', exitCode: 1 })),
+    }),
+    simulator,
+    input({ appLogSnapshot: { state: 'active', startedAt: 1_000 } }),
+    new AbortController().signal,
+  );
+
+  if (result.source !== 'app-log') throw new Error('expected app-log result');
+  expect(result.dump.entries).toEqual([]);
+  expect(result.dump.unnamedRequests).toBe(1);
+  expect(result.notes).toEqual([
+    expect.stringContaining('1 opened before this scan window'),
+    expect.stringContaining('No HTTP(s) entries were found'),
+  ]);
+  expect(result.notes[0]).toContain('does not prove it was not called');
+});
+
+test('simulator recovery keeps traffic it saw but could not name', async () => {
+  const runSimctl = vi.fn(async () => ({
+    stdout: ['Timestamp               Ty Process[PID:TID]', REUSED_SUMMARY].join('\n'),
+    stderr: '',
+    exitCode: 0,
+  }));
+  const result = await dumpAppleNetworkTraffic(
+    host({ text: '', runSimctl }),
+    simulator,
+    input({ appLogSnapshot: { state: 'active', startedAt: 1_000 } }),
+    new AbortController().signal,
+  );
+
+  if (result.source !== 'app-log') throw new Error('expected app-log result');
+  expect(result.dump.entries).toEqual([]);
+  expect(result.dump.unnamedRequests).toBe(1);
+  expect(result.notes).toEqual([
+    expect.stringContaining('1 opened before this scan window'),
+    expect.stringContaining('No HTTP(s) entries were found'),
+  ]);
+  expect(result.notes.join(' ')).not.toContain('none looked like HTTP traffic');
+});
+
+test('recovery-only traffic that cannot be named is still reported, not called empty', async () => {
+  const runSimctl = vi.fn(async () => ({
+    stdout: ['Timestamp               Ty Process[PID:TID]', REUSED_SUMMARY].join('\n'),
+    stderr: '',
+    exitCode: 0,
+  }));
+  const result = await dumpAppleNetworkTraffic(
+    host({ text: '', runSimctl }),
+    simulator,
+    input({ appLogSnapshot: { state: 'active', startedAt: 1_000 } }),
+    new AbortController().signal,
+  );
+
+  if (result.source !== 'app-log') throw new Error('expected app-log result');
+  expect(result.dump.unnamedRequests).toBe(1);
+  expect(result.notes).toEqual([
+    expect.stringContaining('1 opened before this scan window'),
+    expect.stringContaining('No HTTP(s) entries were found'),
+  ]);
+  expect(result.notes.join(' ')).not.toContain('none looked like HTTP traffic');
+});
+
+test('a response bounded to one entry still reports every unnamed request, without their ids', async () => {
+  // Five reused tasks, none resolvable: far more than the requested entry limit.
+  const summaries = Array.from({ length: 5 }, (_, index) =>
+    REUSED_SUMMARY.replace('Task <2FAEF670>.<2>', `Task <2FAEF670>.<${index + 10}>`),
+  );
+  const result = await dumpAppleNetworkTraffic(
+    host({
+      text: `${summaries.join('\n')}\n`,
+      runSimctl: vi.fn(async () => ({ stdout: '', stderr: '', exitCode: 1 })),
+    }),
+    simulator,
+    input({ maxEntries: 1, appLogSnapshot: { state: 'active', startedAt: 1_000 } }),
+    new AbortController().signal,
+  );
+
+  if (result.source !== 'app-log') throw new Error('expected app-log result');
+  expect(result.dump.entries).toEqual([]);
+  expect(result.dump.unnamedRequests).toBe(5);
+  // The identities are a reconciliation detail and must not reach the response,
+  // where their number is bounded by the scan window rather than by maxEntries.
+  expect(result.dump).not.toHaveProperty('unnamedRequestIds');
+  expect(result.notes[0]).toContain('5 requests reused a keep-alive connection');
+});

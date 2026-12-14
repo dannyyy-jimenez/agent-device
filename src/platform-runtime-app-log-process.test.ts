@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import os from 'node:os';
+
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, test, vi } from 'vitest';
@@ -16,18 +16,37 @@ vi.mock('@agent-device/host-kit/command', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@agent-device/host-kit/command')>()),
   runCmdBackground: exec.run,
 }));
-vi.mock('@agent-device/host-kit/process', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@agent-device/host-kit/process')>()),
-  isProcessAlive: () => processIdentity.alive,
-  readProcessCommand: () => processIdentity.command,
-  readProcessStartTime: () => processIdentity.startTime,
-  waitForProcessExit: async () => true,
-}));
+vi.mock('@agent-device/host-kit/process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@agent-device/host-kit/process')>();
+  const facts = () => ({
+    startTime: processIdentity.startTime,
+    command: processIdentity.command,
+    zombie: processIdentity.alive ? false : null,
+  });
+  return {
+    ...actual,
+    isProcessAlive: () => processIdentity.alive,
+    readProcessIdentityFacts: async () => facts(),
+    // The escalation's signal ladder is host-kit's to prove; here it answers from the fixture
+    // identity through the same identity rule.
+    stopProcessAndConfirmExit: async (
+      target: Parameters<typeof actual.stopProcessAndConfirmExit>[0],
+    ) => {
+      if (!processIdentity.alive) return { status: 'stopped' };
+      const verdict = actual.judgeProcessIdentity(target.identity, facts());
+      if (verdict === 'reassigned') return { status: 'stopped', reassigned: true };
+      if (verdict !== 'ours') return { status: 'retained', reason: 'identity-unverified' };
+      process.kill(target.pid, 'SIGTERM');
+      return { status: 'stopped', signal: 'SIGTERM' };
+    },
+  };
+});
 
 import {
   createManagedAppLogProcesses,
   recoverLegacyAppLogMarkersAfterDaemonLock,
 } from './platform-runtime-app-log-process.ts';
+import { mkdtempForTestSync } from '@agent-device/test-kit';
 
 const roots: string[] = [];
 
@@ -40,9 +59,21 @@ afterEach(() => {
 });
 
 describe('managed app-log process host', () => {
+  test('starts an app-log command with its construction host even without an env overlay', async () => {
+    const fixture = processFixture();
+    await createManagedAppLogProcesses(fixture.sessionsDir, { ONLY_HOST_VALUE: 'host' }).start(
+      fixture.request,
+    );
+    expect(exec.run).toHaveBeenCalledWith(
+      'adb',
+      ['logcat', '--pid', '123'],
+      expect.objectContaining({ env: { ONLY_HOST_VALUE: 'host' } }),
+    );
+  });
+
   test('publishes a complete marker atomically and preserves invalid evidence', async () => {
     const fixture = processFixture();
-    const processes = createManagedAppLogProcesses(fixture.sessionsDir);
+    const processes = createManagedAppLogProcesses(fixture.sessionsDir, process.env);
     const running = await processes.start(fixture.request);
     expect(await processes.readMarker(fixture.markerPath)).toEqual({
       status: 'decoded',
@@ -63,7 +94,7 @@ describe('managed app-log process host', () => {
   test('authorizes cleanup by exact process identity instead of command vocabulary', async () => {
     processIdentity.command = '/opt/acme/bin/device-output --stream session-1';
     const fixture = processFixture({ settled: true });
-    const processes = createManagedAppLogProcesses(fixture.sessionsDir);
+    const processes = createManagedAppLogProcesses(fixture.sessionsDir, process.env);
 
     const running = await processes.start(fixture.request);
 
@@ -78,9 +109,18 @@ describe('managed app-log process host', () => {
   test('rolls back start when process identity is incomplete', async () => {
     processIdentity.startTime = null;
     const fixture = processFixture({ settled: true });
-    await expect(
-      createManagedAppLogProcesses(fixture.sessionsDir).start(fixture.request),
-    ).rejects.toThrow('complete ownership marker');
+    const write = Promise.withResolvers<void>();
+    const started = createManagedAppLogProcesses(fixture.sessionsDir, process.env).start({
+      ...fixture.request,
+      output: { ...fixture.request.output, write: () => write.promise },
+    });
+    await Promise.resolve();
+    fixture.child.stdout.write('queued');
+    try {
+      await expect(started).rejects.toThrow('complete ownership marker');
+    } finally {
+      write.resolve();
+    }
     expect(fixture.child.kill).toHaveBeenCalledWith('SIGKILL');
     expect(fs.existsSync(fixture.markerPath)).toBe(false);
   });
@@ -94,7 +134,7 @@ describe('managed app-log process host', () => {
       kill: vi.fn(() => true),
     });
     await expect(
-      createManagedAppLogProcesses(fixture.sessionsDir, {
+      createManagedAppLogProcesses(fixture.sessionsDir, process.env, {
         launch: async () => ({
           child,
           wait: Promise.resolve({ stdout: '', stderr: '', exitCode: 0 }),
@@ -115,7 +155,7 @@ describe('managed app-log process host', () => {
     });
 
     await expect(
-      createManagedAppLogProcesses(fixture.sessionsDir, { launch }).start(
+      createManagedAppLogProcesses(fixture.sessionsDir, process.env, { launch }).start(
         fixture.request,
         controller.signal,
       ),
@@ -127,7 +167,7 @@ describe('managed app-log process host', () => {
     const fixture = processFixture({ settled: true });
     fs.writeFileSync(fixture.markerPath, '{retained');
     await expect(
-      createManagedAppLogProcesses(fixture.sessionsDir).start(fixture.request),
+      createManagedAppLogProcesses(fixture.sessionsDir, process.env).start(fixture.request),
     ).rejects.toThrow('must be recovered before start');
     expect(exec.run).not.toHaveBeenCalled();
     expect(fs.readFileSync(fixture.markerPath, 'utf8')).toBe('{retained');
@@ -135,7 +175,7 @@ describe('managed app-log process host', () => {
 
   test('treats PID command reuse as ownership lost and never terminates it', async () => {
     const fixture = processFixture();
-    const processes = createManagedAppLogProcesses(fixture.sessionsDir);
+    const processes = createManagedAppLogProcesses(fixture.sessionsDir, process.env);
     const running = await processes.start(fixture.request);
     processIdentity.command = 'unrelated process';
     expect(await processes.inspect(running.marker!)).toBe('ownership-lost');
@@ -146,16 +186,40 @@ describe('managed app-log process host', () => {
 
   test('handles output rejection immediately and fails the managed wait', async () => {
     const fixture = processFixture({ rejectOutput: true });
-    const running = await createManagedAppLogProcesses(fixture.sessionsDir).start(fixture.request);
+    const running = await createManagedAppLogProcesses(fixture.sessionsDir, process.env).start(
+      fixture.request,
+    );
     fixture.child.stdout.write('line\n');
     await vi.waitFor(() => expect(fixture.child.kill).toHaveBeenCalledWith('SIGKILL'));
     fixture.resolveWait();
     await expect(running.wait).rejects.toThrow('sink failed');
   });
 
+  test('holds the marker until queued output drains after a rejected process wait', async () => {
+    const fixture = processFixture();
+    const processWait = Promise.withResolvers<never>();
+    const write = Promise.withResolvers<void>();
+    const writing = vi.fn(() => write.promise);
+    const running = await createManagedAppLogProcesses(fixture.sessionsDir, process.env, {
+      launch: () => ({ child: fixture.child, wait: processWait.promise }),
+    }).start({ ...fixture.request, output: { ...fixture.request.output, write: writing } });
+    fixture.child.stdout.write('last line');
+    await vi.waitFor(() => expect(writing).toHaveBeenCalledOnce());
+    const failure = new Error('stream disconnected');
+    const stopped = expect(running.wait).rejects.toBe(failure);
+    processWait.reject(failure);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(fs.existsSync(fixture.markerPath)).toBe(true);
+    write.resolve();
+    await stopped;
+    expect(fs.existsSync(fixture.markerPath)).toBe(false);
+  });
+
   test('terminates the owned child exactly once across terminate and async disposal', async () => {
     const fixture = processFixture();
-    const running = await createManagedAppLogProcesses(fixture.sessionsDir).start(fixture.request);
+    const running = await createManagedAppLogProcesses(fixture.sessionsDir, process.env).start(
+      fixture.request,
+    );
     const terminating = running.terminate();
     fixture.resolveWait();
     await terminating;
@@ -164,9 +228,53 @@ describe('managed app-log process host', () => {
     expect(fixture.child.kill).toHaveBeenCalledWith('SIGINT');
   });
 
+  test('terminate settles when an escaped descendant keeps the output pipes open', async () => {
+    const { runCmdBackground } = await vi.importActual<
+      typeof import('@agent-device/host-kit/command')
+    >('@agent-device/host-kit/command');
+    const fixture = processFixture();
+    let launched: ReturnType<typeof runCmdBackground> | undefined;
+    exec.run.mockImplementation((...args: Parameters<typeof runCmdBackground>) => {
+      launched = runCmdBackground(...args);
+      return launched;
+    });
+    // SIGINT reaches only the direct child; the background loop keeps the inherited pipes open,
+    // like a log process that simctl launched inside the simulator.
+    let ticks = 0;
+    const running = await createManagedAppLogProcesses(fixture.sessionsDir, process.env).start({
+      ...fixture.request,
+      output: { ...fixture.request.output, write: async () => void (ticks += 1) },
+      command: {
+        kind: 'host',
+        request: {
+          executable: 'sh',
+          args: ['-c', '(while echo tick; do sleep 0.1; done) & exec sleep 30'],
+          allowFailure: true,
+        },
+      },
+    });
+    await vi.waitFor(() => expect(ticks).toBeGreaterThan(0));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      let terminated = false;
+      void running.terminate().then(() => (terminated = true));
+      await vi.waitFor(() => expect(launched?.child.signalCode).toBe('SIGINT'));
+
+      await vi.advanceTimersByTimeAsync(4_000);
+
+      await vi.waitFor(() => expect(terminated).toBe(true));
+      await expect(running.wait).resolves.toMatchObject({ exitCode: 1 });
+      expect(fs.existsSync(fixture.markerPath)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test('retains a marker that is corrupted before the managed child exits', async () => {
     const fixture = processFixture();
-    const running = await createManagedAppLogProcesses(fixture.sessionsDir).start(fixture.request);
+    const running = await createManagedAppLogProcesses(fixture.sessionsDir, process.env).start(
+      fixture.request,
+    );
     fs.writeFileSync(fixture.markerPath, '{corrupt');
     fixture.resolveWait();
     await running.wait;
@@ -176,7 +284,7 @@ describe('managed app-log process host', () => {
   test('rejects marker paths outside the sessions root', async () => {
     const fixture = processFixture({ settled: true });
     await expect(
-      createManagedAppLogProcesses(fixture.sessionsDir).start({
+      createManagedAppLogProcesses(fixture.sessionsDir, process.env).start({
         ...fixture.request,
         markerPath: path.join(path.dirname(fixture.sessionsDir), 'app-log.pid'),
       }),
@@ -190,7 +298,7 @@ describe('managed app-log process host', () => {
     fs.mkdirSync(outside);
     fs.symlinkSync(outside, linked);
     await expect(
-      createManagedAppLogProcesses(fixture.sessionsDir).start({
+      createManagedAppLogProcesses(fixture.sessionsDir, process.env).start({
         ...fixture.request,
         markerPath: path.join(linked, 'app-log.pid'),
       }),
@@ -208,7 +316,7 @@ describe('managed app-log process host', () => {
     };
     fs.writeFileSync(outsidePath, `${JSON.stringify(outsideMarker)}\n`);
     fs.symlinkSync(outsidePath, fixture.markerPath);
-    const processes = createManagedAppLogProcesses(fixture.sessionsDir);
+    const processes = createManagedAppLogProcesses(fixture.sessionsDir, process.env);
 
     await expect(processes.readMarker(fixture.markerPath)).resolves.toMatchObject({
       status: 'invalid',
@@ -226,7 +334,7 @@ describe('managed app-log process host', () => {
   });
 
   test('recovers only complete owned legacy markers and retains untrusted evidence', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-device-app-log-legacy-'));
+    const root = mkdtempForTestSync('agent-device-app-log-legacy-');
     roots.push(root);
     const sessionsDir = path.join(root, 'sessions');
     const recoveredPath = legacyMarker(sessionsDir, 'recovered', {
@@ -263,7 +371,7 @@ describe('managed app-log process host', () => {
   });
 
   test('scopes ownership-lost legacy markers to the device encoded by their command', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-device-app-log-legacy-identity-'));
+    const root = mkdtempForTestSync('agent-device-app-log-legacy-identity-');
     roots.push(root);
     const sessionsDir = path.join(root, 'sessions');
     const markerPath = legacyMarker(sessionsDir, 'android', {
@@ -300,7 +408,7 @@ function legacyMarker(sessionsDir: string, sessionId: string, marker: unknown): 
 }
 
 function processFixture(options: { settled?: boolean; rejectOutput?: boolean } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-device-app-log-process-'));
+  const root = mkdtempForTestSync('agent-device-app-log-process-');
   roots.push(root);
   const sessionsDir = path.join(root, 'sessions');
   const sessionDir = path.join(sessionsDir, 'one');

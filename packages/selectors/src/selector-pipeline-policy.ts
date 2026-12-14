@@ -16,7 +16,7 @@ import {
  *
  * A row may only declare what these runners enforce (#1649 review). Every row,
  * skips included, is driven through every runner in
- * selector-pipeline-policy.test.ts, so flipping any cell changes an assertion —
+ * selector-pipeline.test.ts, so flipping any cell changes an assertion —
  * add a column only once a runner reads it.
  */
 
@@ -38,7 +38,7 @@ export type SelectorOcclusionStage = 'exclude-and-refuse' | 'refuse' | 'ignore';
 
 /**
  * Consumed by `throwIfOffscreenInteractionTarget`
- * (commands/interaction/runtime/resolution.ts), the end-to-end enforcement
+ * (commands/interaction/runtime/target-visibility-stages.ts), the end-to-end enforcement
  * point including the iOS live-rect rescue probe (#1542).
  *
  * - `refuse` — a target whose tap point lies outside the viewport refuses
@@ -63,21 +63,20 @@ export type SelectorOffscreenStage = 'refuse' | 'ignore';
  */
 export type SelectorPromotionStage = 'hittable-ancestor' | 'hittable-ancestor-below-root' | 'none';
 
-/** The poll budget of a row that polls, read by `selectorPollBudget`. */
-export type SelectorPollBudget = {
+/**
+ * `wait`/`findWait`: the row supplies its own default deadline, spent whenever the caller passes
+ * no explicit timeout. Read by `selectorPollBudget`, which `createWaitPolling` derives its deadline
+ * and sleep from.
+ */
+export type WaitPollBudget = {
   /** Used when the caller passes no explicit timeout. */
   defaultTimeoutMs: number;
   /** Delay between polls, clamped to the remaining budget. */
   intervalMs: number;
 };
 
-/**
- * Consumed by `selectorPollBudget`, which `createWaitPolling` derives its
- * deadline and sleep from. `'none'` is an answer, not an omission: a row that
- * resolves against one capture has no polling contract, so asking for its
- * budget is a caller bug — never a place to default one in.
- */
-export type SelectorPollStage = SelectorPollBudget | 'none';
+/** A row either resolves once or supplies the deadline and cadence for an explicit wait. */
+export type SelectorPollStage = WaitPollBudget | 'none';
 
 /**
  * A row whose result is the candidate SET, not a target: `find <q> list`.
@@ -105,10 +104,10 @@ export type SelectorPipelinePolicy = SelectorListPolicy & {
 };
 
 /** Shared by both wait loops; they differ only in what each poll resolves. */
-const WAIT_POLL_BUDGET: SelectorPollBudget = { defaultTimeoutMs: 10_000, intervalMs: 300 };
+const WAIT_POLL_BUDGET: WaitPollBudget = { defaultTimeoutMs: 10_000, intervalMs: 300 };
 
 export const SELECTOR_PIPELINE_POLICIES = {
-  /** `click`/`press`/`longpress`: the tap lands on the actionable owner of the match. */
+  /** `click`/`press`/`longpress`: the action dispatches to the actionable owner of the match. */
   promotedTarget: {
     resolution: SELECTOR_RESOLUTION_POLICIES.act,
     occlusion: 'exclude-and-refuse',
@@ -153,7 +152,7 @@ export const SELECTOR_PIPELINE_POLICIES = {
     promotion: 'none',
     poll: 'none',
   },
-  /** `is exists`/`absent` and find's read-only actions. */
+  /** `is exists`/`absent` and `find <q> exists|wait`. */
   readAny: {
     resolution: SELECTOR_RESOLUTION_POLICIES.readAny,
     occlusion: 'ignore',
@@ -182,12 +181,31 @@ export const SELECTOR_PIPELINE_POLICIES = {
     resolution: SELECTOR_RESOLUTION_POLICIES.readList,
     occlusion: 'ignore',
   },
-  /** Mutating `find` (#1625). */
+  /**
+   * Mutating `find` (#1625), through `findOneNodeCandidates`. `offscreen: 'ignore'` is deliberate for the ranking (`preferOnscreen
+   * Matches` prefers an on-screen twin rather than refusing an off-screen one), and each action then
+   * decides what to do with the winner: click/fill hand it to the acting leaf, while focus/type
+   * dispatch a point themselves, which is why ADR 0011 classifies this row's stages per action on
+   * the `find-focus-dispatch` path rather than reusing an acting row's cells.
+   */
   findAct: {
     resolution: SELECTOR_RESOLUTION_POLICIES.findAct,
     occlusion: 'refuse',
     offscreen: 'ignore',
     promotion: 'hittable-ancestor-below-root',
+    poll: 'none',
+  },
+  /**
+   * `find <q> get text|attrs` (#4685), through `findOneNodeCandidates`: it shares `findAct`'s
+   * candidate rule (root excluded, on-screen first, several matches refuse) so a read and a tap on
+   * one query bind the same node. A read neither taps nor waits, so a node without a rect or ref
+   * stays a candidate and occlusion does not matter.
+   */
+  findRead: {
+    resolution: SELECTOR_RESOLUTION_POLICIES.findRead,
+    occlusion: 'ignore',
+    offscreen: 'ignore',
+    promotion: 'none',
     poll: 'none',
   },
   /** `screenshot --crop-on`: crops the capture to the resolved node's frame. */

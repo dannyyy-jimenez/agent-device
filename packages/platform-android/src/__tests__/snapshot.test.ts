@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, test, vi } from 'vitest';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
 vi.mock('@agent-device/host-kit/command', async (importOriginal) => {
@@ -13,132 +12,75 @@ vi.mock('../adb.ts', async (importOriginal) => {
   return { ...actual, sleep: vi.fn() };
 });
 
-import {
-  bindMissingAndroidHelperHost,
-  mkdtempForTest,
-} from './test-utils/android-host-test-setup.ts';
+import { mkdtempForTest } from './test-utils/android-host-test-setup.ts';
 import { screenshotAndroid } from '../screenshot.ts';
 import { snapshotAndroid } from '../snapshot.ts';
 import { readAndroidGestureViewport } from '../touch-executor.ts';
-import { buildUiHierarchySnapshot, parseUiHierarchyTree } from '../ui-hierarchy.ts';
-import type { DeviceInfo } from '@agent-device/kernel/device';
+
 import * as diagnosticsModule from '@agent-device/host-kit/diagnostics';
 import { AppError } from '@agent-device/kernel/errors';
-import { runCmd } from '@agent-device/host-kit/command';
-import { sleep } from '../adb.ts';
-import { resetAndroidSnapshotHelperInstallCache } from '../snapshot-helper-install.ts';
+
 import { resetAndroidSnapshotHelperSessions } from '../snapshot-helper-session-lifecycle.ts';
 import { type AndroidAdbExecutor } from '../snapshot-helper.ts';
-import { ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT } from './test-utils/android-snapshot-helper.ts';
+
 import {
   androidHelperInstrumentationOutput as helperOutput,
   createPersistentSnapshotHelperProvider,
   isAndroidHelperRuntimeForceStop as isHelperRuntimeReset,
-  ANDROID_HELPER_INSTALLED_VERSION_PROBE as installedHelperProbe,
+  androidSystemWindowOnlyXml,
   type FakeAndroidProcess,
 } from './snapshot-helper-session.fixtures.ts';
 import { withAndroidAdbProvider, type AndroidAdbProvider } from '../adb-executor.ts';
 
-const VALID_PNG = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+b9xkAAAAASUVORK5CYII=',
-  'base64',
-);
-const mockRunCmd = vi.mocked(runCmd);
-const mockSleep = vi.mocked(sleep);
+import {
+  VALID_PNG,
+  mockRunCmd,
+  mockSleep,
+  device,
+  helperArtifact,
+  snapshotAndroidWithHelper,
+  createHelperAdb,
+  isAndroidSdkVersionCommand,
+  captureDiagnostics,
+  resetSnapshotTestState,
+} from './test-utils/android-snapshot-test-world.ts';
+import { trustedInstalledSnapshotHelperResult } from './test-utils/android-snapshot-helper.ts';
 
-const device: DeviceInfo = {
-  platform: 'android',
-  id: 'emulator-5554',
-  name: 'Pixel',
-  kind: 'emulator',
-  booted: true,
-};
-
-const helperArtifact = ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT;
-
-function snapshotAndroidWithHelper(
-  helperAdb: AndroidAdbExecutor,
-  options: Omit<
-    NonNullable<Parameters<typeof snapshotAndroid>[1]>,
-    'helperAdb' | 'helperArtifact'
-  > = {},
-) {
-  return snapshotAndroid(device, {
-    ...options,
-    helperAdb,
-    helperArtifact,
-  });
-}
-
-function createHelperAdb(
-  handlers: Partial<Record<'instrument' | 'activity', AndroidAdbExecutor>>,
-): AndroidAdbExecutor {
-  return async (args, options) => {
-    if (isHelperVersionProbe(args)) return installedHelperProbe;
-    if (isHelperRuntimeReset(args)) {
-      return { exitCode: 0, stdout: '', stderr: '' };
-    }
-    const operation = helperAdbOperation(args);
-    const handler = operation ? handlers[operation] : undefined;
-    if (handler) return await handler(args, options);
-    throw new Error(`unexpected helper adb args: ${args.join(' ')}`);
-  };
-}
-
-function isHelperVersionProbe(args: string[]): boolean {
-  return args.includes('--show-versioncode');
-}
-
-function helperAdbOperation(args: string[]): 'instrument' | 'activity' | undefined {
-  if (args.includes('instrument')) return 'instrument';
-  return args.includes('dumpsys') && args.includes('activity') ? 'activity' : undefined;
-}
-
-beforeEach(async () => {
-  await resetAndroidSnapshotHelperSessions();
-  resetAndroidSnapshotHelperInstallCache();
-  mockRunCmd.mockReset();
-  mockSleep.mockReset();
-  mockSleep.mockResolvedValue(undefined);
-  mockRunCmd.mockImplementation(async (_cmd, args) => {
-    if (args.includes('exec-out')) {
-      return { exitCode: 0, stdout: '', stderr: '', stdoutBuffer: VALID_PNG };
-    }
-    return { exitCode: 0, stdout: '', stderr: '' };
-  });
-});
+beforeEach(resetSnapshotTestState);
 
 afterEach(async () => {
   await resetAndroidSnapshotHelperSessions();
 });
 
-test('screenshotAndroid waits for transient UI to settle before capture', async () => {
+test('screenshotAndroid waits for transient UI when stabilization is requested', async () => {
   const events: string[] = [];
-  const outPath = path.join(os.tmpdir(), `agent-device-android-screenshot-${Date.now()}.png`);
+  await withTempScreenshot('screenshot-settle-', async (outPath) => {
+    mockScreenshotEvents(events);
+    await screenshotAndroid(device, outPath, { stabilize: true });
 
-  mockScreenshotEvents(events);
-
-  await screenshotAndroid(device, outPath);
-
-  const relevantEvents = events.filter((event, index) => {
-    if (event !== 'enable') {
-      return true;
-    }
-    return index === 0;
+    // Demo mode is one setting and two broadcasts, all before the settle.
+    assert.deepEqual(events, [
+      'read',
+      'enable',
+      'enable',
+      'enable',
+      'settle:1000',
+      'capture',
+      'disable',
+      'restore',
+    ]);
   });
-  assert.deepEqual(relevantEvents, ['enable', 'settle:1000', 'capture', 'disable']);
 });
 
 test('screenshotAndroid skips stabilization when requested', async () => {
   const events: string[] = [];
-  const outPath = path.join(os.tmpdir(), `agent-device-android-screenshot-${Date.now()}.png`);
+  await withTempScreenshot('screenshot-stabilize-', async (outPath) => {
+    mockScreenshotEvents(events);
+    await screenshotAndroid(device, outPath, { stabilize: false });
 
-  mockScreenshotEvents(events);
-
-  await screenshotAndroid(device, outPath, { stabilize: false });
-
-  assert.deepEqual(events, ['capture']);
-  assert.equal(mockSleep.mock.calls.length, 0);
+    assert.deepEqual(events, ['capture']);
+    assert.equal(mockSleep.mock.calls.length, 0);
+  });
 });
 
 test('screenshotAndroid writes a valid PNG when output is clean', async () => {
@@ -191,18 +133,6 @@ test('screenshotAndroid throws when PNG payload is truncated', async () => {
   });
 });
 
-function androidSystemWindowOnlyXml(): string {
-  return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<hierarchy rotation="0">',
-    '  <node window-index="0" window-type="3" window-layer="30" window-active="true" window-focused="true" class="android.widget.FrameLayout" package="com.android.systemui" bounds="[0,0][390,844]" enabled="true" visible-to-user="true">',
-    '    <node content-desc="Back" class="android.widget.ImageButton" package="com.android.systemui" bounds="[0,792][96,844]" clickable="true" enabled="true" focusable="true" visible-to-user="true" />',
-    '    <node content-desc="Home" class="android.widget.ImageButton" package="com.android.systemui" bounds="[147,792][243,844]" clickable="true" enabled="true" focusable="true" visible-to-user="true" />',
-    '  </node>',
-    '</hierarchy>',
-  ].join('\n');
-}
-
 function androidContentPoorFabricAppWindowXml(): string {
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -240,7 +170,9 @@ function mockScreenshotEvents(events: string[]): void {
       events.push('capture');
       return { exitCode: 0, stdout: '', stderr: '', stdoutBuffer: VALID_PNG };
     }
-    events.push(args.some((arg) => arg.includes('exit')) ? 'disable' : 'enable');
+    if (args.includes('list') && args.includes('settings')) events.push('read');
+    else if (args.includes('delete') && args.includes('settings')) events.push('restore');
+    else if (!args.includes('dumpsys')) events.push(args.includes('exit') ? 'disable' : 'enable');
     return { exitCode: 0, stdout: '', stderr: '' };
   });
   mockSleep.mockImplementation(async (ms) => {
@@ -269,47 +201,12 @@ async function withTempScreenshot(
   }
 }
 
-function androidSnapshotHelperAdb(xml: string, activityDump?: string): AndroidAdbExecutor {
-  return createHelperAdb({
-    instrument: async () => ({ exitCode: 0, stdout: helperOutput(xml), stderr: '' }),
-    ...(activityDump === undefined
-      ? {}
-      : { activity: async () => ({ exitCode: 0, stdout: activityDump, stderr: '' }) }),
-  });
-}
-
-function isAndroidSdkVersionCommand(args: string[]): boolean {
-  return (
-    args.includes('shell') && args.includes('getprop') && args.includes('ro.build.version.sdk')
-  );
-}
-
-async function captureDiagnostics(
-  scope: Parameters<typeof diagnosticsModule.withDiagnosticsScope>[0],
-  callback: () => Promise<string | null>,
-): Promise<string> {
-  const previousHome = process.env.HOME;
-  process.env.HOME = await mkdtempForTest('agent-device-android-diag-');
-  try {
-    const diagnosticsPath = await diagnosticsModule.withDiagnosticsScope(scope, callback);
-    assert.ok(diagnosticsPath);
-    return await fs.readFile(diagnosticsPath, 'utf8');
-  } finally {
-    process.env.HOME = previousHome;
-  }
-}
-
 test('snapshotAndroid uses the injected helper artifact', async () => {
   const timeouts: Array<number | undefined> = [];
   const helperAdb: AndroidAdbExecutor = async (args, options) => {
     timeouts.push(options?.timeoutMs);
-    if (args.includes('--show-versioncode')) {
-      return {
-        exitCode: 0,
-        stdout: 'package:com.callstack.agentdevice.snapshothelper versionCode:13004',
-        stderr: '',
-      };
-    }
+    const installedHelper = trustedInstalledSnapshotHelperResult(args);
+    if (installedHelper) return installedHelper;
     if (args.includes('instrument')) {
       return {
         exitCode: 0,
@@ -331,13 +228,14 @@ test('snapshotAndroid uses the injected helper artifact', async () => {
   assert.equal(result.androidSnapshot.installReason, 'current');
   assert.equal(result.androidSnapshot.captureMode, 'interactive-windows');
   assert.equal(result.androidSnapshot.windowCount, 1);
-  assert.deepEqual(timeouts, [5000, 30000]);
+  assert.deepEqual(timeouts, [5000, 10000, 10000, 30000]);
   assert.equal(mockRunCmd.mock.calls.length, 0);
 });
 
 test('snapshotAndroid reports helper-side truncation on the public snapshot result', async () => {
   const helperAdb: AndroidAdbExecutor = async (args) => {
-    if (args.includes('--show-versioncode')) return installedHelperProbe;
+    const installedHelper = trustedInstalledSnapshotHelperResult(args);
+    if (installedHelper) return installedHelper;
     if (args.includes('instrument')) {
       return {
         exitCode: 0,
@@ -366,7 +264,8 @@ test('snapshotAndroid reports helper-side truncation on the public snapshot resu
 test('snapshotAndroid discloses unavailable sibling order for API 23 helper trees', async () => {
   const captured: string[] = [];
   const helperAdb: AndroidAdbExecutor = async (args) => {
-    if (args.includes('--show-versioncode')) return installedHelperProbe;
+    const installedHelper = trustedInstalledSnapshotHelperResult(args);
+    if (installedHelper) return installedHelper;
     if (args.includes('instrument')) {
       const xml = captured.shift();
       if (!xml) throw new Error('unexpected extra capture');
@@ -389,13 +288,8 @@ test('snapshotAndroid discloses unavailable sibling order for API 23 helper tree
 
 test('snapshotAndroid emits helper phase diagnostics', async () => {
   const helperAdb: AndroidAdbExecutor = async (args) => {
-    if (args.includes('--show-versioncode')) {
-      return {
-        exitCode: 0,
-        stdout: 'package:com.callstack.agentdevice.snapshothelper versionCode:13004',
-        stderr: '',
-      };
-    }
+    const installedHelper = trustedInstalledSnapshotHelperResult(args);
+    if (installedHelper) return installedHelper;
     if (args.includes('instrument')) {
       return {
         exitCode: 0,
@@ -426,18 +320,13 @@ test('snapshotAndroid emits helper phase diagnostics', async () => {
 });
 
 test('snapshotAndroid resolves helper adb through scoped provider', async () => {
-  const adbCalls: string[][] = [];
+  const adbCalls: (readonly string[])[] = [];
   const provider: AndroidAdbProvider = {
     snapshotHelperArtifact: helperArtifact,
     exec: async (args) => {
       adbCalls.push(args);
-      if (args.includes('--show-versioncode')) {
-        return {
-          exitCode: 0,
-          stdout: 'package:com.callstack.agentdevice.snapshothelper versionCode:13004',
-          stderr: '',
-        };
-      }
+      const installedHelper = trustedInstalledSnapshotHelperResult(args);
+      if (installedHelper) return installedHelper;
       if (isAndroidSdkVersionCommand(args)) {
         return { exitCode: 0, stdout: '35', stderr: '' };
       }
@@ -466,14 +355,14 @@ test('snapshotAndroid resolves helper adb through scoped provider', async () => 
   assert.equal(result.androidSnapshot.helperVersion, helperArtifact.manifest.version);
   assert.deepEqual(
     adbCalls.map((args) => args[0]),
-    ['shell', 'shell'],
+    ['shell', 'shell', 'pull', 'shell'],
   );
   assert.equal(mockRunCmd.mock.calls.length, 0);
 });
 
 test('snapshotAndroid stops command-scoped persistent helper session after capture', async () => {
-  const adbCalls: string[][] = [];
-  const spawnArgs: string[][] = [];
+  const adbCalls: (readonly string[])[] = [];
+  const spawnArgs: (readonly string[])[] = [];
   const processes: FakeAndroidProcess[] = [];
   const provider = createPersistentSnapshotHelperProvider({
     calls: adbCalls,
@@ -499,8 +388,8 @@ test('snapshotAndroid stops command-scoped persistent helper session after captu
 });
 
 test('snapshotAndroid keeps daemon-session helper alive for reuse until session cleanup', async () => {
-  const adbCalls: string[][] = [];
-  const spawnArgs: string[][] = [];
+  const adbCalls: (readonly string[])[] = [];
+  const spawnArgs: (readonly string[])[] = [];
   const processes: FakeAndroidProcess[] = [];
   const provider = createPersistentSnapshotHelperProvider({
     calls: adbCalls,
@@ -544,8 +433,8 @@ test('a daemon-session viewport read warms the session the next snapshot reuses'
   // The gesture viewport and snapshot capture are different helper commands on the same device.
   // They may only share the live session if both derive the same session identity, which is why
   // their capture options have one construction path.
-  const adbCalls: string[][] = [];
-  const spawnArgs: string[][] = [];
+  const adbCalls: (readonly string[])[] = [];
+  const spawnArgs: (readonly string[])[] = [];
   const processes: FakeAndroidProcess[] = [];
   const provider = createPersistentSnapshotHelperProvider({
     calls: adbCalls,
@@ -575,8 +464,8 @@ test('a daemon-session viewport read warms the session the next snapshot reuses'
 });
 
 test('snapshotAndroid retires content-invalid daemon helper before the next request', async () => {
-  const adbCalls: string[][] = [];
-  const spawnArgs: string[][] = [];
+  const adbCalls: (readonly string[])[] = [];
+  const spawnArgs: (readonly string[])[] = [];
   const processes: FakeAndroidProcess[] = [];
   const provider = createPersistentSnapshotHelperProvider({
     calls: adbCalls,
@@ -614,8 +503,8 @@ test('content-invalid daemon helper retirement force-stops the helper runtime', 
   // Retirement after a content failure is a recovery path, not a release: the helper answered with
   // output we could not trust, so the next capture must meet a runtime that was reset. A clean quit
   // is evidence the helper let go of UiAutomation, never evidence that it was healthy.
-  const adbCalls: string[][] = [];
-  const spawnArgs: string[][] = [];
+  const adbCalls: (readonly string[])[] = [];
+  const spawnArgs: (readonly string[])[] = [];
   const processes: FakeAndroidProcess[] = [];
   const provider = createPersistentSnapshotHelperProvider({
     calls: adbCalls,
@@ -638,8 +527,8 @@ test('content-invalid daemon helper retirement force-stops the helper runtime', 
 });
 
 test('snapshotAndroid falls back to one-shot capture after retiring a failed session', async () => {
-  const adbCalls: string[][] = [];
-  const spawnArgs: string[][] = [];
+  const adbCalls: (readonly string[])[] = [];
+  const spawnArgs: (readonly string[])[] = [];
   const processes: FakeAndroidProcess[] = [];
   const provider = createPersistentSnapshotHelperProvider({
     calls: adbCalls,
@@ -664,42 +553,37 @@ test('snapshotAndroid falls back to one-shot capture after retiring a failed ses
   );
 });
 
-test('snapshotAndroid does not start one-shot capture when session retirement is unconfirmed', async () => {
-  const adbCalls: string[][] = [];
-  const oneShotAttempts: string[][] = [];
+test('snapshotAndroid answers from one-shot capture when the session stop could not run', async () => {
+  const adbCalls: (readonly string[])[] = [];
+  const oneShotAttempts: (readonly string[])[] = [];
+  // The stop call failing says the transport is unhealthy, not that UiAutomation is still held.
+  // ADR 0002 keeps the one-shot transport as the fallback for a session failure either way.
   const provider = createPersistentSnapshotHelperProvider({
     calls: adbCalls,
     spawnArgs: [],
     processes: [],
     sessionResponseMode: 'malformed',
-    stalledSessionCleanup: true,
+    runtimeStopFailure: true,
     oneShotAttempts,
-    oneShotXml: '<hierarchy><node text="must not run" bounds="[0,0][10,10]" /></hierarchy>',
+    oneShotXml: '<hierarchy><node text="one-shot fallback" bounds="[0,0][10,10]" /></hierarchy>',
   });
 
-  await assert.rejects(
-    snapshotAndroid(device, {
-      helperAdb: provider,
-      helperArtifact,
-      helperSessionScope: 'daemon-session',
-    }),
-    /could not confirm release of device automation ownership/,
-  );
+  const result = await snapshotAndroid(device, {
+    helperAdb: provider,
+    helperArtifact,
+    helperSessionScope: 'daemon-session',
+  });
 
-  assert.equal(oneShotAttempts.length, 0);
+  assert.equal(result.nodes[0]?.label, 'one-shot fallback');
+  assert.equal(oneShotAttempts.length, 1);
 });
 
 test('snapshotAndroid fails closed when the helper fails', async () => {
-  const adbCalls: string[][] = [];
+  const adbCalls: (readonly string[])[] = [];
   const helperAdb: AndroidAdbExecutor = async (args) => {
     adbCalls.push(args);
-    if (args.includes('--show-versioncode')) {
-      return {
-        exitCode: 0,
-        stdout: 'package:com.callstack.agentdevice.snapshothelper versionCode:13004',
-        stderr: '',
-      };
-    }
+    const installedHelper = trustedInstalledSnapshotHelperResult(args);
+    if (installedHelper) return installedHelper;
     if (args[0] === 'shell' && args[1] === 'am' && args[2] === 'force-stop') {
       return { exitCode: 0, stdout: '', stderr: '' };
     }
@@ -718,11 +602,12 @@ test('snapshotAndroid fails closed when the helper fails', async () => {
 });
 
 test('snapshotAndroid fails closed when helper returns only system windows', async () => {
-  const adbCalls: string[][] = [];
+  const adbCalls: (readonly string[])[] = [];
   const helperXml = androidSystemWindowOnlyXml();
   const helperAdb: AndroidAdbExecutor = async (args) => {
     adbCalls.push(args);
-    if (args.includes('--show-versioncode')) return installedHelperProbe;
+    const installedHelper = trustedInstalledSnapshotHelperResult(args);
+    if (installedHelper) return installedHelper;
     if (args[0] === 'shell' && args[1] === 'am' && args[2] === 'force-stop') {
       return { exitCode: 0, stdout: '', stderr: '' };
     }
@@ -749,7 +634,7 @@ test('snapshotAndroid fails closed when helper returns only system windows', asy
 });
 
 test('snapshotAndroid re-captures past a transient system-window-only sample', async () => {
-  const instrumentCalls: string[][] = [];
+  const instrumentCalls: (readonly string[])[] = [];
   const helperAdb = createHelperAdb({
     instrument: async (args) => {
       instrumentCalls.push(args);
@@ -777,7 +662,7 @@ test('snapshotAndroid re-captures past a transient system-window-only sample', a
 });
 
 test('snapshotAndroid still fails closed when every re-capture stays unreadable', async () => {
-  const instrumentCalls: string[][] = [];
+  const instrumentCalls: (readonly string[])[] = [];
   const helperAdb = createHelperAdb({
     instrument: async (args) => {
       instrumentCalls.push(args);
@@ -908,528 +793,7 @@ test('snapshotAndroid keeps helper output when application and system windows ar
     appBundleId: 'io.example.fabric',
   });
 
-  assert.equal(result.androidSnapshot.backend, 'android-helper');
-  assert.equal(
-    result.nodes.some((node) => node.label === 'Fabric dashboard'),
-    true,
-  );
-});
-
-test('snapshotAndroid emits helper failure diagnostics', async () => {
-  const helperAdb: AndroidAdbExecutor = async (args) => {
-    if (args.includes('--show-versioncode')) {
-      return {
-        exitCode: 0,
-        stdout: 'package:com.callstack.agentdevice.snapshothelper versionCode:13004',
-        stderr: '',
-      };
-    }
-    if (args[0] === 'shell' && args[1] === 'am' && args[2] === 'force-stop')
-      return { exitCode: 0, stdout: '', stderr: '' };
-    return { exitCode: 1, stdout: '', stderr: 'helper unavailable' };
-  };
-
-  const diagnostics = await captureDiagnostics(
-    { session: 'snapshot-failure', requestId: 'req-2', command: 'snapshot', debug: true },
-    async () => {
-      await assert.rejects(
-        () => snapshotAndroid(device, { helperAdb, helperArtifact }),
-        (error: unknown) => {
-          assert(error instanceof AppError);
-          assert.equal(error.code, 'COMMAND_FAILED');
-          assert.match(error.message, /helper unavailable/);
-          return true;
-        },
-      );
-      return diagnosticsModule.flushDiagnosticsToSessionFile({ force: true })?.path ?? null;
-    },
-  );
-
-  assert.match(diagnostics, /android_snapshot_helper_failed/);
-  assert.match(diagnostics, /helper unavailable/);
-});
-
-test('snapshotAndroid emits unavailable diagnostics when helper artifact is missing', async () => {
-  bindMissingAndroidHelperHost();
-  const diagnostics = await captureDiagnostics(
-    {
-      session: 'snapshot-helper-missing',
-      requestId: 'req-missing',
-      command: 'snapshot',
-      debug: true,
-    },
-    async () => {
-      await assert.rejects(() => snapshotAndroid(device), /Android snapshot helper is unavailable/);
-      return diagnosticsModule.flushDiagnosticsToSessionFile({ force: true })?.path ?? null;
-    },
-  );
-
-  assert.match(diagnostics, /android_snapshot_helper_artifact_resolution/);
-  assert.match(diagnostics, /android_snapshot_helper_unavailable/);
-  assert.match(diagnostics, /artifact_not_found/);
-});
-
-test('snapshotAndroid gives an actionable hint when the helper artifact is missing on disk', async () => {
-  bindMissingAndroidHelperHost();
-  await assert.rejects(
-    () => snapshotAndroid(device),
-    (error) => {
-      assert.match((error as Error).message, /the bundled helper artifact was not found/);
-      const hint = String((error as { details?: Record<string, unknown> }).details?.hint);
-      assert.match(hint, /pnpm build:android/);
-      assert.match(hint, /prepack/);
-      assert.match(hint, /\.manifest\.json/);
-      assert.match(hint, /\.apk/);
-      // The npm package excludes *.idsig by design — the hint must never claim it is required.
-      assert.doesNotMatch(hint, /idsig/);
-      return true;
-    },
-  );
-});
-
-test('snapshotAndroid distinguishes a device-side install rejection from a missing build artifact', async () => {
-  const helperAdb: AndroidAdbExecutor = async (args) => {
-    if (args.includes('--show-versioncode')) {
-      // No installed package reported, so ensureAndroidSnapshotHelper treats the
-      // helper as missing and attempts a real install.
-      return { exitCode: 0, stdout: '', stderr: '' };
-    }
-    if (args[0] === 'install') {
-      return { exitCode: 1, stdout: '', stderr: 'Failure [INSTALL_FAILED_TEST_ONLY]' };
-    }
-    throw new Error(`unexpected adb args: ${args.join(' ')}`);
-  };
-
-  await assert.rejects(
-    () => snapshotAndroidWithHelper(helperAdb),
-    (error) => {
-      const message = (error as Error).message;
-      assert.match(message, /Android snapshot helper failed/);
-      assert.match(message, /Failed to install Android snapshot helper/);
-      assert.match(message, /INSTALL_FAILED_TEST_ONLY/);
-      const hint = String((error as { details?: Record<string, unknown> }).details?.hint);
-      assert.match(hint, /device-side install failure/);
-      assert.doesNotMatch(hint, /pnpm build:android/);
-      return true;
-    },
-  );
-});
-
-test('snapshotAndroid preserves upstream diagnosticId and logPath through the capture rewrap', async () => {
-  const helperAdb = createHelperAdb({
-    instrument: async () => {
-      throw new AppError('COMMAND_FAILED', 'helper capture exploded', {
-        diagnosticId: 'diag-upstream',
-        logPath: '/tmp/upstream.ndjson',
-      });
-    },
-  });
-
-  await assert.rejects(
-    () => snapshotAndroidWithHelper(helperAdb),
-    (error) => {
-      assert.match((error as Error).message, /Android snapshot helper failed/);
-      const details = (error as { details?: Record<string, unknown> }).details;
-      assert.equal(details?.diagnosticId, 'diag-upstream');
-      assert.equal(details?.logPath, '/tmp/upstream.ndjson');
-      return true;
-    },
-  );
-});
-
-test('snapshotAndroid emits timeout diagnostics when helper capture times out', async () => {
-  const helperAdb = createHelperAdb({
-    instrument: async () => {
-      throw new AppError('COMMAND_FAILED', 'helper capture timed out');
-    },
-  });
-
-  const diagnostics = await captureDiagnostics(
-    {
-      session: 'snapshot-helper-timeout',
-      requestId: 'req-timeout',
-      command: 'snapshot',
-      debug: true,
-    },
-    async () => {
-      await assert.rejects(
-        () => snapshotAndroidWithHelper(helperAdb),
-        /Android snapshot helper failed: helper capture timed out/,
-      );
-      return diagnosticsModule.flushDiagnosticsToSessionFile({ force: true })?.path ?? null;
-    },
-  );
-
-  assert.match(diagnostics, /android_snapshot_helper_failed/);
-  assert.match(diagnostics, /helper capture timed out/);
-});
-
-test('snapshotAndroid fails closed after unparseable helper output', async () => {
-  const calls: string[][] = [];
-  const helperAdb: AndroidAdbExecutor = async (args) => {
-    calls.push(args);
-    if (args.includes('--show-versioncode')) return installedHelperProbe;
-    if (args.includes('instrument')) return { exitCode: 0, stdout: '', stderr: '' };
-    if (args[0] === 'shell' && args[1] === 'am' && args[2] === 'force-stop') {
-      return { exitCode: 0, stdout: '', stderr: '' };
-    }
-    throw new Error(`unexpected helper adb args: ${args.join(' ')}`);
-  };
-
-  await assert.rejects(
-    () => snapshotAndroidWithHelper(helperAdb),
-    /Android snapshot helper failed.*output could not be parsed/,
-  );
-  assert.equal(
-    calls.some((args) => args.includes('instrument')),
-    true,
-  );
-  assert.equal(
-    calls.some(
-      (args) => args.join(' ') === 'shell am force-stop com.callstack.agentdevice.snapshothelper',
-    ),
-    true,
-  );
-  assert.equal(
-    calls.some((args) => args.includes('exec-out')),
-    false,
-  );
-  assert.equal(mockSleep.mock.calls.at(-1)?.[0], 150);
-});
-
-test('snapshotAndroid fails closed after helper adb timeout', async () => {
-  const helperAdb = createHelperAdb({
-    instrument: async (args) => {
-      throw new AppError('COMMAND_FAILED', 'adb timed out after 8000ms', {
-        args,
-        timeoutMs: 8000,
-      });
-    },
-  });
-
-  await assert.rejects(
-    () => snapshotAndroidWithHelper(helperAdb),
-    (error) => {
-      assert.ok(error instanceof AppError);
-      assert.match(error.message, /Android snapshot helper failed: adb timed out after 8000ms/);
-      assert.equal(error.details?.androidSnapshotHelperFailureReason, 'adb timed out after 8000ms');
-      return true;
-    },
-  );
-});
-
-test('snapshotAndroid re-probes helper install after helper capture failure', async () => {
-  let versionProbeCount = 0;
-  let instrumentAttempts = 0;
-  const helperAdb: AndroidAdbExecutor = async (args) => {
-    if (args.includes('--show-versioncode')) {
-      versionProbeCount += 1;
-      return {
-        exitCode: 0,
-        stdout: 'package:com.callstack.agentdevice.snapshothelper versionCode:13004',
-        stderr: '',
-      };
-    }
-    if (args.includes('instrument')) {
-      instrumentAttempts += 1;
-      if (instrumentAttempts === 1) {
-        return { exitCode: 1, stdout: '', stderr: 'instrumentation failed' };
-      }
-      return {
-        exitCode: 0,
-        stdout: helperOutput('<hierarchy><node text="helper" bounds="[0,0][10,10]" /></hierarchy>'),
-        stderr: '',
-      };
-    }
-    throw new Error(`unexpected helper adb args: ${args.join(' ')}`);
-  };
-  const helperOptions = {
-    helperAdb,
-    helperArtifact,
-  };
-
-  await assert.rejects(
-    () => snapshotAndroid(device, helperOptions),
-    (error: unknown) => {
-      assert(error instanceof AppError);
-      assert.equal(error.code, 'COMMAND_FAILED');
-      assert.match(error.message, /instrumentation failed/);
-      return true;
-    },
-  );
-  const helper = await snapshotAndroid(device, helperOptions);
-
-  assert.equal(helper.androidSnapshot.backend, 'android-helper');
-  assert.equal(helper.nodes[0]?.label, 'helper');
-  assert.equal(versionProbeCount, 2);
-});
-
-test('snapshotAndroid preserves hidden scroll content hints in interactive snapshots', async () => {
-  // Mid-scroll: Android offers both scroll actions, so the helper reports both directions.
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<hierarchy rotation="0">
-  <node class="android.widget.FrameLayout" bounds="[0,0][390,844]" clickable="false" focusable="false">
-    <node class="android.widget.ScrollView" content-desc="Messages" scrollable="true" can-scroll-forward="true" can-scroll-backward="true" bounds="[0,100][390,600]" clickable="false" focusable="false">
-      <node class="android.view.ViewGroup" bounds="[0,100][390,600]" clickable="false" focusable="false">
-        <node class="android.widget.Button" text="Earlier message" bounds="[0,100][390,268]" clickable="true" focusable="true" />
-        <node class="android.widget.Button" text="Visible message" bounds="[0,268][390,436]" clickable="true" focusable="true" />
-        <node class="android.widget.Button" text="Later message" bounds="[0,436][390,604]" clickable="true" focusable="true" />
-      </node>
-    </node>
-  </node>
-</hierarchy>`;
-
-  const result = await snapshotAndroidWithHelper(androidSnapshotHelperAdb(xml), {
-    interactiveOnly: true,
-  });
-  const scrollArea = result.nodes.find((node) => node.type === 'android.widget.ScrollView');
-
-  assert.ok(scrollArea);
-  assert.equal(scrollArea?.hiddenContentAbove, true);
-  assert.equal(scrollArea?.hiddenContentBelow, true);
-});
-
-test('snapshotAndroid keeps generic-id scroll containers in interactive snapshots', async () => {
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<hierarchy rotation="0">
-  <node class="android.widget.FrameLayout" bounds="[0,0][390,844]" clickable="false" focusable="false">
-    <node class="android.widget.ScrollView" resource-id="com.android.settings:id/main_content_scrollable_container" bounds="[0,100][390,600]" clickable="false" focusable="false">
-      <node class="android.view.ViewGroup" bounds="[0,100][390,600]" clickable="false" focusable="false">
-        <node class="android.widget.TextView" text="Network &amp; internet" bounds="[20,140][240,180]" clickable="false" focusable="false" />
-        <node class="android.widget.Button" text="Apps" bounds="[20,240][200,288]" clickable="true" focusable="true" />
-      </node>
-    </node>
-  </node>
-</hierarchy>`;
-
-  const result = await snapshotAndroidWithHelper(androidSnapshotHelperAdb(xml, ''), {
-    interactiveOnly: true,
-  });
-  const scrollArea = result.nodes.find(
-    (node) =>
-      node.type === 'android.widget.ScrollView' &&
-      node.identifier === 'com.android.settings:id/main_content_scrollable_container',
-  );
-
-  assert.ok(scrollArea);
-});
-
-test('snapshotAndroid skips activity dump when snapshot has no scrollable nodes', async () => {
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<hierarchy rotation="0">
-  <node class="android.widget.FrameLayout" bounds="[0,0][390,844]" clickable="false" focusable="false">
-    <node class="android.widget.Button" text="Continue" bounds="[20,120][200,180]" clickable="true" focusable="true" />
-  </node>
-</hierarchy>`;
-
-  const result = await snapshotAndroidWithHelper(androidSnapshotHelperAdb(xml), {
-    interactiveOnly: true,
-  });
-
-  assert.equal(result.nodes.length, 1);
-  assert.equal(result.nodes[0]?.label, 'Continue');
-});
-
-// A scrollable-typed node that Android does not report as scrollable (a list short enough to fit)
-// is the one shape that still reached `dumpsys activity top` after #1288 capped it. The probe can
-// only ever run when the helper reported no scroll actions at all — which is exactly when there is
-// no scrollable content to describe — so it must not run, at any budget (#1270).
-test('snapshotAndroid never probes the activity dump for scroll hints', async () => {
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<hierarchy rotation="0">
-  <node class="android.widget.FrameLayout" bounds="[0,0][390,844]" clickable="false" focusable="false">
-    <node class="android.widget.ScrollView" bounds="[0,100][390,600]" clickable="false" focusable="false">
-      <node class="android.widget.Button" text="Continue" bounds="[20,120][200,180]" clickable="true" focusable="true" />
-    </node>
-  </node>
-</hierarchy>`;
-  const activityDumpCalls: string[][] = [];
-  const helperAdb = createHelperAdb({
-    instrument: async () => ({ exitCode: 0, stdout: helperOutput(xml), stderr: '' }),
-    activity: async (args) => {
-      activityDumpCalls.push(args);
-      return { exitCode: 0, stdout: '', stderr: '' };
-    },
-  });
-
-  await snapshotAndroidWithHelper(helperAdb);
-  await snapshotAndroidWithHelper(helperAdb, { interactiveOnly: true });
-
-  assert.deepEqual(activityDumpCalls, []);
-});
-
-test('snapshotAndroid skips hidden content hints when disabled', async () => {
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<hierarchy rotation="0">
-  <node class="android.widget.FrameLayout" bounds="[0,0][390,844]" clickable="false" focusable="false">
-    <node class="android.widget.ScrollView" bounds="[0,100][390,600]" clickable="false" focusable="false">
-      <node class="android.widget.Button" text="Continue" bounds="[20,120][200,180]" clickable="true" focusable="true" />
-    </node>
-  </node>
-</hierarchy>`;
-
-  const result = await snapshotAndroidWithHelper(androidSnapshotHelperAdb(xml), {
-    includeHiddenContentHints: false,
-  });
-
-  assert.equal(
-    result.nodes.some((node) => node.type === 'android.widget.ScrollView'),
-    true,
-  );
-});
-
-test('snapshotAndroid uses helper scroll action hints without activity dump', async () => {
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<hierarchy rotation="0">
-  <node class="android.widget.FrameLayout" bounds="[0,0][390,844]" clickable="false" focusable="false">
-    <node class="android.widget.ScrollView" scrollable="true" can-scroll-forward="true" can-scroll-backward="false" bounds="[0,100][390,600]" clickable="false" focusable="false">
-      <node class="android.view.ViewGroup" bounds="[0,100][390,600]" clickable="false" focusable="false">
-        <node class="android.widget.Button" text="Continue" bounds="[20,120][200,180]" clickable="true" focusable="true" />
-      </node>
-    </node>
-  </node>
-</hierarchy>`;
-
-  const result = await snapshotAndroidWithHelper(androidSnapshotHelperAdb(xml));
-  const scrollArea = result.nodes.find((node) => node.type === 'android.widget.ScrollView');
-
-  assert.ok(scrollArea);
-  assert.equal(scrollArea.hiddenContentBelow, true);
-  assert.equal(scrollArea.hiddenContentAbove, undefined);
-});
-
-test('snapshotAndroid does not convert horizontal helper scroll action to vertical hints', async () => {
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<hierarchy rotation="0">
-  <node class="android.widget.FrameLayout" bounds="[0,0][390,844]" clickable="false" focusable="false">
-    <node class="android.widget.HorizontalScrollView" scrollable="true" can-scroll-forward="true" can-scroll-backward="false" bounds="[0,100][390,220]" clickable="false" focusable="false">
-      <node class="android.view.ViewGroup" bounds="[0,100][800,220]" clickable="false" focusable="false">
-        <node class="android.widget.Button" text="First" bounds="[20,120][200,180]" clickable="true" focusable="true" />
-      </node>
-    </node>
-  </node>
-</hierarchy>`;
-
-  const result = await snapshotAndroidWithHelper(androidSnapshotHelperAdb(xml));
-  const scrollArea = result.nodes.find(
-    (node) => node.type === 'android.widget.HorizontalScrollView',
-  );
-
-  assert.ok(scrollArea);
-  assert.equal(scrollArea.hiddenContentBelow, undefined);
-  assert.equal(scrollArea.hiddenContentAbove, undefined);
-});
-
-test('snapshotAndroid derives hidden content hints for interactive snapshots from shared visibility semantics', async () => {
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<hierarchy rotation="0">
-  <node class="android.widget.FrameLayout" bounds="[0,0][390,844]" clickable="false" focusable="false">
-    <node class="android.widget.ScrollView" content-desc="Messages" bounds="[0,100][390,500]" clickable="false" focusable="false">
-      <node class="android.view.ViewGroup" bounds="[0,100][390,500]" clickable="false" focusable="false">
-        <node class="android.widget.Button" text="Visible message" bounds="[0,120][390,180]" clickable="true" focusable="true" />
-        <node class="android.widget.TextView" text="Offscreen message" bounds="[0,560][390,620]" clickable="false" focusable="false" />
-      </node>
-    </node>
-  </node>
-</hierarchy>`;
-
-  const result = await snapshotAndroidWithHelper(androidSnapshotHelperAdb(xml), {
-    interactiveOnly: true,
-  });
-  const scrollArea = result.nodes.find((node) => node.type === 'android.widget.ScrollView');
-
-  assert.ok(scrollArea);
-  assert.equal(
-    result.nodes.some((node) => node.type === 'android.view.ViewGroup'),
-    false,
-  );
-  assert.equal(
-    result.nodes.some((node) => node.label === 'Offscreen message'),
-    false,
-  );
-  assert.equal(scrollArea?.hiddenContentAbove, undefined);
-  assert.equal(scrollArea?.hiddenContentBelow, true);
-});
-
-test('snapshotAndroid omits zero-area interactive nodes from interactive snapshots', async () => {
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<hierarchy rotation="0">
-  <node class="android.widget.FrameLayout" bounds="[0,0][390,844]" clickable="false" focusable="false">
-    <node class="android.widget.ScrollView" scrollable="true" can-scroll-forward="true" can-scroll-backward="false" bounds="[0,100][390,600]" clickable="false" focusable="false">
-      <node class="android.view.ViewGroup" bounds="[0,100][390,600]" clickable="false" focusable="false">
-        <node class="android.widget.Button" text="Visible action" bounds="[20,120][200,180]" clickable="true" focusable="true" />
-        <node class="android.widget.Button" text="Collapsed action" bounds="[20,844][200,844]" clickable="true" focusable="true" />
-      </node>
-    </node>
-  </node>
-</hierarchy>`;
-
-  const result = await snapshotAndroidWithHelper(androidSnapshotHelperAdb(xml), {
-    interactiveOnly: true,
-  });
-
-  assert.equal(
-    result.nodes.some((node) => node.label === 'Visible action'),
-    true,
-  );
-  assert.equal(
-    result.nodes.some((node) => node.label === 'Collapsed action'),
-    false,
-  );
-  assert.equal(
-    result.nodes.some(
-      (node) => node.rect !== undefined && (node.rect.width <= 0 || node.rect.height <= 0),
-    ),
-    false,
-  );
-});
-
-test('snapshotAndroid preserves bottomed-out hidden-above hints in interactive snapshots', async () => {
-  // Scrolled to the bottom: only the backward action remains, so nothing is hidden below.
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<hierarchy rotation="0">
-  <node class="android.widget.FrameLayout" bounds="[0,0][390,844]" clickable="false" focusable="false">
-    <node class="android.widget.ScrollView" content-desc="Messages" scrollable="true" can-scroll-forward="false" can-scroll-backward="true" bounds="[0,100][390,600]" clickable="false" focusable="false">
-      <node class="android.view.ViewGroup" bounds="[0,100][390,600]" clickable="false" focusable="false">
-        <node class="android.widget.Button" text="Last message" bounds="[0,432][390,600]" clickable="true" focusable="true" />
-      </node>
-    </node>
-  </node>
-</hierarchy>`;
-
-  const result = await snapshotAndroidWithHelper(androidSnapshotHelperAdb(xml), {
-    interactiveOnly: true,
-  });
-  const scrollArea = result.nodes.find(
-    (node) => node.hiddenContentAbove === true || node.hiddenContentBelow === true,
-  );
-
-  assert.ok(scrollArea);
-  assert.equal(scrollArea?.hiddenContentAbove, true);
-  assert.equal(scrollArea?.hiddenContentBelow, undefined);
-});
-
-test('buildUiHierarchySnapshot derives hidden content hints from can-scroll-* on the presented node', () => {
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<hierarchy rotation="0">
-  <node class="android.widget.FrameLayout" bounds="[0,0][390,844]" clickable="false" focusable="false">
-    <node class="android.widget.ScrollView" content-desc="Messages" bounds="[0,100][390,500]" scrollable="true" can-scroll-forward="true" can-scroll-backward="true" clickable="false" focusable="false">
-      <node class="android.view.ViewGroup" bounds="[0,100][390,500]" clickable="false" focusable="false">
-        <node class="android.widget.Button" text="Visible message" bounds="[0,120][390,180]" clickable="true" focusable="true" />
-      </node>
-    </node>
-  </node>
-</hierarchy>`;
-
-  const tree = parseUiHierarchyTree(xml);
-  const scrollNode = tree.children[0]?.children[0];
-  assert.ok(scrollNode);
-
-  const result = buildUiHierarchySnapshot(tree, 800, { interactiveOnly: true });
-  const scrollArea = result.nodes.find((node) => node.label === 'Messages');
-
-  assert.ok(scrollArea);
-  assert.equal(result.sourceNodes[result.nodes.indexOf(scrollArea)], scrollNode);
-  assert.equal(scrollArea.hiddenContentAbove, true);
-  assert.equal(scrollArea.hiddenContentBelow, true);
+  const { backend, foregroundWindowPackage } = result.androidSnapshot;
+  assert.deepEqual([backend, foregroundWindowPackage], ['android-helper', 'io.example.fabric']);
+  assert.ok(result.nodes.some((node) => node.label === 'Fabric dashboard'));
 });

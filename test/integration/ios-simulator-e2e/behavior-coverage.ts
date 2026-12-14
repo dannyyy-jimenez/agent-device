@@ -7,7 +7,8 @@ export type IosSimulatorBehaviorId =
   | 'modal-open-close'
   | 'permission-state-recovery'
   | 'regular-visible-depth-frontier'
-  | 'text-entry-keyboard-lifecycle';
+  | 'text-entry-keyboard-lifecycle'
+  | 'webview-remote-content';
 
 type BehaviorCoverageEntry =
   | {
@@ -31,7 +32,7 @@ export const IOS_SIMULATOR_BEHAVIOR_COVERAGE = {
     assertion:
       'launchApp(clearState) removes seeded app data, opens the stored deep route, renders its payload, and navigates onward',
     level: 'live',
-    owner: 'smoke:automation-input',
+    owner: 'smoke:deep-link-navigation',
   },
   'text-entry-keyboard-lifecycle': {
     assertion:
@@ -61,6 +62,12 @@ export const IOS_SIMULATOR_BEHAVIOR_COVERAGE = {
     level: 'live',
     owner: 'smoke:regular-visible-depth-frontier',
   },
+  'webview-remote-content': {
+    assertion:
+      'a WKWebView page keeps its link and field label in snapshots: the route refuses the bridge tree that ends at the remote element and discloses the XCTest fallback',
+    level: 'live',
+    owner: 'smoke:webview-remote-content',
+  },
   'interrupted-system-ui-flow': {
     assertion: 'Home and app switcher expose distinct system pixels before fixture restoration',
     level: 'live',
@@ -76,7 +83,7 @@ export const IOS_SIMULATOR_BEHAVIOR_COVERAGE = {
       'when the hosted runner can establish a Finder canary, it remains frontmost across simulator automation',
     level: 'workflow-live',
     owner: {
-      path: '.github/workflows/ios.yml',
+      path: '.github/actions/smoke-ios-run/action.yml',
       test: 'Assert simulator automation preserved host focus',
     },
   },

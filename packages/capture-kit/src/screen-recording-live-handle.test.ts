@@ -1,6 +1,37 @@
+import { AppError } from '@agent-device/kernel/errors';
 import assert from 'node:assert/strict';
-import { test, vi } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { createScreenRecordingLiveHandle } from './screen-recording-live-handle.ts';
+import type { CleanupOutcome } from '@agent-device/contracts/durable-resource';
+
+test.each(['rejected', 'unconfirmed'] as const)(
+  'disposal retries %s cleanup and stays inert after confirmation',
+  async (failure) => {
+    const cleanup = vi.fn<() => Promise<CleanupOutcome>>().mockResolvedValue({ status: 'cleaned' });
+    const transportError = new AppError('COMMAND_FAILED', 'Transport unavailable', {
+      reason: 'transport-failed',
+    });
+    if (failure === 'rejected') cleanup.mockRejectedValueOnce(transportError);
+    else cleanup.mockResolvedValueOnce({ status: 'cleanup-pending', reason: 'transport-failed' });
+    const finish = vi.fn(async () => completed());
+    const handle = createScreenRecordingLiveHandle(snapshot(), { finish, forceCleanup: cleanup });
+    await expect(Promise.resolve(handle[Symbol.asyncDispose]())).rejects.toMatchObject(
+      failure === 'rejected'
+        ? {
+            code: 'COMMAND_FAILED',
+            details: { reason: 'cleanup-unconfirmed' },
+            cause: transportError,
+          }
+        : { code: 'COMMAND_FAILED', details: { reason: 'transport-failed' } },
+    );
+    handle.appendGestureEvents([{ kind: 'tap', tMs: 3, x: 4, y: 5 }]);
+    assert.deepEqual(handle.inspect().gestureEvents, []);
+    await Promise.all([handle[Symbol.asyncDispose](), handle[Symbol.asyncDispose]()]);
+    await handle[Symbol.asyncDispose]();
+    assert.equal(cleanup.mock.calls.length, 2);
+    assert.equal(finish.mock.calls.length, 0);
+  },
+);
 
 test('keeps mutable gesture evidence on the live handle and settles cleanup once', async () => {
   let cleanupCalls = 0;
@@ -80,6 +111,25 @@ test('failed finish permits one forced cleanup', async () => {
   assert.equal(cleanup.mock.calls.length, 1);
 });
 
+test('retried finish re-drives a failed finish and replays a finished one', async () => {
+  let attempts = 0;
+  const finish = vi.fn(async () => {
+    attempts += 1;
+    if (attempts === 1) throw new Error('host could not confirm the recorder');
+    return completed();
+  });
+  const handle = createScreenRecordingLiveHandle(snapshot(), {
+    finish,
+    forceCleanup: async () => ({ status: 'cleaned' }) as const,
+  });
+
+  await assert.rejects(async () => await handle.finish(), /could not confirm the recorder/);
+  assert.deepEqual(await handle.finish(), completed());
+  assert.deepEqual(await handle.finish(), completed());
+
+  assert.equal(finish.mock.calls.length, 2);
+});
+
 function snapshot() {
   return {
     backend: 'fixture',
@@ -106,3 +156,20 @@ function completed() {
     },
   };
 }
+
+test('a stop that skips the overlay finishes with the start choice left as it was', async () => {
+  const finish = vi.fn(async () => completed());
+  const handle = createScreenRecordingLiveHandle(
+    { ...snapshot(), showTouches: true },
+    { finish, forceCleanup: async () => ({ status: 'cleaned' }) },
+  );
+
+  handle.skipOverlay();
+  await handle.finish();
+
+  expect(finish).toHaveBeenCalledWith(
+    expect.objectContaining({ showTouches: true, overlaySkipped: true }),
+    undefined,
+    undefined,
+  );
+});

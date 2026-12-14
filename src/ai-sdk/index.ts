@@ -1,9 +1,8 @@
 import type { jsonSchema, ToolApprovalStatus, ToolSet } from 'ai';
 import type { PlatformSelector } from '@agent-device/kernel/device';
 import { AppError, type NormalizedError } from '@agent-device/kernel/errors';
-import { createAgentDeviceClient } from '../agent-device-client.ts';
-import type { AgentDeviceClient } from '../client/client-types.ts';
-import type { JsonSchema } from '../commands/command-contract.ts';
+import { createAgentDeviceClient } from '@agent-device/client';
+import type { AgentDeviceClient, JsonSchema } from '@agent-device/command-surface';
 import { resolveCommandFrameworkTier } from '@agent-device/command-registry/registry';
 import { createCommandToolExecutor, listCommandTools } from '../mcp/command-tools.ts';
 import { MCP_TOOL_CONFIG_KEYS } from '../mcp/tool-control-fields.ts';
@@ -71,7 +70,7 @@ type Json7Schema = Parameters<typeof jsonSchema>[0];
 
 /**
  * Builds an AI SDK tool set from the same command registry the MCP server
- * exposes (`listCommandTools()` / `createCommandToolExecutor()`), so the two
+ * exposes (`listCommandTools({ outputSchemas })` / `createCommandToolExecutor()`), so the two
  * integrations stay in lockstep without a hand-maintained tool list. Uses
  * `jsonSchema()` against the registry's JSON Schema directly — no zod layer.
  *
@@ -94,14 +93,16 @@ export async function createAgentDeviceTools(
     session,
     ...(platform ? { lockPlatform: platform } : {}),
   });
-  const executor = createCommandToolExecutor();
+  // `execute` below returns structuredContent, so every tool must produce it.
+  const executor = createCommandToolExecutor({ structuredContent: 'always' });
 
   const hiddenFields = new Set<string>(ALWAYS_HIDDEN_FIELDS);
   if (platform) hiddenFields.add('platform');
 
   const tools: ToolSet = {};
-  for (const definition of listCommandTools()) {
-    if (set === 'core' && resolveCommandFrameworkTier(definition.name) !== 'core') continue;
+  for (const definition of listCommandTools({ outputSchemas: true })) {
+    const tier = resolveCommandFrameworkTier(definition.name);
+    if (set === 'core' && tier !== 'core' && tier !== 'loop') continue;
 
     tools[definition.name] = tool({
       description: definition.description,
@@ -111,7 +112,7 @@ export async function createAgentDeviceTools(
       ...(definition.outputSchema
         ? { outputSchema: jsonSchema(definition.outputSchema as unknown as Json7Schema) }
         : {}),
-      execute: async (input) => {
+      execute: async (input, { abortSignal }) => {
         // Strip hidden fields from the model's input too, not just the schema
         // it was generated from: `additionalProperties: false` should already
         // reject an out-of-schema field, but the pinned session/state-dir
@@ -121,7 +122,9 @@ export async function createAgentDeviceTools(
           session,
           ...(platform ? { platform } : {}),
         };
-        const result = await executor.execute(definition.name, filledInput);
+        const result = await executor.execute(definition.name, filledInput, {
+          signal: abortSignal,
+        });
         if (result.isError) {
           // command-tools.ts's executor already normalizes a caught error into
           // this exact shape as `structuredContent` (ADR 0012) — reuse it

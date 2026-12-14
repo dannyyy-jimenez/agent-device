@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import { ANDROID_IME_HELPER_FIXTURE_ARTIFACT } from '../../../src/__tests__/test-utils/android-ime-helper.ts';
-import { ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT } from '../../../src/__tests__/test-utils/android-snapshot-helper.ts';
+import {
+  ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT,
+  trustedInstalledSnapshotHelperResult,
+} from '../../../src/__tests__/test-utils/android-snapshot-helper.ts';
 import type { AndroidAdbProvider } from '@agent-device/platform-android/mechanics';
-import { arrayEqual, assertCommandCall } from './assertions.ts';
+import { WAIT_REASONS } from '@agent-device/contracts/wait';
+import { FIND_NO_MATCH_HINT } from '@agent-device/selectors';
+import { arrayEqual, assertCommandCall, assertRpcOk } from './assertions.ts';
 import { androidSettingsXml, androidSnapshotHelperOutput } from './android-world.ts';
 import {
+  androidImeBroadcastAckResult,
   androidImeClearTextBroadcast,
   androidImeInputTextBroadcast,
   androidImeLifecycleAdbResult,
@@ -24,11 +30,11 @@ test('Provider-backed integration Android find flow covers refs, wait, ambiguity
     imeHelperArtifact: ANDROID_IME_HELPER_FIXTURE_ARTIFACT,
     exec: async (args) => {
       adbCalls.push([...args]);
-      updateAndroidProviderImeShellState(args, ime);
+      updateAndroidProviderImeShellState([...args], ime);
       if (args[0] === 'shell' && args[1] === 'input' && args[2] === 'text') {
         ime.searchText = String(args[3] ?? '').replaceAll('%s', ' ');
       }
-      return androidFindAdbResult(args, ime.searchText, includeDuplicateAppsRow, ime);
+      return androidFindAdbResult([...args], ime.searchText, includeDuplicateAppsRow, ime);
     },
   };
   const daemon = await createProviderScenarioHarness({
@@ -58,11 +64,11 @@ test('Provider-backed integration Android find flow covers refs, wait, ambiguity
     assert.match(attrsRef, /^@e\d+$/);
     assert.equal((attrs.node as { label?: string } | undefined)?.label, 'Apps');
     // ADR 0014: a read-only find partially publishes its returned ref, so it is
-    // consumed in pinned form (`@eN~s<gen>`) — a plain ref would require a
+    // consumed in pinned form (`@eN-s<gen>`) — a plain ref would require a
     // complete frame.
     const attrsGeneration = (attrs as { refsGeneration?: number }).refsGeneration;
     assert.equal(typeof attrsGeneration, 'number');
-    const attrsPinnedRef = `${attrsRef}~s${attrsGeneration}`;
+    const attrsPinnedRef = `${attrsRef}-s${attrsGeneration}`;
 
     const exists = await client.interactions.find({
       locator: 'label',
@@ -71,6 +77,19 @@ test('Provider-backed integration Android find flow covers refs, wait, ambiguity
       ...selection,
     });
     assert.equal(exists.found, true);
+
+    // The read-only no-match gets the acting route's recovery hint, without the click-only advice
+    // to switch to a lookup.
+    for (const args of [
+      ['label', 'Nowhere', 'exists'],
+      ['label', 'Nowhere', 'get', 'text'],
+      ['label', 'Nowhere', 'get', 'attrs'],
+    ]) {
+      const noMatch = (await daemon.callCommand('find', args, selection)).json?.error?.data;
+      assert.equal(noMatch?.code, 'COMMAND_FAILED', args.join(' '));
+      assert.equal(noMatch?.details?.dispatched, 'no', args.join(' '));
+      assert.equal(noMatch?.hint, FIND_NO_MATCH_HINT, args.join(' '));
+    }
 
     const pressFoundRef = await client.interactions.press({ ref: attrsPinnedRef, ...selection });
     assert.equal(pressFoundRef.x, 88);
@@ -113,6 +132,15 @@ test('Provider-backed integration Android find flow covers refs, wait, ambiguity
       ...selection,
     });
     assert.equal(filled.text, 'Network');
+
+    // The field's label repeats its typed value (no editable fact: the EditText class decides),
+    // so only its identifier satisfies `wait text`.
+    const typedWait = await daemon.callCommand('wait', ['text', 'Network', '100'], selection);
+    assert.equal(typedWait.json?.error?.data?.details?.reason, WAIT_REASONS.targetAbsent.reason);
+    assert.equal(
+      assertRpcOk(await daemon.callCommand('wait', ['text', 'id/search', '100'], selection)).text,
+      'id/search',
+    );
 
     const waitForApps = await client.interactions.find({
       locator: 'label',
@@ -203,8 +231,12 @@ function androidFindAdbResult(
   includeDuplicateAppsRow: boolean,
   ime: ReturnType<typeof createAndroidProviderShellState>,
 ): { stdout: string; stderr: string; exitCode: number } {
+  const installed = trustedInstalledSnapshotHelperResult(args);
+  if (installed) return installed;
   const imeResult = androidImeLifecycleAdbResult(args.join(' '), args, ime);
   if (imeResult) return imeResult;
+  const imeAck = androidImeBroadcastAckResult(args);
+  if (imeAck) return imeAck;
   if (args.join(' ') === 'shell getprop sys.boot_completed') {
     return { stdout: '1\n', stderr: '', exitCode: 0 };
   }

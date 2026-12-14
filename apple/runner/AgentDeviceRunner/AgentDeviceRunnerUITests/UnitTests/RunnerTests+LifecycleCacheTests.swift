@@ -21,7 +21,8 @@ private final class RunnerTargetActivationStub: NSObject {
 
 extension RunnerTests {
 #if AGENT_DEVICE_RUNNER_UNIT_TESTS && os(iOS)
-  func testActivateTargetSkipsForegroundAndActivatesNonForegroundApplication() {
+  @MainActor
+  private func withStubbedTargetActivation(_ body: () -> Void) {
     let stateSelector = #selector(getter: XCUIApplication.state)
     let activateSelector = #selector(XCUIApplication.activate)
     guard
@@ -47,20 +48,195 @@ extension RunnerTests {
       RunnerTargetActivationSpy.activationCount = 0
       invalidateCachedTarget(reason: "unit_test_cleanup")
     }
+    body()
+  }
 
-    RunnerTargetActivationSpy.state = .runningForeground
-    textEntryTapWitness = TextEntryTapWitness(
-      element: app,
-      bundleId: "com.example.previous",
-      processIdentifier: 41
+  @MainActor
+  func testActivateTargetSkipsForegroundAndActivatesNonForegroundApplication() {
+    withStubbedTargetActivation {
+      RunnerTargetActivationSpy.state = .runningForeground
+      textEntryTapWitness = TextEntryTapWitness(
+        element: app,
+        bundleId: "com.example.previous",
+        processIdentifier: 41
+      )
+      // The happy path owes two things: no activation work at all, and no fact to disclose. Clearing
+      // first makes the nil below a claim about THIS call rather than whatever an earlier test left.
+      pendingTargetActivation = nil
+      _ = activateTarget(bundleId: "com.example.foreground", reason: "unit_test")
+      XCTAssertEqual(RunnerTargetActivationSpy.activationCount, 0)
+      XCTAssertNil(textEntryTapWitness)
+      XCTAssertNil(
+        pendingTargetActivation,
+        "an already-foreground command performed no repair and must stamp nothing (#2682)"
+      )
+
+      RunnerTargetActivationSpy.state = .runningBackground
+      _ = activateTarget(bundleId: "com.example.background", reason: "unit_test")
+      XCTAssertEqual(RunnerTargetActivationSpy.activationCount, 1)
+      // The stamped state is the one read BEFORE `activate()` ran, so the fact describes what was
+      // repaired. A value read after the repair would report `.runningForeground` here (#2682).
+      XCTAssertEqual(
+        pendingTargetActivation?.priorState,
+        Int(XCUIApplication.State.runningBackground.rawValue)
+      )
+      XCTAssertEqual(pendingTargetActivation?.reason, "unit_test")
+    }
+  }
+
+  @MainActor
+  func testSkippedActivationAfterAnnouncedRelaunchKeepsAnElapsedWindow() {
+    withStubbedTargetActivation {
+      mainOwned.postSnapshotInteractionReadyUptime = nil
+      RunnerTargetActivationSpy.state = .runningForeground
+      mainOwned.app = app
+      mainOwned.bundleId = "com.example.app"
+      _ = resetTargetAfterExternalRelaunch()
+      stampElapsedWindow(origin: .announcedRelaunch(bundleId: "com.example.app"))
+
+      _ = activateTarget(bundleId: "com.example.app", reason: "bundle_changed")
+
+      XCTAssertEqual(RunnerTargetActivationSpy.activationCount, 0)
+      XCTAssertLessThan(measureStabilizationDuration(), firstInteractionAfterActivateDelay / 2)
+      XCTAssertNil(firstInteractionWindow)
+    }
+  }
+
+  @MainActor
+  func testSkippedActivationAfterAnnouncedRelaunchWaitsOnlyForTheRemainingWindow() {
+    withStubbedTargetActivation {
+      mainOwned.postSnapshotInteractionReadyUptime = nil
+      RunnerTargetActivationSpy.state = .runningForeground
+      mainOwned.app = app
+      mainOwned.bundleId = "com.example.app"
+      _ = resetTargetAfterExternalRelaunch()
+      let resetWindow = firstInteractionWindow
+      sleepFor(firstInteractionAfterActivateDelay / 2)
+
+      _ = activateTarget(bundleId: "com.example.app", reason: "bundle_changed")
+
+      XCTAssertEqual(firstInteractionWindow?.readyUptime, resetWindow?.readyUptime)
+      XCTAssertEqual(firstInteractionWindow?.origin, .announcedRelaunch(bundleId: "com.example.app"))
+      XCTAssertLessThan(measureStabilizationDuration(), firstInteractionAfterActivateDelay * 0.75)
+      XCTAssertNil(firstInteractionWindow)
+    }
+  }
+
+  @MainActor
+  func testAnnouncedRelaunchWithNoBoundTargetCoversWhicheverBundleActivatesNext() {
+    withStubbedTargetActivation {
+      mainOwned.postSnapshotInteractionReadyUptime = nil
+      RunnerTargetActivationSpy.state = .runningForeground
+      invalidateCachedTarget(reason: "unit_test_setup")
+      _ = resetTargetAfterExternalRelaunch()
+      XCTAssertEqual(firstInteractionWindow?.origin, .announcedRelaunch(bundleId: nil))
+      stampElapsedWindow(origin: .announcedRelaunch(bundleId: nil))
+
+      _ = activateTarget(bundleId: "com.example.app", reason: "bundle_changed")
+
+      XCTAssertLessThan(measureStabilizationDuration(), firstInteractionAfterActivateDelay / 2)
+    }
+  }
+
+  @MainActor
+  func testSkippedActivationOfAnotherBundleThanTheAnnouncedRelaunchStampsFresh() {
+    withStubbedTargetActivation {
+      mainOwned.postSnapshotInteractionReadyUptime = nil
+      RunnerTargetActivationSpy.state = .runningForeground
+      stampElapsedWindow(origin: .announcedRelaunch(bundleId: "com.example.a"))
+
+      _ = activateTarget(bundleId: "com.example.b", reason: "bundle_changed")
+
+      XCTAssertEqual(firstInteractionWindow?.origin, .activation)
+      XCTAssertGreaterThanOrEqual(
+        measureStabilizationDuration(),
+        firstInteractionAfterActivateDelay * 0.8
+      )
+    }
+  }
+
+  @MainActor
+  func testStaleActivationWindowSurvivingTerminateInvalidationStampsFreshOnSkippedActivation() {
+    withStubbedTargetActivation {
+      mainOwned.postSnapshotInteractionReadyUptime = nil
+      RunnerTargetActivationSpy.state = .runningForeground
+      mainOwned.app = app
+      mainOwned.bundleId = "com.example.app"
+      stampElapsedWindow(origin: .activation)
+
+      invalidateCachedTarget(reason: "target_terminated")
+      _ = activateTarget(bundleId: "com.example.app", reason: "bundle_changed")
+
+      XCTAssertEqual(RunnerTargetActivationSpy.activationCount, 0)
+      XCTAssertGreaterThanOrEqual(
+        measureStabilizationDuration(),
+        firstInteractionAfterActivateDelay * 0.8
+      )
+    }
+  }
+
+  @MainActor
+  func testAnnouncedRelaunchWindowDoesNotSurviveALaterInvalidation() {
+    withStubbedTargetActivation {
+      mainOwned.postSnapshotInteractionReadyUptime = nil
+      RunnerTargetActivationSpy.state = .runningForeground
+      mainOwned.app = app
+      mainOwned.bundleId = "com.example.app"
+      _ = resetTargetAfterExternalRelaunch()
+      stampElapsedWindow(origin: .announcedRelaunch(bundleId: "com.example.app"))
+
+      invalidateCachedTarget(reason: "ax_snapshot_failure")
+      _ = activateTarget(bundleId: "com.example.app", reason: "bundle_changed")
+
+      XCTAssertEqual(RunnerTargetActivationSpy.activationCount, 0)
+      XCTAssertGreaterThanOrEqual(
+        measureStabilizationDuration(),
+        firstInteractionAfterActivateDelay * 0.8
+      )
+    }
+  }
+
+  @MainActor
+  func testSkippedActivationWithoutAWindowStampsOne() {
+    withStubbedTargetActivation {
+      mainOwned.postSnapshotInteractionReadyUptime = nil
+      RunnerTargetActivationSpy.state = .runningForeground
+      firstInteractionWindow = nil
+
+      _ = activateTarget(bundleId: "com.example.app", reason: "bundle_changed")
+
+      XCTAssertEqual(firstInteractionWindow?.origin, .activation)
+      XCTAssertGreaterThanOrEqual(
+        measureStabilizationDuration(),
+        firstInteractionAfterActivateDelay * 0.8
+      )
+    }
+  }
+
+  @MainActor
+  func testPerformedActivationReplacesAnElapsedAnnouncedWindow() {
+    withStubbedTargetActivation {
+      mainOwned.postSnapshotInteractionReadyUptime = nil
+      RunnerTargetActivationSpy.state = .runningBackground
+      stampElapsedWindow(origin: .announcedRelaunch(bundleId: "com.example.app"))
+
+      _ = activateTarget(bundleId: "com.example.app", reason: "bundle_changed")
+
+      XCTAssertEqual(RunnerTargetActivationSpy.activationCount, 1)
+      XCTAssertEqual(firstInteractionWindow?.origin, .activation)
+      XCTAssertGreaterThanOrEqual(
+        measureStabilizationDuration(),
+        firstInteractionAfterActivateDelay * 0.8
+      )
+    }
+  }
+
+  @MainActor
+  private func stampElapsedWindow(origin: FirstInteractionWindow.Origin) {
+    firstInteractionWindow = FirstInteractionWindow(
+      readyUptime: ProcessInfo.processInfo.systemUptime - 1,
+      origin: origin
     )
-    _ = activateTarget(bundleId: "com.example.foreground", reason: "unit_test")
-    XCTAssertEqual(RunnerTargetActivationSpy.activationCount, 0)
-    XCTAssertNil(textEntryTapWitness)
-
-    RunnerTargetActivationSpy.state = .runningBackground
-    _ = activateTarget(bundleId: "com.example.background", reason: "unit_test")
-    XCTAssertEqual(RunnerTargetActivationSpy.activationCount, 1)
   }
 #endif
 
@@ -87,10 +263,10 @@ extension RunnerTests {
   }
 
   func testSnapshotPenaltyWarmupExemptionIsConsumedOnce() {
-    snapshotXCTestPenaltyWarmupExemptionPending = true
+    snapshotXCTestPenaltyWarmupExemption.isPending = true
 
-    XCTAssertTrue(consumeSnapshotXCTestPenaltyWarmupExemption())
-    XCTAssertFalse(consumeSnapshotXCTestPenaltyWarmupExemption())
+    XCTAssertTrue(snapshotXCTestPenaltyWarmupExemption.consume())
+    XCTAssertFalse(snapshotXCTestPenaltyWarmupExemption.consume())
   }
 
   func testSnapshotPenaltyCanBeClearedAcrossTargetProcessReplacement() {
@@ -102,18 +278,19 @@ extension RunnerTests {
     XCTAssertFalse(isSnapshotXCTestChannelPenalized(bundleId: "com.example.app"))
   }
 
+  @MainActor
   func testCachedTargetInvalidationClearsProcessBoundState() {
-    currentApp = app
-    currentBundleId = "com.example.app"
-    currentAppProcessIdentifier = 42
-    snapshotXCTestPenaltyWarmupExemptionPending = true
+    mainOwned.app = app
+    mainOwned.bundleId = "com.example.app"
+    mainOwned.processIdentifier = 42
+    snapshotXCTestPenaltyWarmupExemption.isPending = true
 
     invalidateCachedTarget(reason: "unit_test")
 
-    XCTAssertNil(currentApp)
-    XCTAssertNil(currentBundleId)
-    XCTAssertNil(currentAppProcessIdentifier)
-    XCTAssertFalse(snapshotXCTestPenaltyWarmupExemptionPending)
+    XCTAssertNil(mainOwned.app)
+    XCTAssertNil(mainOwned.bundleId)
+    XCTAssertNil(mainOwned.processIdentifier)
+    XCTAssertFalse(snapshotXCTestPenaltyWarmupExemption.isPending)
   }
 
   func testTextEntryTapWitnessIsBoundToTargetIdentity() {
@@ -128,37 +305,42 @@ extension RunnerTests {
     XCTAssertFalse(witness.matches(bundleId: "com.example.app", processIdentifier: 43))
   }
 
+  @MainActor
   func testTargetResetInvalidatesProcessBoundStateWithoutRestartingRunner() {
-    currentApp = app
-    currentBundleId = "com.example.app"
-    currentAppProcessIdentifier = 42
-    snapshotXCTestPenaltyWarmupExemptionPending = true
-    firstInteractionReadyUptime = nil
+    mainOwned.app = app
+    mainOwned.bundleId = "com.example.app"
+    mainOwned.processIdentifier = 42
+    snapshotXCTestPenaltyWarmupExemption.isPending = true
+    firstInteractionWindow = nil
     penalizeSnapshotXCTestChannel(bundleId: "com.example.app", reason: "test")
     XCTAssertTrue(isSnapshotXCTestChannelPenalized(bundleId: "com.example.app"))
 
     let response = resetTargetAfterExternalRelaunch()
 
     XCTAssertTrue(response.ok)
-    XCTAssertNil(currentApp)
-    XCTAssertNil(currentBundleId)
-    XCTAssertNil(currentAppProcessIdentifier)
-    XCTAssertFalse(snapshotXCTestPenaltyWarmupExemptionPending)
+    XCTAssertNil(mainOwned.app)
+    XCTAssertNil(mainOwned.bundleId)
+    XCTAssertNil(mainOwned.processIdentifier)
+    XCTAssertFalse(snapshotXCTestPenaltyWarmupExemption.isPending)
     XCTAssertFalse(isSnapshotXCTestChannelPenalized(bundleId: "com.example.app"))
-    XCTAssertNotNil(firstInteractionReadyUptime)
+    XCTAssertEqual(firstInteractionWindow?.origin, .announcedRelaunch(bundleId: "com.example.app"))
   }
 
   /// The settling window is a deadline measured from the activation, not a pause charged at the
   /// interaction. A caller that already spent the window elsewhere waits for nothing; one that
   /// arrives immediately still waits. Without the deadline both cases sleep the full delay.
+  @MainActor
   func testFirstInteractionStabilizationWaitsOnlyForTheRemainderOfTheWindow() {
-    needsPostSnapshotInteractionDelay = false
+    mainOwned.postSnapshotInteractionReadyUptime = nil
 
     // An activation whose window has already elapsed: the caller spent it getting back to us.
-    firstInteractionReadyUptime = ProcessInfo.processInfo.systemUptime - 1
+    firstInteractionWindow = FirstInteractionWindow(
+      readyUptime: ProcessInfo.processInfo.systemUptime - 1,
+      origin: .activation
+    )
     let elapsedAfterSatisfiedWindow = measureStabilizationDuration()
     XCTAssertLessThan(elapsedAfterSatisfiedWindow, firstInteractionAfterActivateDelay / 2)
-    XCTAssertNil(firstInteractionReadyUptime)
+    XCTAssertNil(firstInteractionWindow)
 
     // A fresh activation still gets the whole guard.
     beginFirstInteractionStabilization()
@@ -167,9 +349,73 @@ extension RunnerTests {
       elapsedAfterFreshActivation,
       firstInteractionAfterActivateDelay * 0.8
     )
-    XCTAssertNil(firstInteractionReadyUptime)
+    XCTAssertNil(firstInteractionWindow)
   }
 
+  /// The post-snapshot settling window is a deadline measured from snapshot completion, not a
+  /// pause charged at the interaction. Elapsed time counts towards it and the deadline clears
+  /// once consumed.
+  @MainActor
+  func testPostSnapshotStabilizationWaitsOnlyForTheRemainderOfTheWindow() {
+    firstInteractionWindow = nil
+
+    // A snapshot whose window has already elapsed: the caller spent it reading the result.
+    mainOwned.postSnapshotInteractionReadyUptime = ProcessInfo.processInfo.systemUptime - 1
+    let elapsedAfterSatisfiedWindow = measureStabilizationDuration()
+    XCTAssertLessThan(elapsedAfterSatisfiedWindow, postSnapshotInteractionDelay / 2)
+    XCTAssertNil(mainOwned.postSnapshotInteractionReadyUptime)
+
+    // An immediate post-snapshot interaction still gets the whole guard.
+    beginPostSnapshotInteractionStabilization()
+    XCTAssertNotNil(mainOwned.postSnapshotInteractionReadyUptime)
+    let elapsedAfterImmediateSnapshot = measureStabilizationDuration()
+    XCTAssertGreaterThanOrEqual(
+      elapsedAfterImmediateSnapshot,
+      postSnapshotInteractionDelay * 0.8
+    )
+    XCTAssertNil(mainOwned.postSnapshotInteractionReadyUptime)
+
+    // Once consumed, a subsequent interaction does not sleep again.
+    let elapsedAfterClearedDeadline = measureStabilizationDuration()
+    XCTAssertLessThan(elapsedAfterClearedDeadline, postSnapshotInteractionDelay / 2)
+    XCTAssertNil(mainOwned.postSnapshotInteractionReadyUptime)
+
+    // Partial elapsed time sleeps only the remaining fraction of the window.
+    beginPostSnapshotInteractionStabilization()
+    sleepFor(postSnapshotInteractionDelay / 2)
+    let elapsedAfterPartialWindow = measureStabilizationDuration()
+    XCTAssertGreaterThanOrEqual(
+      elapsedAfterPartialWindow,
+      postSnapshotInteractionDelay * 0.3
+    )
+    XCTAssertLessThan(elapsedAfterPartialWindow, postSnapshotInteractionDelay * 0.75)
+    XCTAssertNil(mainOwned.postSnapshotInteractionReadyUptime)
+  }
+
+  @MainActor
+  func testPostSnapshotDeadlineSurvivesTargetResetWithoutDoubleChargingActivationWindow() {
+    beginPostSnapshotInteractionStabilization()
+    let stampedDeadline = mainOwned.postSnapshotInteractionReadyUptime
+    XCTAssertNotNil(stampedDeadline)
+
+    invalidateCachedTarget(reason: "unit_test")
+    XCTAssertEqual(mainOwned.postSnapshotInteractionReadyUptime, stampedDeadline)
+
+    _ = resetTargetAfterExternalRelaunch()
+    XCTAssertEqual(mainOwned.postSnapshotInteractionReadyUptime, stampedDeadline)
+    XCTAssertNotNil(firstInteractionWindow)
+
+    let elapsed = measureStabilizationDuration()
+    XCTAssertGreaterThanOrEqual(elapsed, firstInteractionAfterActivateDelay * 0.8)
+    XCTAssertLessThan(
+      elapsed,
+      firstInteractionAfterActivateDelay + postSnapshotInteractionDelay * 0.5
+    )
+    XCTAssertNil(mainOwned.postSnapshotInteractionReadyUptime)
+    XCTAssertNil(firstInteractionWindow)
+  }
+
+  @MainActor
   private func measureStabilizationDuration() -> TimeInterval {
     let startedAt = ProcessInfo.processInfo.systemUptime
     applyInteractionStabilizationIfNeeded()

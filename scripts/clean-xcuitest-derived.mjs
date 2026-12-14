@@ -2,50 +2,42 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { AppError } from '@agent-device/kernel/errors';
+import {
+  assertSafeDerivedCleanup,
+  shouldDeleteRunnerDerivedRootEntry,
+  resolveRunnerDerivedOverride,
+  resolveRunnerScriptDefaultDerivedPath,
+} from '@agent-device/platform-apple/runner/operations';
 
-const DERIVED_ROOT = path.join(os.homedir(), '.agent-device', 'apple-runner', 'derived');
-const ROOT_TRANSIENT_ENTRY_NAMES = new Set([
-  '.agent-device-runner-cache.json',
-  'Build',
-  'BuildCache.noindex',
-  'Index.noindex',
-  'Logs',
-  'ModuleCache.noindex',
-  'SDKStatCaches.noindex',
-  'SourcePackages',
-  'TextBasedInstallAPI',
-  'info.plist',
-]);
+const DERIVED_OVERRIDE = resolveRunnerDerivedOverride(process.env);
 const platforms = process.argv.slice(2);
-const requested = platforms.length > 0 ? platforms : ['ios', 'macos', 'tvos', 'visionos'];
-const supported = new Set(['ios', 'macos', 'tvos', 'visionos']);
-const DERIVED_PATHS = new Map([
-  ['ios', DERIVED_ROOT],
-  ['macos', path.join(DERIVED_ROOT, 'macos')],
-  ['tvos', path.join(DERIVED_ROOT, 'tvos')],
-  ['visionos', path.join(DERIVED_ROOT, 'visionos')],
-]);
 const PLATFORM_LABELS = new Map([
   ['ios', 'iOS'],
   ['macos', 'macOS'],
   ['tvos', 'tvOS'],
   ['visionos', 'visionOS'],
+  ['watchos', 'watchOS'],
 ]);
+const requested = platforms.length > 0 ? platforms : [...PLATFORM_LABELS.keys()];
 const MAX_SUMMARY_ENTRY_NAMES = 3;
 
 for (const platform of requested) {
-  if (!supported.has(platform)) {
+  const platformLabel = PLATFORM_LABELS.get(platform);
+  if (!platformLabel) {
     console.error(`Unsupported XCTest cache platform: ${platform}`);
-    console.error('Supported platforms: ios, macos, tvos, visionos');
+    console.error(`Supported platforms: ${[...PLATFORM_LABELS.keys()].join(', ')}`);
     process.exitCode = 1;
     continue;
   }
-  const targetPath = resolveDerivedPath(platform);
+  const targetPath =
+    DERIVED_OVERRIDE ?? resolveRunnerScriptDefaultDerivedPath(platform, os.homedir());
   try {
+    assertSafeDerivedCleanup(targetPath, process.env);
     const result = cleanDerivedPath(platform, targetPath);
-    console.log(formatCleanupResult(platform, targetPath, result));
+    console.log(formatCleanupResult(platform, platformLabel, targetPath, result));
   } catch (error) {
-    console.error(formatCleanupError(platform, targetPath, error));
+    console.error(formatCleanupError(platformLabel, targetPath, error));
     process.exitCode = 1;
   }
 }
@@ -55,14 +47,14 @@ function cleanDerivedPath(platform, targetPath) {
   if (!fs.existsSync(targetPath)) {
     return { status: 'skipped', reason: 'not-found' };
   }
-  if (platform !== 'ios') {
+  if (wholeDirectoryClean(platform)) {
     fs.rmSync(targetPath, { recursive: true, force: true });
     return { status: 'removed' };
   }
   const removedEntries = [];
   const preservedEntries = [];
   for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
-    if (!ROOT_TRANSIENT_ENTRY_NAMES.has(entry.name)) {
+    if (!shouldDeleteRunnerDerivedRootEntry(entry.name)) {
       preservedEntries.push(entry.name);
       continue;
     }
@@ -83,10 +75,16 @@ function cleanDerivedPath(platform, targetPath) {
   };
 }
 
-function formatCleanupResult(platform, targetPath, result) {
-  const platformLabel = resolvePlatformLabel(platform);
-  if (platform !== 'ios') return formatWholeDerivedCleanupResult(platformLabel, targetPath, result);
+function formatCleanupResult(platform, platformLabel, targetPath, result) {
+  if (wholeDirectoryClean(platform))
+    return formatWholeDerivedCleanupResult(platformLabel, targetPath, result);
   return formatIosCleanupResult(platformLabel, targetPath, result);
+}
+
+// Only a platform's own default subdirectory is removed whole; the shared base and an override
+// keep entries that are not build output.
+function wholeDirectoryClean(platform) {
+  return platform !== 'ios' && !DERIVED_OVERRIDE;
 }
 
 function formatWholeDerivedCleanupResult(platformLabel, targetPath, result) {
@@ -110,15 +108,10 @@ function formatKeptEntriesSuffix(preservedEntries) {
   return preservedEntries.length > 0 ? `; kept ${summarizeEntryNames(preservedEntries)}` : '';
 }
 
-function formatCleanupError(platform, targetPath, error) {
+function formatCleanupError(platformLabel, targetPath, error) {
   const detail = error instanceof Error ? error.message : String(error);
-  return `Failed to clean ${resolvePlatformLabel(platform)} XCTest derived data under ${targetPath}: ${detail}`;
-}
-
-function resolvePlatformLabel(platform) {
-  const platformLabel = PLATFORM_LABELS.get(platform);
-  if (platformLabel) return platformLabel;
-  throw new Error(`Unsupported platform: ${platform}`);
+  const hint = error instanceof AppError ? error.details?.hint : undefined;
+  return `Failed to clean ${platformLabel} XCTest derived data under ${targetPath}: ${detail}${typeof hint === 'string' ? `\n${hint}` : ''}`;
 }
 
 function summarizeEntryNames(entryNames) {
@@ -127,10 +120,4 @@ function summarizeEntryNames(entryNames) {
     return names.join(', ');
   }
   return `${names.slice(0, MAX_SUMMARY_ENTRY_NAMES).join(', ')} (+${names.length - MAX_SUMMARY_ENTRY_NAMES} more)`;
-}
-
-function resolveDerivedPath(platform) {
-  const targetPath = DERIVED_PATHS.get(platform);
-  if (targetPath) return targetPath;
-  throw new Error(`Unsupported platform: ${platform}`);
 }

@@ -1,4 +1,5 @@
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, normalizeError } from '@agent-device/kernel/errors';
+import { deviceShellArgv } from '@agent-device/kernel/device-shell';
 import {
   androidCaptureFailureReasonDetail,
   androidCaptureFailureReasonFromExitCode,
@@ -7,19 +8,27 @@ import {
 import { execFailureDetails } from '@agent-device/host-kit/command';
 import {
   parseInstrumentationRecords,
+  readAndroidHelperStderrDiagnostic,
   readInstrumentationResultBoolean,
+  readInstrumentationResultIntegerList,
   readInstrumentationResultNumber,
+  readInstrumentationExitResult,
+  isRefusedInstrumentationStart,
 } from './instrumentation-helper.ts';
 import {
   ANDROID_SNAPSHOT_HELPER_CAPTURE_TIMEOUT_MS,
+  ANDROID_SNAPSHOT_HELPER_SESSION_MODE,
+  ANDROID_SNAPSHOT_HELPER_SHORT_IDLE_TIMEOUT_MS,
   ANDROID_SNAPSHOT_HELPER_COMMAND_OVERHEAD_MS,
   ANDROID_SNAPSHOT_HELPER_COMMAND_TIMEOUT_MS,
   ANDROID_SNAPSHOT_HELPER_OUTPUT_FORMAT,
+  ANDROID_SNAPSHOT_HELPER_MAX_OUTPUT_BYTES,
   ANDROID_SNAPSHOT_HELPER_PACKAGE,
   ANDROID_SNAPSHOT_HELPER_PROTOCOL,
   ANDROID_SNAPSHOT_HELPER_WAIT_FOR_IDLE_QUIET_MS,
   ANDROID_SNAPSHOT_HELPER_WAIT_FOR_IDLE_TIMEOUT_MS,
 } from './snapshot-helper-types.ts';
+import type { AndroidSnapshotHelperSessionLaunch } from './snapshot-helper-session-protocol.ts';
 import type {
   AndroidAdbExecutor,
   AndroidSnapshotHelperArtifact,
@@ -30,7 +39,7 @@ import type {
 import type { AndroidAdbProvider } from './adb-executor.ts';
 import {
   recoverAndroidSnapshotHelperRetirement,
-  retireCanceledAndroidSnapshotHelperCapture,
+  retireCanceledAndroidSnapshotHelperCommand,
 } from './snapshot-helper-retirement.ts';
 
 type AndroidSnapshotHelperChunk = {
@@ -48,14 +57,28 @@ export type AndroidSnapshotHelperResolvedCaptureOptions = {
   maxNodes: number;
   packageName: string;
   runner: string;
-  outputPath?: string;
   emitChunks?: boolean;
 };
 
-type AndroidSnapshotHelperReadResult = {
-  output: AndroidSnapshotHelperOutput;
-  cleanupDone: boolean;
-};
+export function formatAndroidSnapshotHelperFailureReason(error: unknown): string {
+  const normalized = normalizeError(error);
+  const helperMessage = readHelperMessage(normalized.details?.helper);
+  if (helperMessage && helperMessage !== normalized.message) {
+    return `${normalized.message}: ${helperMessage}`;
+  }
+  if (helperMessage) return helperMessage;
+  // The cause line comes from the same diagnostic the details carry: a helper stream can hold
+  // snapshot text, so an unfiltered line must not become the reason (#4026).
+  const stderr = readAndroidHelperStderrDiagnostic(normalized.details?.stderr)?.stderr;
+  const firstLine = stderr?.split('\n').find((line) => line !== '');
+  return firstLine ? `${normalized.message}: ${firstLine}` : normalized.message;
+}
+
+function readHelperMessage(helper: unknown): string | undefined {
+  if (!helper || typeof helper !== 'object' || !('message' in helper)) return undefined;
+  const message = String(helper.message).trim();
+  return message && message !== 'null' ? message : undefined;
+}
 
 export async function captureAndroidSnapshotWithHelper(
   options: AndroidSnapshotHelperCaptureOptions,
@@ -69,24 +92,39 @@ export async function captureAndroidSnapshotWithHelper(
   });
   let result: Awaited<ReturnType<AndroidSnapshotHelperCaptureOptions['adb']>>;
   try {
-    result = await options.adb(buildAndroidSnapshotHelperArgs(resolved), {
-      allowFailure: true,
-      timeoutMs: resolved.commandTimeoutMs,
-      signal: options.signal,
-    });
+    result = await options.adb(
+      buildAndroidSnapshotHelperArgs({
+        ...resolved,
+        waitForIdleTimeoutMs:
+          options.idleWait === 'none'
+            ? 0
+            : options.idleWait === 'short'
+              ? Math.min(
+                  resolved.waitForIdleTimeoutMs,
+                  ANDROID_SNAPSHOT_HELPER_SHORT_IDLE_TIMEOUT_MS,
+                )
+              : resolved.waitForIdleTimeoutMs,
+      }),
+      {
+        allowFailure: true,
+        timeoutMs: resolved.commandTimeoutMs,
+        maxBuffer: ANDROID_SNAPSHOT_HELPER_MAX_OUTPUT_BYTES,
+        signal: options.signal,
+      },
+    );
   } catch (error) {
-    if (!options.signal?.aborted) throw error;
-    await retireCanceledAndroidSnapshotHelperCapture({
+    if (!options.signal?.aborted) throw withoutRawStreams(error);
+    await retireCanceledAndroidSnapshotHelperCommand({
       deviceKey,
       packageName: resolved.packageName,
       adb: options.adb,
       cause: error,
     });
     options.signal.throwIfAborted();
-    throw error;
+    throw withoutRawStreams(error);
   }
   if (options.signal?.aborted) {
-    await retireCanceledAndroidSnapshotHelperCapture({
+    await retireCanceledAndroidSnapshotHelperCommand({
       deviceKey,
       packageName: resolved.packageName,
       adb: options.adb,
@@ -94,18 +132,71 @@ export async function captureAndroidSnapshotWithHelper(
     });
     options.signal.throwIfAborted();
   }
-  const { output, cleanupDone } = await readAndroidSnapshotHelperOutput(options, resolved, result);
-  if (resolved.outputPath && !cleanupDone) {
-    await removeHelperOutputFile(options.adb, resolved.outputPath);
-  }
+  const output = readAndroidSnapshotHelperOutput(result);
   if (result.exitCode !== 0) {
+    const instrumentation = readInstrumentationExitResult(result);
     throw new AppError(
       'COMMAND_FAILED',
       'Android snapshot helper failed',
-      execFailureDetails(result, { helper: output.metadata }),
+      execFailureDetails(
+        { stdout: '', stderr: '', exitCode: result.exitCode },
+        {
+          helper: output.metadata,
+          instrumentation,
+          ...androidHelperStderrDetails(result.stderr),
+        },
+      ),
     );
   }
   return output;
+}
+
+/**
+ * The stderr fields a helper failure publishes on its details (#4026). The run's raw stderr can
+ * carry snapshot text, so only the bounded, snapshot-content-free diagnostic crosses the boundary;
+ * `stderrWithheldLines` records what was kept out.
+ */
+function androidHelperStderrDetails(stderr: string): Record<string, unknown> {
+  const diagnostic = readAndroidHelperStderrDiagnostic(stderr);
+  if (!diagnostic) return {};
+  const { stderr: kept, withheldLines } = diagnostic;
+  return {
+    ...(kept !== undefined ? { stderr: kept } : {}),
+    ...(withheldLines > 0 ? { stderrWithheldLines: withheldLines } : {}),
+  };
+}
+
+/**
+ * The one-shot run exited on its own after the system refused to start the helper (see
+ * `isRefusedInstrumentationStart`), so no helper code ran on the device.
+ */
+export function isAndroidSnapshotHelperStartFailure(error: unknown): boolean {
+  return error instanceof AppError && error.details?.androidSnapshotHelperStartRefused === true;
+}
+
+/**
+ * An executor failure (a deadline, a spawn error) carries the helper's raw stdout, which can hold the
+ * snapshot it was printing. It is replaced by the parsed instrumentation result, and the raw stderr
+ * is replaced by the bounded, snapshot-content-free diagnostic (#4026); the typed failure metadata
+ * stays.
+ */
+function withoutRawStreams(error: unknown): unknown {
+  if (!(error instanceof AppError) || error.details?.stdout === undefined) return error;
+  const { stdout, stderr, ...details } = error.details;
+  return new AppError(
+    error.code,
+    error.message,
+    {
+      ...details,
+      ...androidHelperStderrDetails(typeof stderr === 'string' ? stderr : ''),
+      instrumentation: readInstrumentationExitResult({
+        stdout: typeof stdout === 'string' ? stdout : '',
+        stderr: typeof stderr === 'string' ? stderr : '',
+        exitCode: typeof details.exitCode === 'number' ? details.exitCode : null,
+      }),
+    },
+    error.cause,
+  );
 }
 
 /**
@@ -164,7 +255,6 @@ export function resolveAndroidSnapshotHelperCaptureOptions(
     maxNodes: withDefault(options.maxNodes, 5_000),
     packageName,
     runner: withDefault(options.instrumentationRunner, `${packageName}/.SnapshotInstrumentation`),
-    ...(options.outputPath ? { outputPath: options.outputPath } : {}),
     ...(options.emitChunks !== undefined ? { emitChunks: options.emitChunks } : {}),
   };
 }
@@ -175,9 +265,9 @@ function withDefault<T>(value: T | undefined, fallback: T): T {
 
 export function buildAndroidSnapshotHelperArgs(
   options: AndroidSnapshotHelperResolvedCaptureOptions,
-): string[] {
-  return [
-    'shell',
+  session?: AndroidSnapshotHelperSessionLaunch,
+): readonly string[] {
+  return deviceShellArgv('adb', 'shell', [
     'am',
     'instrument',
     '-w',
@@ -196,142 +286,68 @@ export function buildAndroidSnapshotHelperArgs(
     '-e',
     'maxNodes',
     String(options.maxNodes),
-    // Default production snapshots use instrumentation status chunks. File output remains a
-    // fallback/testing transport for devices where status output cannot carry the payload.
-    ...(options.outputPath ? ['-e', 'outputPath', options.outputPath] : []),
     ...(options.emitChunks !== undefined ? ['-e', 'emitChunks', String(options.emitChunks)] : []),
+    // Versioned activation (#4519): the session is named by its mode and socket, never by a TCP
+    // port. A helper that predates the mode rejects the launch and opens no listener, so an
+    // unverified build can never serve a session.
+    ...(session?.socketName === undefined
+      ? []
+      : [
+          '-e',
+          'mode',
+          ANDROID_SNAPSHOT_HELPER_SESSION_MODE,
+          '-e',
+          'sessionSocket',
+          session.socketName,
+        ]),
     options.runner,
-  ];
+  ]);
 }
 
-async function readAndroidSnapshotHelperOutput(
-  options: AndroidSnapshotHelperCaptureOptions,
-  resolved: AndroidSnapshotHelperResolvedCaptureOptions,
+function readAndroidSnapshotHelperOutput(
   result: Awaited<ReturnType<AndroidSnapshotHelperCaptureOptions['adb']>>,
-): Promise<AndroidSnapshotHelperReadResult> {
+): AndroidSnapshotHelperOutput {
   try {
     // The helper can report structured ok=false details even when am exits non-zero.
-    return {
-      output: parseAndroidSnapshotHelperOutput(`${result.stdout}\n${result.stderr}`),
-      cleanupDone: false,
-    };
+    return parseAndroidSnapshotHelperOutput(`${result.stdout}\n${result.stderr}`);
   } catch (error) {
-    return await readFallbackHelperOutputOrThrow(options, resolved, result, error);
-  }
-}
-
-async function readFallbackHelperOutputOrThrow(
-  options: AndroidSnapshotHelperCaptureOptions,
-  resolved: AndroidSnapshotHelperResolvedCaptureOptions,
-  result: Awaited<ReturnType<AndroidSnapshotHelperCaptureOptions['adb']>>,
-  error: unknown,
-): Promise<AndroidSnapshotHelperReadResult> {
-  if (error instanceof AppError && result.exitCode !== 0 && error.details?.helper) throw error;
-  const fileOutput = await readFallbackHelperOutputFile(options, resolved, result);
-  if (fileOutput) return { output: fileOutput, cleanupDone: true };
-  // exec-guard-allow: reachable at exit 0 (helper output unparseable); the
-  // message already branches on the exit code.
-  throw new AppError(
-    'COMMAND_FAILED',
-    result.exitCode === 0
-      ? 'Android snapshot helper output could not be parsed'
-      : 'Android snapshot helper failed before returning parseable output',
-    {
-      stdout: result.stdout,
-      stderr: result.stderr,
-      exitCode: result.exitCode,
-      ...androidCaptureFailureReasonDetail(
-        androidCaptureFailureReasonFromExitCode(result.exitCode),
-      ),
-    },
-    error,
-  );
-}
-
-async function readFallbackHelperOutputFile(
-  options: AndroidSnapshotHelperCaptureOptions,
-  resolved: AndroidSnapshotHelperResolvedCaptureOptions,
-  result: Awaited<ReturnType<AndroidSnapshotHelperCaptureOptions['adb']>>,
-): Promise<AndroidSnapshotHelperOutput | undefined> {
-  if (result.exitCode !== 0 || !resolved.outputPath) return undefined;
-  return await readHelperOutputFile(
-    options.adb,
-    resolved.outputPath,
-    readHelperMetadataFromInstrumentationOutput(`${result.stdout}\n${result.stderr}`) ??
-      fallbackAndroidSnapshotHelperMetadata(resolved),
-  );
-}
-
-function fallbackAndroidSnapshotHelperMetadata(
-  resolved: AndroidSnapshotHelperResolvedCaptureOptions,
-): AndroidSnapshotHelperMetadata {
-  return {
-    outputFormat: ANDROID_SNAPSHOT_HELPER_OUTPUT_FORMAT,
-    waitForIdleTimeoutMs: resolved.waitForIdleTimeoutMs,
-    waitForIdleQuietMs: resolved.waitForIdleQuietMs,
-    timeoutMs: resolved.timeoutMs,
-    maxDepth: resolved.maxDepth,
-    maxNodes: resolved.maxNodes,
-    transport: 'instrumentation',
-  };
-}
-
-async function readHelperOutputFile(
-  adb: AndroidSnapshotHelperCaptureOptions['adb'],
-  outputPath: string,
-  metadata: AndroidSnapshotHelperMetadata,
-): Promise<AndroidSnapshotHelperOutput | undefined> {
-  let result: Awaited<ReturnType<AndroidSnapshotHelperCaptureOptions['adb']>>;
-  try {
-    result = await adb(buildReadAndRemoveHelperOutputArgs(outputPath), {
-      allowFailure: true,
-      timeoutMs: 5_000,
-    });
-  } catch {
-    return undefined;
-  }
-  if (result.exitCode !== 0) return undefined;
-  const xml = result.stdout.trim();
-  if (!xml.includes('<hierarchy') || !xml.includes('</hierarchy>')) return undefined;
-  return {
-    xml,
-    metadata,
-  };
-}
-
-function buildReadAndRemoveHelperOutputArgs(outputPath: string): string[] {
-  return [
-    'shell',
-    'sh',
-    '-c',
-    'cat "$1"; status=$?; rm -f "$1"; exit "$status"',
-    'agent-device-snapshot-helper-output',
-    outputPath,
-  ];
-}
-
-function readHelperMetadataFromInstrumentationOutput(
-  output: string,
-): AndroidSnapshotHelperMetadata | null {
-  try {
-    const records = parseInstrumentationRecords(output);
-    return readHelperMetadata(readFinalHelperResult(records.results));
-  } catch {
-    return null;
-  }
-}
-
-async function removeHelperOutputFile(
-  adb: AndroidSnapshotHelperCaptureOptions['adb'],
-  outputPath: string,
-): Promise<void> {
-  try {
-    await adb(['shell', 'rm', '-f', outputPath], {
-      allowFailure: true,
-      timeoutMs: 5_000,
-    });
-  } catch {
-    // Cleanup is best-effort; snapshot capture should not fail because a stale temp file survived.
+    // `am instrument` exits 0 after a helper that reported its own failure, so that report is the
+    // answer: its message, metadata and typed reason stay, and the instrumentation result is added.
+    if (error instanceof AppError && error.details?.helper) {
+      throw new AppError(
+        error.code,
+        error.message,
+        { ...error.details, instrumentation: readInstrumentationExitResult(result) },
+        error.cause,
+      );
+    }
+    // exec-guard-allow: reachable at exit 0 (helper output unparseable); the
+    // message already branches on the exit code, and the raw stderr trio is not
+    // spread because stderr crosses only as the filtered diagnostic below.
+    // Stdout is not copied into the details: it can hold the snapshot the helper was printing.
+    // The new `instrumentation` detail is parsed fields only; stderr is published only as the
+    // bounded, snapshot-content-free diagnostic (#4026).
+    const instrumentation = readInstrumentationExitResult(result);
+    throw new AppError(
+      'COMMAND_FAILED',
+      result.exitCode === 0
+        ? 'Android snapshot helper output could not be parsed'
+        : 'Android snapshot helper failed before returning parseable output',
+      {
+        exitCode: result.exitCode,
+        instrumentation,
+        ...androidHelperStderrDetails(result.stderr),
+        // Read only here, where adb returned the run's own exit: a deadline or a host failure throws
+        // before this point, so it can never read as a refused start.
+        ...(isRefusedInstrumentationStart(result)
+          ? { androidSnapshotHelperStartRefused: true }
+          : {}),
+        ...androidCaptureFailureReasonDetail(
+          androidCaptureFailureReasonFromExitCode(result.exitCode),
+        ),
+      },
+      error,
+    );
   }
 }
 
@@ -406,7 +422,7 @@ function decodeHelperXml(
   ).toString('utf8');
   if (!xml.includes('<hierarchy') || !xml.includes('</hierarchy>')) {
     throw new AppError('COMMAND_FAILED', 'Android snapshot helper output did not contain XML', {
-      xml,
+      xmlLength: xml.length,
     });
   }
   return xml;
@@ -480,11 +496,18 @@ function readHelperMetadata(finalResult: Record<string, string>): AndroidSnapsho
     maxDepth: readOptionalNumber(finalResult.maxDepth),
     maxNodes: readOptionalNumber(finalResult.maxNodes),
     rootPresent: readOptionalBoolean(finalResult.rootPresent),
+    cacheInvalidated: readOptionalBoolean(finalResult.cacheInvalidated),
     captureMode: readOptionalCaptureMode(finalResult.captureMode),
     windowCount: readOptionalNumber(finalResult.windowCount),
+    missingRootWindowTypes: readInstrumentationResultIntegerList(
+      finalResult.missingRootWindowTypes,
+    ),
     nodeCount: readOptionalNumber(finalResult.nodeCount),
     truncated: readOptionalBoolean(finalResult.truncated),
     elapsedMs: readOptionalNumber(finalResult.elapsedMs),
+    pixelDensity: readOptionalNumber(finalResult.pixelDensity),
+    displayWidth: readOptionalNumber(finalResult.displayWidth),
+    displayHeight: readOptionalNumber(finalResult.displayHeight),
   };
 }
 

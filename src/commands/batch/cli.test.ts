@@ -2,16 +2,16 @@ import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DaemonResponse } from '../../daemon-client/daemon-client.ts';
+import type { DaemonResponse } from '@agent-device/daemon-client';
 import {
   runCliCapture as captureCli,
   type CapturedCliRun,
   type CapturedDaemonRequest,
   type CliCaptureOptions,
 } from '../../__tests__/cli-capture.ts';
-import { mkdtempForTestSync } from '../../__tests__/test-utils/tmp-dir.ts';
+import { mkdtempForTestSync } from '@agent-device/test-kit';
 import { AppError } from '@agent-device/kernel/errors';
-import { createBatchCommandMetadata } from './metadata.ts';
+import { findCommandMetadata } from '@agent-device/command-surface';
 
 const batchDefaultResponse: DaemonResponse = {
   ok: true,
@@ -68,7 +68,7 @@ test('batch structured interaction target is projected to positionals, not devic
   const result = await runCliCapture([
     'batch',
     '--steps',
-    '[{"command":"press","input":{"target":{"kind":"point","x":10,"y":20},"count":2,"platform":"ios","udid":"sim-1"}}]',
+    '[{"command":"press","input":{"x":10,"y":20,"count":2,"platform":"ios","udid":"sim-1"}}]',
     '--json',
   ]);
 
@@ -80,6 +80,29 @@ test('batch structured interaction target is projected to positionals, not devic
   assert.equal(step?.flags?.count, 2);
   assert.equal(step?.flags?.platform, 'ios');
   assert.equal(step?.flags?.udid, 'sim-1');
+});
+
+test('batch steps carry the stabilization opt-out as the daemon flag, only where a step asks', async () => {
+  const result = await runCliCapture([
+    'batch',
+    '--steps',
+    JSON.stringify([
+      { command: 'scroll', input: { direction: 'down', postGestureStabilization: false } },
+      {
+        command: 'swipe',
+        input: { from: { x: 10, y: 10 }, to: { x: 10, y: 200 }, postGestureStabilization: false },
+      },
+      { command: 'scroll', input: { direction: 'up' } },
+    ]),
+    '--json',
+  ]);
+
+  assert.equal(result.code, null);
+  const steps = result.calls[0]?.flags?.batchSteps ?? [];
+  assert.equal(steps.length, 3);
+  assert.equal(steps[0]?.flags?.postGestureStabilization, false);
+  assert.equal(steps[1]?.flags?.postGestureStabilization, false);
+  assert.equal(Object.hasOwn(steps[2]?.flags ?? {}, 'postGestureStabilization'), false);
 });
 
 test('batch rejects invalid structured step input before daemon projection', async () => {
@@ -159,7 +182,7 @@ test('a non-batchable command states the boundary and, on the CLI, the help reco
 // help pointer (#2062). The hint also has to survive the 400-character redaction cap intact —
 // enumerating the roster inline truncated it, help pointer and all.
 test('the MCP/Node availability refusal is surface-neutral and survives redaction whole', () => {
-  const metadata = createBatchCommandMetadata();
+  const metadata = findCommandMetadata('batch');
   try {
     metadata.readInput({ steps: [{ command: 'session', input: {} }] });
     assert.fail('expected the nested session command to be refused');
@@ -184,7 +207,7 @@ test('mutating UI verbs reach daemon dispatch through batch', async () => {
   const result = await runCliCapture([
     'batch',
     '--steps',
-    '[{"command":"press","input":{"target":{"kind":"ref","ref":"@e12"}}},{"command":"fill","input":{"target":{"kind":"ref","ref":"@e13"},"text":"x"}}]',
+    '[{"command":"press","input":{"ref":"@e12"}},{"command":"fill","input":{"ref":"@e13","text":"x"}}]',
     '--json',
   ]);
 
@@ -267,7 +290,7 @@ test('batch rejects removed positionals even when they were previously normaliza
   const result = await runCliCapture([
     'batch',
     '--steps',
-    '[{"command":"get","positionals":["text","@e5~s3","World","Clock"]}]',
+    '[{"command":"get","positionals":["text","@e5-s3","World","Clock"]}]',
     '--json',
   ]);
 
@@ -435,4 +458,28 @@ test('batch human output renders per-step results', async () => {
   assert.match(result.stdout, /Batch completed: 2\/2 steps in 15ms/);
   assert.match(result.stdout, /1\. OK Opened: Settings \(7ms\)/);
   assert.match(result.stdout, /2\. OK Typed 5 chars \(8ms\)/);
+});
+
+test('batch rejects a fill step that asks for stdin text before daemon dispatch', async () => {
+  const result = await runCliCapture([
+    'batch',
+    '--steps',
+    '[{"command":"fill","input":{"ref":"@e3","text":"x","textStdin":true}}]',
+  ]);
+
+  assert.equal(result.code, 1);
+  assert.equal(result.calls.length, 0);
+  assert.match(result.stderr, /Batch step 1: fill textStdin is not supported/);
+});
+
+test('batch passes an explicit fill textStdin false through to dispatch', async () => {
+  const result = await runCliCapture([
+    'batch',
+    '--steps',
+    '[{"command":"fill","input":{"ref":"@e3","text":"x","textStdin":false}}]',
+  ]);
+
+  assert.equal(result.calls.length, 1);
+  assert.equal((result.calls[0]?.flags?.batchSteps ?? [])[0]?.flags?.textStdin, false);
+  assert.doesNotMatch(result.stderr, /textStdin is not supported/);
 });

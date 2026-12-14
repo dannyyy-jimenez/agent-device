@@ -1,2 +1,2 @@
-export type { RemoteConfigProfile } from '../remote/remote-config-schema.ts';
-export { resolveRemoteConfigProfile } from '../remote/remote-config.ts';
+export { resolveRemoteConfigProfile } from '@agent-device/remote/remote-config';
+export type { RemoteConfigProfile } from '@agent-device/remote/remote-config-schema';

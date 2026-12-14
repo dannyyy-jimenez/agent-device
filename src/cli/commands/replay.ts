@@ -1,12 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { exportReplayActionsToMaestro, MAESTRO_SELECTOR_PROJECTION } from '@agent-device/maestro';
 import { AppError } from '@agent-device/kernel/errors';
 import { parseReplayScriptDetailed, readReplayScriptMetadata } from '@agent-device/ad-script';
-import { projectSelectorExpression } from '@agent-device/selectors';
-import { resolveUserPath } from '@agent-device/host-kit/file';
+import { resolveUserPath } from '@agent-device/host-kit/path-resolution';
 import { writeCommandOutput } from './shared.ts';
 import type { ClientCommandHandler } from './router-types.ts';
+import { writeStderr } from '../process-exit.ts';
+import { appendWarningLinesText } from '@agent-device/command-output';
 
 type ReplayCommandParams = Parameters<ClientCommandHandler>[0];
 
@@ -31,6 +31,7 @@ function handleReplayRunCommand({ positionals, flags }: ReplayCommandParams): fa
 async function handleReplayExportCommand({
   positionals,
   flags,
+  host,
 }: ReplayCommandParams): Promise<true> {
   validateReplayExportOptions(positionals, flags);
   const inputPath = positionals[1];
@@ -38,23 +39,31 @@ async function handleReplayExportCommand({
     throw new AppError('INVALID_ARGS', 'replay export requires an input path.');
   }
 
-  const sourcePath = resolveUserPath(inputPath);
+  const sourcePath = resolveUserPath(inputPath, { cwd: host.cwd });
   const script = fs.readFileSync(sourcePath, 'utf8');
   const parsed = parseReplayScriptDetailed(script);
-  const result = exportReplayActionsToMaestro(parsed.actions, {
-    actionLines: parsed.actionLines,
-    metadata: readReplayScriptMetadata(script),
-    resolveSelector: (expression) =>
-      projectSelectorExpression(expression, MAESTRO_SELECTOR_PROJECTION),
-  });
-  const outputPath = typeof flags.out === 'string' ? resolveUserPath(flags.out) : undefined;
+  // `replay export` exports to Maestro, so the conversion goes through that backend's registry
+  // entry rather than naming the engine package from the CLI (#3377). This handler is loaded
+  // lazily by the router, and the engine sits one further thunk behind the backend.
+  const result = await (
+    await import('@agent-device/replay-port/replay-backend-registry')
+  ).withReplayBackend('maestro', host, (backend) =>
+    backend.exportReplayScript(parsed.actions, {
+      actionLines: parsed.actionLines,
+      metadata: readReplayScriptMetadata(script),
+    }),
+  );
+  const outputPath =
+    typeof flags.out === 'string' ? resolveUserPath(flags.out, { cwd: host.cwd }) : undefined;
   if (outputPath) {
     fs.mkdirSync(path.dirname(outputPath), { recursive: true });
     fs.writeFileSync(outputPath, result.yaml);
   }
-  for (const warning of result.warnings) {
-    process.stderr.write(`Warning: line ${warning.line}: ${warning.message}\n`);
-  }
+  // One folded `Warning:` line per export warning, like every other response warning.
+  const warningLines = appendWarningLinesText(null, {
+    warnings: result.warnings.map((warning) => `line ${warning.line}: ${warning.message}`),
+  });
+  if (warningLines) writeStderr(`${warningLines}\n`);
 
   await writeCommandOutput(
     flags,

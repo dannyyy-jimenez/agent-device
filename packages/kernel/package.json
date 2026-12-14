@@ -17,9 +17,17 @@
       "types": "./src/contracts.ts",
       "default": "./src/contracts.ts"
     },
+    "./device-identity": {
+      "types": "./src/device-identity.ts",
+      "default": "./src/device-identity.ts"
+    },
     "./device": {
       "types": "./src/device.ts",
       "default": "./src/device.ts"
+    },
+    "./device-shell": {
+      "types": "./src/device-shell.ts",
+      "default": "./src/device-shell.ts"
     },
     "./device-isolation": {
       "types": "./src/device-isolation.ts",
@@ -88,6 +96,10 @@
     "./validation": {
       "types": "./src/validation.ts",
       "default": "./src/validation.ts"
+    },
+    "./await-with-signal": {
+      "types": "./src/await-with-signal.ts",
+      "default": "./src/await-with-signal.ts"
     }
   }
 }

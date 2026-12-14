@@ -1,10 +1,13 @@
+import type {
+  PlatformPluginSet,
+  WebPlatformSelection,
+} from '@agent-device/contracts/platform-plugin';
+import type { EnvMap, HostEnvironment } from '@agent-device/kernel/source-value';
 import type { AppLogSessionArtifacts } from '@agent-device/contracts/app-log-runtime';
 import type { DeviceShutdownRuntimeLoaders } from '@agent-device/contracts/device-shutdown-runtime';
-import type {
-  HostCommandRequest,
-  OwnedProcessRecordWriter,
-} from '@agent-device/contracts/platform-runtime-host';
+import type { OwnedProcessRecordWriter } from '@agent-device/contracts/platform-runtime-host';
 import type { PlatformRuntimeHost } from '@agent-device/contracts/platform-runtime-operations';
+import { macOsHelperSurface } from '@agent-device/contracts/session';
 import type {
   CaptureSnapshotInput,
   SnapshotResult,
@@ -14,7 +17,7 @@ import type { DeviceInfo } from '@agent-device/kernel/device';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createAppleToolHost } from './platform-runtime-apple-tool-host.ts';
 import { createHostToolchainPreparer } from './platform-runtime-toolchain-host.ts';
-import { runCmd, whichCmd } from '@agent-device/host-kit/command';
+import { createHostCommandRunner } from './platform-runtime-host-command-runner.ts';
 import { openAppLogOutput, readAppLogOutputTail } from './platform-runtime-app-log-output.ts';
 import { createManagedAppLogProcesses } from './platform-runtime-app-log-process.ts';
 import { createNetworkRuntimeHost } from './platform-runtime-network-host.ts';
@@ -38,35 +41,37 @@ export { createSnapshotRuntimeHost } from '@agent-device/capture-kit/snapshot-de
 
 export async function loadMacOsSurfaceSnapshot(
   options: CaptureSnapshotInput['options'],
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  env: Readonly<EnvMap>,
 ): Promise<SnapshotResult> {
-  const { captureMacOsSurfaceSnapshot } = await import('@agent-device/platform-apple/macos');
-  return await captureMacOsSurfaceSnapshot(options ?? {}, signal);
+  // The Apple owner routes and names the surface; one it did not name was never routed here.
+  const surface =
+    options?.surface === undefined ? undefined : macOsHelperSurface(options.surface, 'native');
+  if (!surface) {
+    throw new TypeError('Apple surface capture requires a helper-routed macOS surface');
+  }
+  const { macOsDesktop } = await import('@agent-device/platform-apple/macos-desktop');
+  return await (await macOsDesktop()).captureSurfaceSnapshot({ ...options, surface }, signal, env);
 }
 
 export function createPlatformRuntimeHost(options: {
+  host: HostEnvironment;
+  stateDir: string;
+  web?: WebPlatformSelection;
+  interactors?: PlatformPluginSet;
   sessionsDir: string;
   resolveSessionArtifacts(sessionId: string): AppLogSessionArtifacts;
   shutdownLoaders: DeviceShutdownRuntimeLoaders;
+  assertShutdownAllowed?: () => void;
   snapshot: SnapshotRuntimeHost;
   ownedProcesses?: OwnedProcessRecordWriter;
 }): PlatformRuntimeHost {
-  const processes = createManagedAppLogProcesses(options.sessionsDir);
+  const host = options.host;
+  const env = host.env;
+  const processes = createManagedAppLogProcesses(options.sessionsDir, env);
   const localProcessTransport = Object.freeze({ mode: 'local' as const, start: processes.start });
   const appleTools = createAppleToolHost();
-  const commands = Object.freeze({
-    which: async (executable: string) => ((await whichCmd(executable)) ? executable : undefined),
-    run: async (request: HostCommandRequest, signal?: AbortSignal) => {
-      const result = await runCmd(request.executable, [...request.args], {
-        allowFailure: request.allowFailure,
-        cwd: request.cwd,
-        env: request.env ? { ...process.env, ...request.env } : undefined,
-        signal,
-        timeoutMs: request.timeoutMs,
-      });
-      return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
-    },
-  });
+  const commands = createHostCommandRunner(host);
   const network = createNetworkRuntimeHost({
     resolveSessionArtifacts: options.resolveSessionArtifacts,
     processes,
@@ -74,18 +79,20 @@ export function createPlatformRuntimeHost(options: {
       if (device.platform !== 'web') return Object.freeze({ mode: 'local' as const });
       const { resolveWebNetworkTransport } =
         await import('./platform-runtime-network-web-transport.ts');
-      return await resolveWebNetworkTransport(device);
+      return await resolveWebNetworkTransport(device, options.web);
     },
   });
-  const appleApplications = createAppleApplicationTools();
+  const appleApplications = createAppleApplicationTools(env);
   const androidApplications = createAndroidApplicationTools();
   return Object.freeze({
+    hostEnvironment: host,
     commands,
     appleTools,
-    toolchains: createHostToolchainPreparer(),
+    toolchains: createHostToolchainPreparer(env),
     artifacts: Object.freeze({ resolveSession: options.resolveSessionArtifacts }),
     outputs: Object.freeze({
-      openAppend: async (pathname: string) => await openAppLogOutput(options.sessionsDir, pathname),
+      openAppend: async (pathname: string) =>
+        await openAppLogOutput(options.sessionsDir, pathname, host),
       readTail: async (pathname: string, maxBytes: number) =>
         await readAppLogOutputTail(options.sessionsDir, pathname, maxBytes),
     }),
@@ -99,12 +106,13 @@ export function createPlatformRuntimeHost(options: {
           options.sessionsDir,
           device,
           localProcessTransport,
+          env,
         );
       },
     }),
     ...network,
-    appleDeployment: createAppleAppDeploymentExecutor(),
-    androidDeployment: createAndroidAppDeploymentExecutor(),
+    appleDeployment: createAppleAppDeploymentExecutor(env),
+    androidDeployment: createAndroidAppDeploymentExecutor(env),
     androidTools: createAndroidToolHost(),
     temporaryFiles: Object.freeze({
       create: async (temporaryFileOptions: { prefix: string; suffix: string }) =>
@@ -113,17 +121,26 @@ export function createPlatformRuntimeHost(options: {
     deviceReadiness: Object.freeze({
       applePhysical: createApplePhysicalReadinessHost(),
       appleAutomation: createAppleAutomationKeepHotHost(),
-      androidEmulator: createAndroidEmulatorHost(),
+      androidEmulator: createAndroidEmulatorHost(process.platform, options.assertShutdownAllowed),
     }),
     deviceShutdown: createDeviceShutdownRuntimeHost(
-      { appleTools, commands },
+      { appleTools, commands, stateDir: options.stateDir },
       options.shutdownLoaders,
+      options.assertShutdownAllowed,
     ),
-    screenRecording: createScreenRecordingRuntimeHost({ ownedProcesses: options.ownedProcesses }),
-    audioProbe: createAudioProbeRuntimeHost({ ownedProcesses: options.ownedProcesses }),
+    screenRecording: createScreenRecordingRuntimeHost({
+      ownedProcesses: options.ownedProcesses,
+      host,
+      web: options.web,
+    }),
+    audioProbe: createAudioProbeRuntimeHost({
+      ownedProcesses: options.ownedProcesses,
+      host,
+      web: options.web,
+    }),
     perf: createPerfRuntimeHost(),
     snapshot: options.snapshot,
-    localInteractors: createLocalApplicationInteractorHost(),
+    localInteractors: createLocalApplicationInteractorHost(host, options.interactors),
     appleApplications,
     androidApplications,
     applicationResources: createApplicationResourceLifecycle({

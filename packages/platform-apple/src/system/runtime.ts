@@ -1,48 +1,86 @@
-import { alertRuntimeOperationFacts } from '@agent-device/contracts/alert-runtime';
-import { appEventRuntimeOperationFacts } from '@agent-device/contracts/app-event-runtime';
-import { clipboardRuntimeOperationFacts } from '@agent-device/contracts/clipboard-runtime';
-import { settingsRuntimeOperationFacts } from '@agent-device/contracts/settings-runtime';
-import { bindAdmittedLocalInteractorOperations } from '@agent-device/contracts/interactor-operation-catalog';
-import type { PlatformRuntimeHost } from '@agent-device/contracts/platform-runtime-operations';
-import type { RuntimeOperationFact } from '@agent-device/contracts/platform-runtime';
-import { resolveDeviceAppleOs, type DeviceInfo } from '@agent-device/kernel/device';
+import {
+  ALERT_INTERACTOR_OPERATIONS,
+  alertRuntimeOperationFacts,
+} from '@agent-device/contracts/alert-runtime';
+import {
+  APP_EVENT_INTERACTOR_OPERATIONS,
+  appEventRuntimeOperationFacts,
+} from '@agent-device/contracts/app-event-runtime';
+import {
+  CLIPBOARD_INTERACTOR_OPERATIONS,
+  clipboardRuntimeOperationFacts,
+} from '@agent-device/contracts/clipboard-runtime';
+import {
+  SETTINGS_INTERACTOR_OPERATIONS,
+  settingsRuntimeOperationFacts,
+} from '@agent-device/contracts/settings-runtime';
+import {
+  bindAdmittedLocalInteractorOperations,
+  type InteractorOperationDefinition,
+} from '@agent-device/contracts/interactor-operation-binding';
+import type {
+  PlatformRuntimeHost,
+  PlatformRuntimeOperations,
+} from '@agent-device/contracts/platform-runtime-operations';
+import {
+  type RuntimeOperationFact,
+  type RuntimeOperationUnavailability,
+  PLATFORM_RUNTIME_REASONS,
+} from '@agent-device/contracts/platform-runtime';
+import {
+  isHandheldAppleSimulator,
+  isMacOs,
+  resolveDeviceAppleOs,
+  type DeviceInfo,
+} from '@agent-device/kernel/device';
+import type { AppleSimulatorSetting, MacOsHostSetting } from '../core/app-settings.ts';
 
 const available = Object.freeze({ available: true } as const);
 
 const clipboardKindUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-device-kind',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
   hint: 'clipboard is supported on Apple simulators and the macOS host.',
 } as const);
 const settingsKindUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'settings is supported on Apple simulators and the macOS host.',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  hint: 'Use an Apple simulator, the macOS host or a USB-connected iPhone for supported settings.',
 } as const);
 const settingsLeafUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-platform-leaf',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
   hint: 'settings is supported on Apple simulators and the macOS host, not on physical devices of this OS.',
+} as const);
+const settingUnavailable = Object.freeze({
+  available: false,
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  hint: 'Run `agent-device settings --help` for the settings each target serves.',
+} as const);
+const macOsSettingUnavailable = Object.freeze({
+  available: false,
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  hint: 'The macOS host supports settings appearance and settings permission <grant|reset> <accessibility|screen-recording|input-monitoring>.',
+} as const);
+/**
+ * Content size and BiometricKit_Sim notifications answer only on iPhone and iPad simulators. The
+ * locale and time zone writes are admitted there too, and nowhere else in the Apple family.
+ */
+const handheldSimulatorUnavailable = Object.freeze({
+  available: false,
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  hint: 'Select a booted iPhone or iPad simulator: this setting runs only there.',
 } as const);
 /**
  * Parity with the retired `supportsHostOrSimulatorSurface` closure: the Apple pasteboard is
- * reachable through `simctl pbpaste`/`pbcopy` on any simulator, and directly on the macOS host;
- * a physical iOS/iPadOS/tvOS/visionOS device has neither route.
+ * reachable on any simulator (read through `simctl pbpaste`, written by the runner or, on tvOS,
+ * `simctl pbcopy`) and directly on the macOS host; a physical iOS/iPadOS/tvOS/visionOS device has
+ * neither route.
  */
 const clipboardLeafUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-platform-leaf',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
   hint: 'clipboard is supported on Apple simulators and the macOS host, not on physical devices of this OS.',
-} as const);
-/**
- * watchOS has no XCUITest-driveable UI (ADR-0009), so no Apple interactor can be constructed for
- * it and every interactor-backed operation stays unavailable there — the same reading
- * `appleBackFact` takes, and for the same reason: facts are the support authority, not a mirror
- * of a capability table that never modeled interactor constructibility.
- */
-const appleWatchOsUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
 } as const);
 
 /**
@@ -58,34 +96,44 @@ function appleHostOrSimulatorFact(
 ): RuntimeOperationFact {
   if (device.kind !== 'simulator' && device.kind !== 'device') return kindUnavailable;
   const os = resolveDeviceAppleOs(device);
-  if (os === 'watchos') return appleWatchOsUnavailable;
   if (device.kind === 'simulator') return available;
   return os === 'macos' ? available : leafUnavailable;
 }
 
 /**
- * Read and write share one cell: both routes (`simctl pbpaste`/`pbcopy`, and the macOS host
- * pasteboard) expose the pair or neither, so splitting them here would invent a cell no Apple
- * owner can actually be in.
+ * Read and write share one cell: both routes (the simulator's `simctl pbpaste` read with its
+ * runner write, or `simctl pbcopy` on tvOS, and the macOS host pasteboard) expose the pair or
+ * neither, so splitting them here would invent a cell no Apple owner can actually be in.
  */
+/**
+ * The clipboard and host settings belong to the whole Mac, which an app device does not hold
+ * (ADR 0035): another session may be driving another app beside it.
+ */
+const appDeviceHostStateUnavailable = Object.freeze({
+  available: false,
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedDeviceScope.reason,
+  hint: 'This session holds one app of the Mac. Use a --surface desktop session for the clipboard and host settings.',
+} as const);
+
 function appleClipboardFact(device: DeviceInfo): RuntimeOperationFact {
+  if (device.hostApp) return appDeviceHostStateUnavailable;
   return appleHostOrSimulatorFact(device, clipboardKindUnavailable, clipboardLeafUnavailable);
 }
 
 const appEventKindUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-device-kind',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
   hint: 'trigger-app-event is supported on Apple simulators and physical devices.',
 } as const);
 
 const alertKindUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-device-kind',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
   hint: 'alert is supported on Apple simulators and physical devices.',
 } as const);
 const alertLeafUnavailable = Object.freeze({
   available: false,
-  reason: 'unsupported-platform-leaf',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
   hint: 'alert is supported on Apple simulators, the macOS host, and physical iOS devices.',
 } as const);
 
@@ -98,7 +146,6 @@ const alertLeafUnavailable = Object.freeze({
 function appleAlertFact(device: DeviceInfo): RuntimeOperationFact {
   if (device.kind !== 'simulator' && device.kind !== 'device') return alertKindUnavailable;
   const os = resolveDeviceAppleOs(device);
-  if (os === 'watchos') return appleWatchOsUnavailable;
   if (device.kind === 'simulator' || os === 'ios' || os === 'macos') return available;
   return alertLeafUnavailable;
 }
@@ -106,11 +153,77 @@ function appleAlertFact(device: DeviceInfo): RuntimeOperationFact {
 /**
  * No apple-family closure ever gated `trigger-app-event` beyond its capability bucket
  * (`{ simulator, device }`): the deep link opens through the same interactor `open` every Apple
- * leaf drives. watchOS is the one narrowing, for want of a constructible interactor at all.
+ * leaf drives.
  */
 function appleAppEventFact(device: DeviceInfo): RuntimeOperationFact {
   if (device.kind !== 'simulator' && device.kind !== 'device') return appEventKindUnavailable;
-  return resolveDeviceAppleOs(device) === 'watchos' ? appleWatchOsUnavailable : available;
+  return available;
+}
+
+/**
+ * The clipboard denial this leaf reports for a half it does not name: the leaf's own refusal where
+ * it has one, since a leaf that serves clipboard today has no clipboard refusal to state.
+ */
+function appleClipboardFamilyUnavailable(device: DeviceInfo): RuntimeOperationUnavailability {
+  const cell = appleClipboardFact(device);
+  return cell.available ? clipboardLeafUnavailable : cell;
+}
+
+function appleSettingsFacts(device: DeviceInfo) {
+  if (
+    !device.hostApp &&
+    !isMacOs(device) &&
+    device.target !== 'desktop' &&
+    device.kind === 'device' &&
+    resolveDeviceAppleOs(device) === 'ios'
+  ) {
+    const target =
+      device.iosPhysicalDeviceBackend === 'xctest'
+        ? ({
+            available: false,
+            reason: PLATFORM_RUNTIME_REASONS.unsupportedDeviceBackend.reason,
+            hint: 'Connect the iPhone through Xcode (CoreDevice) to change Wi-Fi or Airplane Mode.',
+          } as const)
+        : available;
+    return settingsRuntimeOperationFacts({
+      target,
+      unsupported: settingUnavailable,
+      write: { wifi: available, airplane: available },
+    });
+  }
+  const target = device.hostApp
+    ? appDeviceHostStateUnavailable
+    : appleHostOrSimulatorFact(device, settingsKindUnavailable, settingsLeafUnavailable);
+  if (isMacOs(device)) {
+    return settingsRuntimeOperationFacts({
+      target,
+      unsupported: macOsSettingUnavailable,
+      write: {
+        appearance: available,
+        permission: available,
+      } satisfies Record<MacOsHostSetting, RuntimeOperationFact>,
+    });
+  }
+  const handheld = isHandheldAppleSimulator(device) ? available : handheldSimulatorUnavailable;
+  return settingsRuntimeOperationFacts({
+    target,
+    unsupported: settingUnavailable,
+    write: {
+      wifi: available,
+      airplane: available,
+      location: available,
+      appearance: available,
+      'clear-app-state': available,
+      'reset-keychain': available,
+      permission: available,
+      'text-size': handheld,
+      timezone: handheld,
+      locale: handheld,
+      faceid: handheld,
+      touchid: handheld,
+    } satisfies Record<AppleSimulatorSetting, RuntimeOperationFact>,
+    read: { 'text-size': handheld },
+  });
 }
 
 /** The system-surface cells: clipboard read/write, app-event delivery, settings, and alerts. */
@@ -120,18 +233,25 @@ export function appleSystemFacts(device: DeviceInfo) {
   // press its buttons, so splitting them would invent a cell no Apple owner is ever in.
   const alert = appleAlertFact(device);
   return Object.freeze({
-    ...clipboardRuntimeOperationFacts({ read: clipboard, write: clipboard }),
+    ...clipboardRuntimeOperationFacts({
+      unsupported: appleClipboardFamilyUnavailable(device),
+      read: clipboard,
+      write: clipboard,
+    }),
     ...alertRuntimeOperationFacts({ read: alert, wait: alert, accept: alert, dismiss: alert }),
     ...appEventRuntimeOperationFacts({ triggerAppEvent: appleAppEventFact(device) }),
-    ...settingsRuntimeOperationFacts({
-      setSetting: appleHostOrSimulatorFact(
-        device,
-        settingsKindUnavailable,
-        settingsLeafUnavailable,
-      ),
-    }),
+    ...appleSettingsFacts(device),
   });
 }
+
+/** The rows of the families {@link appleSystemFacts} declares, in catalog order. */
+const APPLE_SYSTEM_INTERACTOR_OPERATIONS: readonly InteractorOperationDefinition<PlatformRuntimeOperations>[] =
+  [
+    ...CLIPBOARD_INTERACTOR_OPERATIONS,
+    ...APP_EVENT_INTERACTOR_OPERATIONS,
+    ...SETTINGS_INTERACTOR_OPERATIONS,
+    ...ALERT_INTERACTOR_OPERATIONS,
+  ];
 
 /** Binds whichever system operations {@link appleSystemFacts} admitted. */
 export function createAppleSystemOperations(params: {
@@ -141,6 +261,7 @@ export function createAppleSystemOperations(params: {
 }) {
   const { host, device, signal } = params;
   return bindAdmittedLocalInteractorOperations({
+    operations: APPLE_SYSTEM_INTERACTOR_OPERATIONS,
     device,
     signal,
     resolveInteractor: host.localInteractors.resolve,

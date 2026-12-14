@@ -1,12 +1,19 @@
 import { expect, test, vi } from 'vitest';
+import type { Interactor } from '@agent-device/contracts/interactor-types';
+import {
+  HARDWARE_BUTTON_NAMES,
+  parseHardwareButtonPositionals,
+} from '@agent-device/contracts/device';
 import type { AndroidClipboardShellSupport } from '@agent-device/contracts/android-clipboard-support';
-import type { DeviceBinding } from '@agent-device/contracts/platform-runtime';
+import { runtimeSubjectFact, type DeviceBinding } from '@agent-device/contracts/platform-runtime';
 import type {
   PlatformRuntimeHost,
   PlatformRuntimeOperations,
 } from '@agent-device/contracts/platform-runtime-operations';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { createAndroidPlatformRuntime } from './runtime.ts';
+import { ANDROID_SETTINGS } from './settings.ts';
+import type { AndroidAdbExecutorOptions, AndroidAdbInvocation } from './adb-transport.ts';
 import { bindAndroidAdbHostStub } from './adb-host.fixtures.ts';
 import {
   ANDROID_EMULATOR,
@@ -27,20 +34,24 @@ test.each([
   ['device', { ...ANDROID_EMULATOR, kind: 'device' as const }],
   ['unknown', UNKNOWN_KIND_DEVICE],
 ])('classifies the Android %s runtime denominator', async (_name, runtimeDevice) => {
-  const execSerialAdb = vi.fn(async (_serial: string, args: string[]) => {
-    if (args.includes('query-activities')) {
-      return { stdout: 'com.example.app/.MainActivity\n', stderr: '', exitCode: 0 };
-    }
-    if (args.includes('dumpsys')) {
-      return {
-        stdout: 'mCurrentFocus=Window{1 u0 com.example.app/.MainActivity}',
-        stderr: '',
-        exitCode: 0,
-      };
-    }
-    return { stdout: '', stderr: '', exitCode: 0 };
-  });
-  bindAndroidAdbHostStub({ execSerialAdb });
+  const deviceCall = vi.fn(
+    async (_serial: string, args: string[], _options?: AndroidAdbExecutorOptions) => {
+      if (args.includes('query-activities')) {
+        return { stdout: 'com.example.app/.MainActivity\n', stderr: '', exitCode: 0 };
+      }
+      if (args.includes('dumpsys')) {
+        return {
+          stdout: 'mCurrentFocus=Window{1 u0 com.example.app/.MainActivity}',
+          stderr: '',
+          exitCode: 0,
+        };
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    },
+  );
+  const execAdb = async (invocation: AndroidAdbInvocation, options?: AndroidAdbExecutorOptions) =>
+    await deviceCall(deviceSerial(invocation), [...invocation.command], options);
+  bindAndroidAdbHostStub({ execAdb, spawnAdb: execAdb as never });
   const host = androidRuntimeHost({
     commands: {
       which: async () => 'tool',
@@ -55,7 +66,11 @@ test.each([
         markBooted: () => {},
         wasRecentlyObservedBooted: async () => false,
       },
-      androidEmulator: { discover: async () => [], launch: () => 1, terminate: async () => {} },
+      androidEmulator: {
+        discover: async () => [],
+        launch: async () => 1,
+        terminate: async () => {},
+      },
     },
   });
   const binding = await bindOrdinary(createAndroidPlatformRuntime(host), runtimeDevice);
@@ -100,7 +115,7 @@ test.each([
   await expect(
     binding.operations.listApps?.({ device: runtimeDevice, filter: 'all' }),
   ).resolves.toEqual([{ id: 'com.example.app', name: 'Example' }]);
-  expect(execSerialAdb).toHaveBeenCalledWith(
+  expect(deviceCall).toHaveBeenCalledWith(
     runtimeDevice.id,
     expect.arrayContaining(['query-activities']),
     expect.objectContaining({ allowFailure: true }),
@@ -114,7 +129,7 @@ test.each([
     package: 'com.example.app',
     activity: '.MainActivity',
   });
-  expect(execSerialAdb).toHaveBeenCalledWith(
+  expect(deviceCall).toHaveBeenCalledWith(
     runtimeDevice.id,
     ['shell', 'dumpsys', 'window', 'windows'],
     expect.objectContaining({ allowFailure: true }),
@@ -160,6 +175,7 @@ test.each([
       'back',
       'home',
       'setOrientation',
+      'unlockOrientation',
       'keyboardStatus',
       'keyboardDismiss',
       'keyboardEnter',
@@ -178,6 +194,90 @@ test.each([
   },
 );
 
+// Every `hardware-button` cell the command vocabulary declares, parsed from the command's own
+// names: a key added to the vocabulary is admitted/refused here without restating the list.
+const HARDWARE_BUTTON_CELLS = HARDWARE_BUTTON_NAMES.map((name) =>
+  parseHardwareButtonPositionals([name]),
+);
+
+test('Android admits the hardware-button facts on phones and tablets and refuses a TV target', async () => {
+  for (const runtimeDevice of [
+    ANDROID_EMULATOR,
+    { ...ANDROID_EMULATOR, kind: 'device' as const },
+    UNKNOWN_KIND_DEVICE,
+  ]) {
+    const binding = await bindOrdinary(
+      createAndroidPlatformRuntime(androidNavigationHost()),
+      runtimeDevice,
+    );
+    // One `input keyevent` each on the same adb path `home` rides, on every kind with a device.
+    for (const operation of HARDWARE_BUTTON_CELLS) {
+      expect(binding.facts.operations[operation]).toEqual({ available: true });
+      expect(binding.operations[operation]).toBeTypeOf('function');
+    }
+  }
+
+  // A TV target has no phone volume/power/media semantics; the refusal points at `tv-remote`.
+  const tvDevice = { ...ANDROID_EMULATOR, kind: 'emulator' as const, target: 'tv' as const };
+  const tv = await bindOrdinary(createAndroidPlatformRuntime(androidNavigationHost()), tvDevice);
+  for (const operation of HARDWARE_BUTTON_CELLS) {
+    expect(tv.facts.operations[operation]).toEqual({
+      available: false,
+      reason: 'unsupported-device-kind',
+      hint: 'hardware-button is not supported on Android TV targets; use tv-remote.',
+    });
+    expect(tv.operations[operation]).toBeUndefined();
+  }
+
+  // The synthetic `simulator` row has no device behind it, and its refusal names the hardware
+  // keys rather than borrowing another command's sentence.
+  const synthetic = await bindOrdinary(createAndroidPlatformRuntime(androidNavigationHost()), {
+    ...ANDROID_EMULATOR,
+    kind: 'simulator' as const,
+  });
+  for (const operation of HARDWARE_BUTTON_CELLS) {
+    expect(synthetic.facts.operations[operation]).toEqual({
+      available: false,
+      reason: 'unsupported-device-kind',
+      hint: 'hardware-button is supported on Android emulators and physical devices.',
+    });
+    expect(synthetic.operations[operation]).toBeUndefined();
+  }
+});
+
+test('Android admits the lock-screen facts on phones and tablets and refuses a TV target', async () => {
+  const cells = ['lockScreen', 'unlockScreen', 'lockScreenStatus'] as const;
+  for (const runtimeDevice of [
+    ANDROID_EMULATOR,
+    { ...ANDROID_EMULATOR, kind: 'device' as const },
+    UNKNOWN_KIND_DEVICE,
+  ]) {
+    const binding = await bindOrdinary(
+      createAndroidPlatformRuntime(androidNavigationHost()),
+      runtimeDevice,
+    );
+    for (const operation of cells) {
+      expect(binding.facts.operations[operation]).toEqual({ available: true });
+      expect(binding.operations[operation]).toBeTypeOf('function');
+    }
+  }
+
+  const refusals = [
+    [{ ...ANDROID_EMULATOR, target: 'tv' as const }, 'unsupported-platform-leaf'],
+    [{ ...ANDROID_EMULATOR, kind: 'simulator' as const }, 'unsupported-device-kind'],
+  ] as const;
+  for (const [runtimeDevice, reason] of refusals) {
+    const binding = await bindOrdinary(
+      createAndroidPlatformRuntime(androidNavigationHost()),
+      runtimeDevice,
+    );
+    for (const operation of cells) {
+      expect(binding.facts.operations[operation]).toMatchObject({ available: false, reason });
+      expect(binding.operations[operation]).toBeUndefined();
+    }
+  }
+});
+
 test('admits Android tv-remote only for a real TV target', async () => {
   const tvDevice = { ...ANDROID_EMULATOR, kind: 'emulator' as const, target: 'tv' as const };
   const binding = await bindOrdinary(
@@ -187,6 +287,112 @@ test('admits Android tv-remote only for a real TV target', async () => {
 
   expect(binding.facts.operations.tvRemote).toEqual({ available: true });
   expect(binding.operations.tvRemote).toBeTypeOf('function');
+});
+
+test('Android refuses the action-button fact on every kind', async () => {
+  for (const runtimeDevice of [
+    ANDROID_EMULATOR,
+    { ...ANDROID_EMULATOR, kind: 'device' as const },
+    UNKNOWN_KIND_DEVICE,
+  ]) {
+    const binding = await bindOrdinary(
+      createAndroidPlatformRuntime(androidNavigationHost()),
+      runtimeDevice,
+    );
+    // No `input keyevent` reaches a Shortcut the way an iPhone Action Button press does, so this
+    // is the system-button family refusal on every kind rather than the touch gate `home` rides.
+    expect(binding.facts.operations.actionButton).toEqual({
+      available: false,
+      reason: 'unsupported-platform-leaf',
+      hint: 'Android has no key event for this system button.',
+    });
+    expect(binding.operations.actionButton).toBeUndefined();
+  }
+});
+
+test('Android admits the shake fact on emulators and refuses every other kind', async () => {
+  const emulator = await bindOrdinary(
+    createAndroidPlatformRuntime(androidNavigationHost()),
+    ANDROID_EMULATOR,
+  );
+  expect(emulator.facts.operations.shake).toEqual({ available: true });
+  expect(emulator.operations.shake).toEqual(expect.any(Function));
+
+  for (const runtimeDevice of [
+    { ...ANDROID_EMULATOR, kind: 'device' as const },
+    UNKNOWN_KIND_DEVICE,
+  ]) {
+    const binding = await bindOrdinary(
+      createAndroidPlatformRuntime(androidNavigationHost()),
+      runtimeDevice,
+    );
+    expect(binding.facts.operations.shake).toMatchObject({
+      available: false,
+      reason: 'unsupported-device-kind',
+    });
+    expect(binding.operations.shake).toBeUndefined();
+  }
+
+  const tv = await bindOrdinary(createAndroidPlatformRuntime(androidNavigationHost()), {
+    ...ANDROID_EMULATOR,
+    target: 'tv' as const,
+  });
+  expect(tv.facts.operations.shake).toMatchObject({
+    available: false,
+    reason: 'unsupported-platform-leaf',
+  });
+  expect(tv.operations.shake).toBeUndefined();
+});
+
+test('Android admits the fold fact on emulators and refuses every other kind', async () => {
+  const emulator = await bindOrdinary(
+    createAndroidPlatformRuntime(androidNavigationHost()),
+    ANDROID_EMULATOR,
+  );
+  expect(emulator.facts.operations.setFoldPose).toEqual({ available: true });
+  expect(emulator.operations.setFoldPose).toEqual(expect.any(Function));
+  for (const runtimeDevice of [
+    { ...ANDROID_EMULATOR, kind: 'device' as const },
+    { ...ANDROID_EMULATOR, kind: 'simulator' as const },
+    UNKNOWN_KIND_DEVICE,
+  ]) {
+    const binding = await bindOrdinary(
+      createAndroidPlatformRuntime(androidNavigationHost()),
+      runtimeDevice,
+    );
+    // The emulator console is the only Android posture control; a physical foldable is folded
+    // by hand, so this is the kind refusal rather than the touch gate `orientation` rides.
+    expect(binding.facts.operations.setFoldPose).toMatchObject({
+      available: false,
+      reason: 'unsupported-device-kind',
+    });
+    expect(binding.operations.setFoldPose).toBeUndefined();
+  }
+});
+
+test('Android admits the telephony fact on emulators and refuses every other kind', async () => {
+  const emulator = await bindOrdinary(
+    createAndroidPlatformRuntime(androidNavigationHost()),
+    ANDROID_EMULATOR,
+  );
+  expect(emulator.facts.operations.sendTelephonyEvent).toEqual({ available: true });
+  expect(emulator.operations.sendTelephonyEvent).toEqual(expect.any(Function));
+  for (const runtimeDevice of [
+    { ...ANDROID_EMULATOR, kind: 'device' as const },
+    { ...ANDROID_EMULATOR, kind: 'simulator' as const },
+    UNKNOWN_KIND_DEVICE,
+  ]) {
+    const binding = await bindOrdinary(
+      createAndroidPlatformRuntime(androidNavigationHost()),
+      runtimeDevice,
+    );
+    expect(binding.facts.operations.sendTelephonyEvent).toMatchObject({
+      available: false,
+      reason: 'unsupported-device-kind',
+      hint: expect.stringContaining('physical device has no console'),
+    });
+    expect(binding.operations.sendTelephonyEvent).toBeUndefined();
+  }
 });
 
 // R55 parity: the retired `clipboard` bucket was `ANDROID_ALL` (emulator/device/unknown) with no
@@ -210,9 +416,22 @@ test('admits both clipboard halves and the app switcher on every real Android ki
     // R57: the deep link opens through `am start` on the same cell.
     expect(binding.facts.operations.triggerAppEvent).toEqual({ available: true });
     expect(binding.operations.triggerAppEvent).toBeTypeOf('function');
-    // R58: settings run over adb (`appops`, `settings put`, `pm clear`, …) on that cell too.
-    expect(binding.facts.operations.setSetting).toEqual({ available: true });
+    // R58: settings run over adb (`appops`, `settings put`, `pm clear`, `cmd alarm`, `app_process`,
+    // …) on both emulators and physical devices, and so does the read leg (`settings get system
+    // font_scale`).
+    const { setSetting, readSetting } = binding.facts.operations;
+    for (const setting of ANDROID_SETTINGS) {
+      expect(runtimeSubjectFact(setSetting, setting)).toEqual({ available: true });
+    }
+    expect(runtimeSubjectFact(setSetting, 'timezone')).toEqual({ available: true });
+    expect(runtimeSubjectFact(setSetting, 'locale')).toEqual({ available: true });
+    expect(runtimeSubjectFact(setSetting, 'reset-keychain')).toMatchObject({
+      available: false,
+      reason: 'unsupported-platform-leaf',
+    });
     expect(binding.operations.setSetting).toBeTypeOf('function');
+    expect(runtimeSubjectFact(readSetting, 'text-size')).toEqual({ available: true });
+    expect(binding.operations.readSetting).toBeTypeOf('function');
     // R59: all four alert legs read the same dump and tap with the same `input tap`.
     for (const operation of ['readAlert', 'awaitAlert', 'acceptAlert', 'dismissAlert'] as const) {
       expect(binding.facts.operations[operation]).toEqual({ available: true });
@@ -237,6 +456,7 @@ test('the synthetic Android simulator cell refuses back/home/orientation/keyboar
     'back',
     'home',
     'setOrientation',
+    'unlockOrientation',
     'tvRemote',
     'keyboardStatus',
     'keyboardDismiss',
@@ -244,6 +464,9 @@ test('the synthetic Android simulator cell refuses back/home/orientation/keyboar
     'readClipboard',
     'writeClipboard',
     'appSwitcher',
+    'volumeUp',
+    'volumeDown',
+    'power',
     'triggerAppEvent',
     'setSetting',
     'readAlert',
@@ -391,7 +614,7 @@ test('carries the retired Android TV hints verbatim', async () => {
   expect(facts.operations.performMultiTouchGesturePlan).toEqual({
     available: false,
     reason: 'unsupported-platform-leaf',
-    hint: 'Android TV has no touch input — this gesture is supported on Android phones, tablets, and the iOS simulator only.',
+    hint: 'Android TV has no touch input — this gesture is supported on Android phones, tablets, iOS, and iPadOS.',
   });
   expect(facts.operations.performTargetAuthoredDrag).toMatchObject({
     available: false,
@@ -505,4 +728,33 @@ test('a host with no clipboard probe refuses rather than assuming support', asyn
   // Absence of a probe is absence of evidence, not evidence of support.
   expect(facts.operations.readClipboard.available).toBe(false);
   expect(facts.operations.writeClipboard.available).toBe(false);
+});
+
+function deviceSerial(invocation: AndroidAdbInvocation): string {
+  if (invocation.target.selector.kind !== 'serial') throw new Error('expected a serial target');
+  return invocation.target.selector.serial;
+}
+
+test('an Android capture refuses an explicit runner request at its own binding', async () => {
+  const screenshot = vi.fn(async () => ({}));
+  const resolve = vi.fn(async () => ({ screenshot }) as unknown as Interactor);
+  const binding = await bindOrdinary(
+    createAndroidPlatformRuntime({
+      ...androidRuntimeHost(),
+      localInteractors: { resolve },
+    }),
+    ANDROID_EMULATOR,
+  );
+
+  await expect(
+    binding.operations.captureScreenshot!({
+      outPath: '/tmp/runner.png',
+      options: { captureBackend: 'runner' },
+    }),
+  ).rejects.toMatchObject({
+    code: 'UNSUPPORTED_OPERATION',
+    message: expect.stringContaining('adb'),
+    details: { reason: 'screenshot-capture-backend-unsupported' },
+  });
+  expect(resolve).not.toHaveBeenCalled();
 });

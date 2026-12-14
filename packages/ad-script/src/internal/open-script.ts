@@ -1,4 +1,5 @@
-import type { SessionAction } from '@agent-device/contracts/session';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
+import type { SessionAction, SessionSurface } from '@agent-device/contracts/session';
 import {
   appendRuntimeHintFlags,
   formatScriptArg,
@@ -13,7 +14,7 @@ import {
  * (or falls back to) that accumulation. Two independent daemon/package call
  * sites needed exactly this scan and, before this move, each carried its own
  * copy: `packages/ad-replay/src/internal/inspect.ts`'s plan-digest platform
- * precedence, and `src/daemon/replay-device-selection.ts`'s
+ * precedence, and `packages/daemon/src/server/replay-device-selection.ts`'s
  * `readScriptReplaySelection` (fused into its own single pass alongside an
  * app-target scan). A `src/` root file cannot become a façade dependency
  * (R11), and a workspace package may not reach back into root `src/` either
@@ -40,19 +41,36 @@ export function appendOpenActionScriptArgs(
   parts: string[],
   action: Pick<SessionAction, 'positionals' | 'flags' | 'runtime'>,
 ): void {
-  for (const positional of action.positionals ?? []) {
+  for (const positional of action.positionals) {
     parts.push(formatScriptArg(positional));
   }
-  if (action.flags?.relaunch) {
+  if (action.flags.relaunch) {
     parts.push('--relaunch');
   }
-  if (action.flags?.testIme === true) {
+  if (action.flags.surface !== undefined) {
+    parts.push('--surface', action.flags.surface);
+  }
+  if (action.flags.testIme === true) {
     parts.push('--test-ime');
-  } else if (action.flags?.testIme === false) {
+  } else if (action.flags.testIme === false) {
     parts.push('--no-test-ime');
+  }
+  if (action.flags.snapshot === false) {
+    parts.push('--no-snapshot');
   }
   appendRuntimeHintFlags(parts, action.runtime);
 }
+
+// `open --foreground` shipped before 0.22. It must fail, not fall through as a positional app or URL.
+const REMOVED_OPEN_FOREGROUND_TOKEN = '--foreground';
+const REMOVED_OPEN_FOREGROUND_MIGRATION =
+  'open --foreground was removed in 0.22; open with an app, URL, or surface returns the interactive snapshot by default.';
+
+// Why a script `open` line cannot be replayed.
+const OPEN_SCRIPT_REFUSAL_REASONS = {
+  // The script still passes `--foreground`, which 0.22 removed.
+  foregroundRemoved: { reason: 'open_foreground_removed' },
+} as const satisfies ReasonTable<'replay'>;
 
 export function parseReplayOpenFlags(args: string[]): {
   positionals: string[];
@@ -61,7 +79,13 @@ export function parseReplayOpenFlags(args: string[]): {
 } {
   const argsWithoutRelaunch: string[] = [];
   const flags: SessionAction['flags'] = {};
-  for (const token of args) {
+  for (let index = 0; index < args.length; index += 1) {
+    const token = args[index]!;
+    if (token === '--surface') {
+      flags.surface = parseReplaySurface(args[index + 1]);
+      index += 1;
+      continue;
+    }
     if (token === '--relaunch') {
       flags.relaunch = true;
       continue;
@@ -74,6 +98,16 @@ export function parseReplayOpenFlags(args: string[]): {
       flags.testIme = false;
       continue;
     }
+    if (token === '--no-snapshot') {
+      flags.snapshot = false;
+      continue;
+    }
+    if (token === REMOVED_OPEN_FOREGROUND_TOKEN) {
+      throw new AppError('INVALID_ARGS', REMOVED_OPEN_FOREGROUND_MIGRATION, {
+        reason: OPEN_SCRIPT_REFUSAL_REASONS.foregroundRemoved.reason,
+        hint: 'Delete --foreground from the open line: open returns the interactive snapshot by default.',
+      });
+    }
     argsWithoutRelaunch.push(token);
   }
   const parsedRuntime = parseReplayRuntimeFlags(argsWithoutRelaunch);
@@ -82,6 +116,26 @@ export function parseReplayOpenFlags(args: string[]): {
     flags,
     runtime: hasReplayOpenRuntimeHints(parsedRuntime.flags) ? parsedRuntime.flags : undefined,
   };
+}
+
+const REPLAY_SURFACES: Record<SessionSurface, true> = {
+  app: true,
+  'frontmost-app': true,
+  desktop: true,
+  menubar: true,
+};
+
+function isReplaySurface(value: string): value is SessionSurface {
+  return Object.hasOwn(REPLAY_SURFACES, value);
+}
+
+function parseReplaySurface(value: string | undefined): SessionSurface {
+  const normalized = value?.trim().toLowerCase();
+  if (normalized !== undefined && isReplaySurface(normalized)) return normalized;
+  throw new AppError(
+    'INVALID_ARGS',
+    `Invalid surface: ${value}. Use ${Object.keys(REPLAY_SURFACES).join('|')}.`,
+  );
 }
 
 function hasReplayOpenRuntimeHints(

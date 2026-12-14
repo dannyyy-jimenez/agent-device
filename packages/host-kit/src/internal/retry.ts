@@ -9,10 +9,23 @@ type RetryPolicy = {
   shouldRetry?: (error: unknown, attempt: number) => boolean;
 };
 
+/** The diagnostic phase of each retry attempt and outcome. */
+export const RETRY_PHASE = 'retry';
+
+/**
+ * The read side of a deadline. Holders are typed against this rather than the class so a caller
+ * can hand one a substitute clock; {@link Deadline} is the production implementation.
+ */
+export type DeadlineClock = {
+  remainingMs(nowMs?: number): number;
+  elapsedMs(nowMs?: number): number;
+  isExpired(nowMs?: number): boolean;
+};
+
 type RetryAttemptContext = {
   attempt: number;
   maxAttempts: number;
-  deadline?: Deadline;
+  deadline?: DeadlineClock;
 };
 
 type RetryTelemetryEvent = {
@@ -27,7 +40,7 @@ type RetryTelemetryEvent = {
 };
 
 type RetryOptions = {
-  deadline?: Deadline;
+  deadline?: DeadlineClock;
   phase?: string;
   signal?: AbortSignal;
   classifyReason?: (error: unknown) => string | undefined;
@@ -51,7 +64,7 @@ const defaultOptions: Pick<RetryPolicy, 'maxAttempts' | 'baseDelayMs' | 'maxDela
   jitter: 0.2,
 };
 
-export class Deadline {
+export class Deadline implements DeadlineClock {
   private readonly startedAtMs: number;
   private readonly expiresAtMs: number;
 
@@ -180,6 +193,32 @@ export async function retryWithPolicy<T>(
   throw new AppError('COMMAND_FAILED', 'retry failed');
 }
 
+/**
+ * Samples `probe` until `settled` accepts a value or `deadline` expires, and returns the last value
+ * either way so the caller owns its failure. The first sample is always taken, and the last sleep is
+ * clamped to the deadline, so a final sample lands at the deadline rather than an interval past it.
+ * An aborted `signal` throws the request-canceled error before the next sample.
+ */
+export async function pollUntilSettled<T>(params: {
+  probe: () => Promise<T>;
+  settled: (value: T, previous: T | undefined) => boolean;
+  deadline: DeadlineClock;
+  intervalMs: number;
+  signal?: AbortSignal;
+}): Promise<Readonly<{ settled: boolean; value: T }>> {
+  const { probe, settled, deadline, intervalMs, signal } = params;
+  let previous: T | undefined;
+  for (;;) {
+    if (signal?.aborted) throw createRequestCanceledError();
+    const value = await probe();
+    if (settled(value, previous)) return { settled: true, value };
+    const remainingMs = deadline.remainingMs();
+    if (remainingMs <= 0) return { settled: false, value };
+    previous = value;
+    await sleep(Math.min(intervalMs, remainingMs), signal);
+  }
+}
+
 function waitForRetryDelay(
   ms: number,
   signal: AbortSignal | undefined,
@@ -214,7 +253,7 @@ function computeDelay(base: number, max: number, jitter: number, attempt: number
   return Math.max(0, exp + (Math.random() * 2 - 1) * jitterAmount);
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted) {
       resolve();
@@ -245,9 +284,72 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 function publishRetryEvent(event: RetryTelemetryEvent): void {
   emitDiagnostic({
     level: event.event === 'attempt_failed' || event.event === 'exhausted' ? 'warn' : 'debug',
-    phase: 'retry',
+    phase: RETRY_PHASE,
     data: {
       ...event,
     },
   });
+}
+
+/**
+ * How long a scope may run, and what its expiry reports. `armedMs` is the budget the scope was
+ * given, so a typed timeout states the value its owner armed (ADR 0010).
+ */
+export type Limit = {
+  maxMs: number;
+  expired: (armedMs: number) => Error;
+};
+
+/**
+ * One bounded piece of work: the signal that wakes it at its cutoff, and the only place its result
+ * may be published (#4789).
+ */
+export type Scope = {
+  /** Seals publication and stops the timer. */
+  close(): void;
+  /** Publishes `publish`'s result, or aborts and throws when the scope has already ended. */
+  commit<T>(publish: () => T): T;
+  /** The signal to hand the work. Reading it arms the timer that wakes blocked work. */
+  readonly signal: AbortSignal;
+};
+
+/**
+ * Opens a scope under `limit`, inheriting cancellation from `inherited`. `commit` decides
+ * publication on the clock, so a result that reaches its caller after the cutoff is refused even
+ * when no timer callback has run. `now` must be a monotonic elapsed-time clock.
+ */
+export function openScope(
+  inherited: AbortSignal | undefined,
+  limit: Limit,
+  now: () => number = () => performance.now(),
+): Scope {
+  const deadline = Deadline.fromTimeoutMs(limit.maxMs, now());
+  const controller = new AbortController();
+  const signal = inherited ? AbortSignal.any([inherited, controller.signal]) : controller.signal;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+  // The one expiry operation, reached from the timer and from `commit`.
+  const expire = (): void => {
+    if (!controller.signal.aborted) controller.abort(limit.expired(limit.maxMs));
+  };
+  return {
+    close: () => {
+      closed = true;
+      clearTimeout(timer);
+    },
+    commit: (publish) => {
+      if (closed) throw new Error('Request scope is closed');
+      // An inherited cancellation stays the reason: the clock is read only while nothing aborted.
+      if (!signal.aborted && deadline.isExpired(now())) expire();
+      signal.throwIfAborted();
+      return publish();
+    },
+    get signal() {
+      if (timer === undefined && !closed && !signal.aborted) {
+        timer = setTimeout(expire, deadline.remainingMs(now()));
+        timer.unref();
+      }
+      return signal;
+    },
+  };
 }

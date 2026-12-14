@@ -7,10 +7,11 @@ import type { DeviceInfo } from '@agent-device/kernel/device';
 import { createAndroidInteractor } from './android.ts';
 import {
   fillAndroid,
+  openAndroidApp,
   scrollAndroid,
   snapshotAndroid,
 } from '@agent-device/platform-android/mechanics';
-import { makeAndroidSnapshotCapture } from '../../__tests__/test-utils/android-snapshot-capture.ts';
+import { makeAndroidSnapshotCapture } from '@agent-device/platform-android/snapshot-capture-fixtures';
 
 vi.mock('@agent-device/platform-android/mechanics', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@agent-device/platform-android/mechanics')>();
@@ -19,6 +20,7 @@ vi.mock('@agent-device/platform-android/mechanics', async (importOriginal) => {
     snapshotAndroid: vi.fn(),
     scrollAndroid: vi.fn(),
     fillAndroid: vi.fn(),
+    openAndroidApp: vi.fn(),
     typeAndroid: vi.fn(),
   };
 });
@@ -26,6 +28,7 @@ vi.mock('@agent-device/platform-android/mechanics', async (importOriginal) => {
 const snapshotAndroidMock = vi.mocked(snapshotAndroid);
 const fillAndroidMock = vi.mocked(fillAndroid);
 const scrollAndroidMock = vi.mocked(scrollAndroid);
+const openAndroidAppMock = vi.mocked(openAndroidApp);
 const device: DeviceInfo = {
   platform: 'android',
   id: 'emulator-5554',
@@ -38,12 +41,27 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+test('maps the unchanged-observation fact to short idle and defaults other captures to full idle', async () => {
+  const nodes = [{ index: 0, identifier: 'target', rect: { x: 0, y: 0, width: 20, height: 20 } }];
+  snapshotAndroidMock.mockResolvedValue(makeAndroidSnapshotCapture(nodes));
+  for (const scenario of [
+    { options: {}, expected: 'full' },
+    { options: { captureBasis: 'unchanged-since-observation' }, expected: 'short' },
+  ] as const) {
+    const result = await createAndroidInteractor(device).snapshot(scenario.options);
+    expect(snapshotAndroidMock.mock.lastCall?.[1]?.idleWait).toBe(scenario.expected);
+    if ('stage' in result) throw new Error('Android snapshot must be presented');
+    expect(result.nodes).toEqual(nodes);
+  }
+});
+
 test('preserves Android clickability evidence through the interactor snapshot adapter', async () => {
   const nodes = [{ index: 0, identifier: 'target', rect: { x: 0, y: 0, width: 20, height: 20 } }];
   const evidence = {
     kind: 'exact' as const,
     provider: 'android-helper' as const,
     clickableByNodeIndex: new Map<number, boolean | undefined>([[0, true]]),
+    longClickableByNodeIndex: new Map<number, boolean | undefined>([[0, undefined]]),
   };
   const occlusionContext = {
     nodes,
@@ -72,9 +90,15 @@ test('an app-backed session keeps the helper warm across fill and scroll', async
   await interactor.fill(10, 20, 'chips');
   await interactor.scroll('down', { amount: 1 });
 
-  expect(fillAndroidMock).toHaveBeenCalledWith(device, 10, 20, 'chips', undefined, {
-    helperSessionScope: 'daemon-session',
-  });
+  expect(fillAndroidMock).toHaveBeenCalledWith(
+    device,
+    10,
+    20,
+    'chips',
+    undefined,
+    { helperSessionScope: 'daemon-session' },
+    undefined,
+  );
   expect(scrollAndroidMock).toHaveBeenCalledWith(device, 'down', {
     amount: 1,
     helperSessionScope: 'daemon-session',
@@ -87,10 +111,59 @@ test('a device-only session releases the helper after fill and scroll', async ()
   await interactor.fill(10, 20, 'chips');
   await interactor.scroll('down');
 
-  expect(fillAndroidMock).toHaveBeenCalledWith(device, 10, 20, 'chips', undefined, {
-    helperSessionScope: 'command',
-  });
+  expect(fillAndroidMock).toHaveBeenCalledWith(
+    device,
+    10,
+    20,
+    'chips',
+    undefined,
+    { helperSessionScope: 'command' },
+    undefined,
+  );
   expect(scrollAndroidMock).toHaveBeenCalledWith(device, 'down', {
     helperSessionScope: 'command',
   });
+});
+
+test('alert reads ride the session-scope helper, not a per-probe cold start', async () => {
+  // The executed Android smoke failure: an alert probe without the session scope cold-started
+  // the snapshot helper inside the window that bounds the probe, so the post-press confirm read
+  // was aborted before the device answered. Alert captures scope like every other read.
+  snapshotAndroidMock.mockResolvedValue(makeAndroidSnapshotCapture([]));
+  const interactor = createAndroidInteractor(device, undefined, {
+    appBundleId: 'com.example.app',
+  });
+
+  if (!interactor.readAlert) throw new Error('Android interactor must expose readAlert');
+  await interactor.readAlert();
+
+  const options = snapshotAndroidMock.mock.lastCall?.[1];
+  expect(options?.helperSessionScope).toBe('daemon-session');
+});
+
+test('a transient snapshot reaches the Android capture with its settle deadline', async () => {
+  snapshotAndroidMock.mockResolvedValue(makeAndroidSnapshotCapture([]));
+
+  await createAndroidInteractor(device).snapshot({
+    appBundleId: 'com.example.app',
+    transient: { settleBy: 1_000 },
+  });
+
+  expect(snapshotAndroidMock).toHaveBeenCalledWith(
+    device,
+    expect.objectContaining({
+      appBundleId: 'com.example.app',
+      transient: { settleBy: 1_000 },
+    }),
+  );
+});
+
+test('a relaunching open asks the Android launch to terminate the running app', async () => {
+  await createAndroidInteractor(device).open('settings', { terminateRunningApp: true });
+
+  expect(openAndroidAppMock).toHaveBeenCalledWith(
+    device,
+    'settings',
+    expect.objectContaining({ terminateRunningApp: true }),
+  );
 });

@@ -1,3 +1,4 @@
+import { androidFieldValue as fieldValue } from '@agent-device/contracts/snapshot';
 import {
   type AndroidSystemChromeProvenance,
   isAndroidSystemChromeWindowResourceId,
@@ -6,8 +7,10 @@ import type { Rect } from '@agent-device/kernel/snapshot';
 import { parseBounds } from '@agent-device/kernel/bounds';
 import { decodeXmlCharacterReferences } from '@agent-device/xml';
 import {
+  attachAndroidScreenReaderFacts,
   attachAndroidSiblingOrder,
   type AndroidNode,
+  type AndroidScreenReaderFacts,
   type AndroidUiHierarchy,
 } from './ui-hierarchy-node.ts';
 
@@ -22,6 +25,7 @@ export type {
 /** Parsed node metadata plus status/navigation subtree provenance when present. */
 export type AndroidUiNodeMetadata = {
   text: string | null;
+  textClipped?: boolean;
   desc: string | null;
   resourceId: string | null;
   packageName: string | null;
@@ -29,11 +33,19 @@ export type AndroidUiNodeMetadata = {
   bounds: string | null;
   rect?: Rect;
   clickable?: boolean;
+  longClickable?: boolean;
   enabled?: boolean;
   visibleToUser?: boolean;
   drawingOrder?: number;
   focusable?: boolean;
   focused?: boolean;
+  selected?: boolean;
+  /** Helper-only: the accessibility heading flag an app set on the node (API 28 or later). */
+  heading?: boolean;
+  /** Helper-only: the localized role description an app set beside the class, verbatim. */
+  roleDescription?: string;
+  /** Helper-only, present on a checkable control: the checked state of a switch, checkbox, or radio. */
+  checked?: boolean;
   password?: boolean;
   editable?: boolean;
   selectionStart?: number;
@@ -43,6 +55,8 @@ export type AndroidUiNodeMetadata = {
    * `getText()` returns the hint on modern Android). Absent in raw uiautomator dumps.
    */
   hintShowing?: boolean;
+  /** Helper-only: the field's hint text (API 26 or later), whether or not it is showing. */
+  hint?: string;
   scrollable?: boolean;
   canScrollForward?: boolean;
   canScrollBackward?: boolean;
@@ -52,6 +66,9 @@ export type AndroidUiNodeMetadata = {
   windowActive?: boolean;
   windowFocused?: boolean;
   windowRect?: Rect;
+  windowRegionRect?: boolean;
+  /** Helper-only inputs of the TalkBack order estimate. */
+  screenReader?: AndroidScreenReaderFacts;
 } & AndroidSystemChromeProvenance;
 
 /**
@@ -131,6 +148,15 @@ function readNodeAttributes(node: string): Omit<AndroidUiNodeMetadata, 'rect'> {
     const value = parseBounds(getAttr(name));
     return value === undefined ? {} : ({ [key]: value } as Pick<AndroidUiNodeMetadata, Key>);
   };
+  const optionalStringAttr = <Key extends keyof AndroidUiNodeMetadata>(
+    key: Key,
+    name: string,
+  ): Partial<Pick<AndroidUiNodeMetadata, Key>> => {
+    const value = getAttr(name);
+    return value === null || value === ''
+      ? {}
+      : ({ [key]: value } as Pick<AndroidUiNodeMetadata, Key>);
+  };
   const optionalBoolAttr = <Key extends keyof AndroidUiNodeMetadata>(
     key: Key,
     name: string,
@@ -140,12 +166,14 @@ function readNodeAttributes(node: string): Omit<AndroidUiNodeMetadata, 'rect'> {
   };
   return {
     text: getAttr('text'),
+    ...optionalBoolAttr('textClipped', 'text-clipped'),
     desc: getAttr('content-desc'),
     resourceId: getAttr('resource-id'),
     packageName: getAttr('package'),
     className: getAttr('class'),
     bounds: getAttr('bounds'),
     clickable: boolAttr('clickable'),
+    ...optionalBoolAttr('longClickable', 'long-clickable'),
     enabled: boolAttr('enabled'),
     focusable: boolAttr('focusable'),
     focused: boolAttr('focused'),
@@ -154,7 +182,12 @@ function readNodeAttributes(node: string): Omit<AndroidUiNodeMetadata, 'rect'> {
     ...optionalNumberAttr('selectionStart', 'selection-start'),
     ...optionalNumberAttr('selectionEnd', 'selection-end'),
     ...optionalBoolAttr('hintShowing', 'hint-showing'),
+    ...optionalStringAttr('hint', 'hint'),
     ...optionalBoolAttr('visibleToUser', 'visible-to-user'),
+    ...optionalBoolAttr('selected', 'selected'),
+    ...optionalBoolAttr('heading', 'heading'),
+    ...optionalStringAttr('roleDescription', 'role-description'),
+    ...optionalBoolAttr('checked', 'checked'),
     ...optionalNumberAttr('drawingOrder', 'drawing-order'),
     ...optionalBoolAttr('scrollable', 'scrollable'),
     ...optionalBoolAttr('canScrollForward', 'can-scroll-forward'),
@@ -165,6 +198,22 @@ function readNodeAttributes(node: string): Omit<AndroidUiNodeMetadata, 'rect'> {
     ...optionalBoolAttr('windowActive', 'window-active'),
     ...optionalBoolAttr('windowFocused', 'window-focused'),
     ...optionalRectAttr('windowRect', 'window-bounds'),
+    ...optionalBoolAttr('windowRegionRect', 'window-region-rect'),
+    ...(numberAttr('ax-id') === undefined
+      ? {}
+      : {
+          screenReader: {
+            axId: numberAttr('ax-id')!,
+            traversalBefore: numberAttr('traversal-before'),
+            traversalAfter: numberAttr('traversal-after'),
+            screenReaderFocusable: boolAttr('screen-reader-focusable') === true,
+            important: boolAttr('important'),
+            focusAction: boolAttr('focus-action') === true,
+            stateDescription: Boolean(getAttr('state-description')),
+            collection: boolAttr('collection') === true,
+            range: boolAttr('range') === true,
+          },
+        }),
   };
 }
 
@@ -257,6 +306,7 @@ export function parseUiHierarchyTree(xml: string): AndroidUiHierarchy {
     type: null,
     label: null,
     value: null,
+    passiveFacts: {},
     identifier: null,
     packageName: null,
     clickable: false,
@@ -296,21 +346,36 @@ function normalizeAndroidUiHierarchyNode(
   depth: number,
   parent: AndroidNode,
 ): AndroidUiHierarchy {
-  return attachAndroidSiblingOrder(
+  const label = attrs.text || attrs.desc;
+  const node = attachAndroidSiblingOrder(
     {
       type: attrs.className,
-      label: attrs.text || attrs.desc,
-      value: attrs.text,
+      label,
+      value: androidFieldValue(attrs),
+      passiveFacts: {
+        contentDescription: attrs.desc && attrs.desc !== label ? attrs.desc : undefined,
+        text: label && !attrs.text ? '' : undefined,
+        textClipped: attrs.textClipped,
+        enabled: attrs.enabled,
+        selected: attrs.selected,
+        heading: attrs.heading,
+        roleDescription: attrs.roleDescription,
+        checked: attrs.checked,
+        editable: attrs.editable,
+        password: attrs.password,
+        hintShowing: attrs.hintShowing,
+        placeholder: attrs.hint,
+        selectionStart: attrs.selectionStart,
+        selectionEnd: attrs.selectionEnd,
+        clickable: attrs.clickable === true,
+        focusable: attrs.focusable === true,
+        longClickable: attrs.longClickable,
+        scrollable: attrs.scrollable === true,
+      },
       identifier: attrs.resourceId,
       packageName: attrs.packageName,
       rect: attrs.rect,
-      enabled: attrs.enabled,
       focused: attrs.focused,
-      editable: attrs.editable,
-      password: attrs.password,
-      hintShowing: attrs.hintShowing,
-      selectionStart: attrs.selectionStart,
-      selectionEnd: attrs.selectionEnd,
       visibleToUser: attrs.visibleToUser,
       clickable: attrs.clickable === true,
       focusable: attrs.focusable === true,
@@ -323,10 +388,24 @@ function normalizeAndroidUiHierarchyNode(
       windowActive: attrs.windowActive,
       windowFocused: attrs.windowFocused,
       windowRect: attrs.windowRect,
+      windowRegionRect: attrs.windowRegionRect,
       depth,
       parentIndex: undefined,
       children: [],
     },
     attrs.drawingOrder === undefined ? undefined : { parent, order: attrs.drawingOrder },
+  );
+  return attachAndroidScreenReaderFacts(node, attrs.screenReader);
+}
+
+function androidFieldValue(attrs: AndroidUiNodeMetadata): string | null {
+  return (
+    fieldValue({
+      type: attrs.className,
+      text: attrs.text,
+      editable: attrs.editable,
+      password: attrs.password,
+      hintShowing: attrs.hintShowing,
+    }) ?? null
   );
 }

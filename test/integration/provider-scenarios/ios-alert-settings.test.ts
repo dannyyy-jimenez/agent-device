@@ -9,10 +9,12 @@ import {
   type RuntimeFacts,
 } from '@agent-device/contracts/platform-runtime';
 import type { PlatformRuntimeOperations } from '@agent-device/contracts/platform-runtime-operations';
-import { unavailableDeploymentSnapshotAndShutdownOperationFacts } from '../../../src/__tests__/test-utils/runtime-operation-facts.ts';
+import {
+  createTestAppLogLiveHandle,
+  unavailableDeploymentSnapshotAndShutdownOperationFacts,
+} from '@agent-device/test-kit';
 import { createAppLogStartResult, createDurableResourceEnvelope } from '@agent-device/capture-kit';
 import type { DeviceInfo } from '@agent-device/kernel/device';
-import { createTestAppLogLiveHandle } from '../../../src/__tests__/test-utils/app-log-live-handle.ts';
 import { applePlugin } from '@agent-device/platform-apple';
 import type { AlertRuntimeInput } from '@agent-device/contracts/alert-runtime';
 import { assertFlatToolCall } from './assertions.ts';
@@ -78,20 +80,12 @@ test('Provider-backed integration iOS Settings permission and alert flow uses pr
       if (listDevices) {
         return listDevices;
       }
-      if (args.join(' ') === 'privacy help') {
-        return {
-          stdout: [
-            'service',
-            '  camera - Camera',
-            '  microphone - Microphone',
-            'bundle identifier',
-          ].join('\n'),
-          stderr: '',
-          exitCode: 0,
-        };
-      }
       if (args.join(' ') === 'help') {
         return { stdout: 'simctl help\n', stderr: '', exitCode: 0 };
+      }
+      if (args.join(' ') === 'listapps sim-1') {
+        const installed = { 'com.apple.Preferences': { CFBundleDisplayName: 'Settings' } };
+        return { stdout: JSON.stringify(installed), stderr: '', exitCode: 0 };
       }
       return { stdout: '', stderr: '', exitCode: 0 };
     },
@@ -211,7 +205,29 @@ function createRecordingPlatformRuntimeGateway(params: {
         throw new TypeError('The iOS provider scenario requires an explicit Apple leaf');
       }
       const appleOs = device.appleOs;
-      const interactor = await applePlugin.createInteractor(device, {});
+      const interactor = await applePlugin.createInteractor(
+        device,
+        {},
+        { env: process.env, cwd: process.cwd() },
+      );
+      // Each alert leg resolves its interactor per call from the input's execution metadata,
+      // exactly like the production alert binding. The request-scoped runner provider is keyed by
+      // the request id that metadata carries, so a bind-time interactor with an empty runner
+      // context would miss the scripted provider and fall through to the local XCTest runner.
+      const runAlertLeg = async (
+        leg: 'readAlert' | 'awaitAlert' | 'acceptAlert' | 'dismissAlert',
+        input: AlertRuntimeInput,
+      ): Promise<Record<string, unknown>> => {
+        const alertInteractor = await applePlugin.createInteractor(
+          device,
+          {
+            ...input.execution,
+            appBundleId: input.appBundleId,
+          },
+          { env: process.env, cwd: process.cwd() },
+        );
+        return await alertInteractor[leg]!(alertOptions(input));
+      };
       return {
         device,
         owner,
@@ -296,10 +312,10 @@ function createRecordingPlatformRuntimeGateway(params: {
           // R59 does the same for `alert`: the scenario's gateway states and serves the four
           // legs, reusing the Apple family's own module so the runner transcript this scenario
           // scripts — including its retry and poll windows — is what actually runs.
-          readAlert: async (input) => await interactor.readAlert(alertOptions(input)),
-          awaitAlert: async (input) => await interactor.awaitAlert(alertOptions(input)),
-          acceptAlert: async (input) => await interactor.acceptAlert(alertOptions(input)),
-          dismissAlert: async (input) => await interactor.dismissAlert(alertOptions(input)),
+          readAlert: async (input) => await runAlertLeg('readAlert', input),
+          awaitAlert: async (input) => await runAlertLeg('awaitAlert', input),
+          acceptAlert: async (input) => await runAlertLeg('acceptAlert', input),
+          dismissAlert: async (input) => await runAlertLeg('dismissAlert', input),
           appLogReattach: async () => ({ status: 'missing' }),
           appLogCleanup: async () => ({ status: 'already-missing' }),
           resolveOpenTarget: async (input) => ({

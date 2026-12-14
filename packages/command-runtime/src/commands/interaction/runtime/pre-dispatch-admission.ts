@@ -1,0 +1,373 @@
+/**
+ * Pre-dispatch admission (ADR 0039) for runtime-resolved press and click: the one step between
+ * resolution and the backend call. The static resolution guards have already judged the target.
+ * Admission runs the motion check and owns every wait it asks for, under one request budget. The
+ * budget is checked last, so no awaited work lies between admission and the send.
+ *
+ * A raw point has no resolved element to re-observe. A replay step's identity guard (ADR 0012
+ * step 4) and a mutating `find`'s carried node (#1654) own what they resolved, and a second look
+ * would replace their evidence with another observation, so those targets bypass admission.
+ *
+ * Once the target is at rest, a backend with a live hit test reads what receives a touch at the tap
+ * point (`refuseUnreachedTarget` below). Another receiver refuses here, since the tap would land on
+ * it, and so does a read that cannot tell.
+ */
+import type {
+  InteractionRequestTarget,
+  ResolvedInteractionTarget,
+} from '@agent-device/contracts/interaction';
+import type { AgentDeviceRuntime, CommandContext } from '@agent-device/contracts/runtime-contract';
+import type { TouchReceiverElement } from '@agent-device/contracts/selector-observation-runtime';
+import {
+  buildSnapshotNodeMap,
+  findNearestScrollableAncestor,
+} from '@agent-device/contracts/snapshot';
+import { intersectRects, isPositiveFiniteRect } from '@agent-device/kernel/rect';
+import {
+  SNAPSHOT_COVERING_LABEL_MAX_LENGTH,
+  type SnapshotCoveringNode,
+} from '@agent-device/kernel/snapshot';
+import {
+  AppError,
+  createRequestCanceledError,
+  createRequestDeadlineError,
+  discloseDispatch,
+} from '@agent-device/kernel/errors';
+import { observeUntil, type ObservationClock } from '@agent-device/capture-kit/observe-until';
+import { now, sleep, toBackendContext } from '../../runtime-common.ts';
+import { INTERACTION_ERROR_REASONS } from '@agent-device/selectors/interaction-error';
+import { isNestedTouchControl } from '@agent-device/selectors/interaction-targeting';
+import {
+  judgeMotionLook,
+  motionRefusal,
+  MOVING_TARGET_GATE_SAMPLE_GAP_MS,
+  reObserveTarget,
+  screenMotion,
+  type MotionWait,
+  type MovingTargetObservation,
+} from './moving-target-gate.ts';
+import type { ResolveInteractionTargetParams } from './interaction-resolution-request.ts';
+import { buildCoveredInteractionError } from './target-visibility-stages.ts';
+
+/**
+ * `allowNonHittableCoordinateFallback` is the Maestro replay policy: replay taps resolved bounds even
+ * when the platform says the element is not hittable, so it keeps the touch receiver read out.
+ */
+type AdmissionOptions = CommandContext & {
+  target: InteractionRequestTarget;
+  allowNonHittableCoordinateFallback?: boolean;
+};
+
+export async function admitResolvedTarget(
+  runtime: AgentDeviceRuntime,
+  options: AdmissionOptions,
+  params: ResolveInteractionTargetParams,
+  resolved: ResolvedInteractionTarget,
+): Promise<ResolvedInteractionTarget> {
+  if (resolved.kind === 'point') return resolved;
+  const node = resolved.node;
+  if (!node?.rect) return resolved;
+  if (params.expectedResolvedTarget || params.preresolvedTarget) return resolved;
+  const budget = requestBudget(runtime, options);
+  const screening = await budget.read(() => screenMotion(runtime, options, resolved));
+  const admitted =
+    screening.kind === 'pass'
+      ? resolved
+      : await awaitRest(runtime, options, params, resolved, screening.wait, budget);
+  await refuseUnreachedTarget(runtime, options, params.action, admitted, budget.read);
+  assertWithinBudget(budget);
+  return admitted;
+}
+
+/**
+ * The one hard bound of every admission wait: the request's cancellation signal and its deadline,
+ * stated in the runtime clock the checks read.
+ */
+type AdmissionBudget = Readonly<{
+  signal: AbortSignal | undefined;
+  deadlineMs: number;
+  clock: ObservationClock;
+  /**
+   * Runs one awaited read with the budget checked before and after it. With `until: 'deadline'`,
+   * the read receives a signal that also aborts at the request deadline, so a read in flight ends
+   * there and refuses.
+   */
+  read<T>(read: (signal: AbortSignal | undefined) => Promise<T>, until?: 'deadline'): Promise<T>;
+  /** The refusal of a wait the remaining request time cannot cover, before any send. */
+  deadlineRefusal(): AppError;
+}>;
+
+function requestBudget(runtime: AgentDeviceRuntime, options: CommandContext): AdmissionBudget {
+  const signal = options.signal ?? runtime.signal;
+  // The first read that runs until the deadline arms its timer. The timer arms only within its
+  // 32-bit range; a later, infinite or absent deadline is still held by the clock checks.
+  let deadlineSignals:
+    | Readonly<{ read: AbortSignal | undefined; deadline: AbortSignal | undefined }>
+    | undefined;
+  const armDeadline = () => {
+    const remainingMs = Math.max(0, Math.ceil((options.deadlineAtMs ?? Infinity) - Date.now()));
+    const deadline = remainingMs <= 2 ** 31 - 1 ? AbortSignal.timeout(remainingMs) : undefined;
+    const read = signal && deadline ? AbortSignal.any([signal, deadline]) : (signal ?? deadline);
+    return { read, deadline };
+  };
+  const budget: AdmissionBudget = {
+    signal,
+    deadlineMs: now(runtime) + ((options.deadlineAtMs ?? Infinity) - Date.now()),
+    clock: {
+      now: () => now(runtime),
+      sleep: async (ms) => {
+        assertWithinBudget(budget);
+        await sleep(runtime, ms, signal);
+      },
+    },
+    read: async (read, until) => {
+      assertWithinBudget(budget);
+      const { read: readSignal, deadline } = until
+        ? (deadlineSignals ??= armDeadline())
+        : { read: signal, deadline: undefined };
+      let value;
+      try {
+        value = await read(readSignal);
+      } catch (error) {
+        if (readSignal?.aborted) assertWithinBudget(budget, deadline?.aborted || undefined);
+        throw error;
+      }
+      assertWithinBudget(budget, deadline?.aborted || undefined);
+      return value;
+    },
+    deadlineRefusal: () => {
+      const remainingMs = Math.max(0, Math.round(budget.deadlineMs - budget.clock.now()));
+      return discloseDispatch(
+        createRequestDeadlineError({
+          ...(options.requestId ? { requestId: options.requestId } : {}),
+          remainingMs,
+          hint: `The request had ${remainingMs} ms left when pre-dispatch admission stopped, so nothing was dispatched. Retry once the UI is idle, or allow the request more time.`,
+        }),
+        'no',
+      );
+    },
+  };
+  return budget;
+}
+
+/**
+ * Refuses before any send once the request is canceled, or once its deadline passed or the
+ * remaining time cannot cover the wait (`deadlineReached`).
+ */
+function assertWithinBudget(
+  budget: AdmissionBudget,
+  deadlineReached = budget.clock.now() >= budget.deadlineMs,
+): void {
+  const { signal } = budget;
+  if (signal?.aborted) {
+    const details = signal.reason instanceof AppError ? signal.reason.details : undefined;
+    throw discloseDispatch(createRequestCanceledError(details, signal.reason), 'no');
+  }
+  if (deadlineReached) throw budget.deadlineRefusal();
+}
+
+/**
+ * Looks at the target until the motion check passes or refuses. The transition window was anchored
+ * by the screening; every look taken before it gives up earns a full sample gap to the next one.
+ * The request deadline ends the loop whatever the window or minimum looks ask.
+ */
+async function awaitRest(
+  runtime: AgentDeviceRuntime,
+  options: CommandContext & { target: InteractionRequestTarget },
+  params: ResolveInteractionTargetParams,
+  resolved: Exclude<ResolvedInteractionTarget, { kind: 'point' }>,
+  wait: MotionWait,
+  budget: AdmissionBudget,
+): Promise<ResolvedInteractionTarget> {
+  const startedAtMs = budget.clock.now();
+  assertWithinBudget(budget, wait.firstLookAtMs >= budget.deadlineMs);
+  if (wait.firstLookAtMs > startedAtMs) await budget.clock.sleep(wait.firstLookAtMs - startedAtMs);
+  const loopStartedAtMs = budget.clock.now();
+  let restingSinceMs = loopStartedAtMs;
+  const observed = await observeUntil<
+    MovingTargetObservation,
+    Exclude<ReturnType<typeof judgeMotionLook>, { kind: 'wait' }>
+  >({
+    initial: wait.initial,
+    capture: () =>
+      budget.read(
+        (signal) => reObserveTarget(runtime, { ...options, signal }, params, wait.initial),
+        'deadline',
+      ),
+    verdict: (look, previous) => {
+      const verdict = judgeMotionLook(look, previous, restingSinceMs, wait.policy);
+      if (verdict.kind !== 'wait') return { kind: 'done', result: verdict };
+      restingSinceMs = verdict.restingSinceMs;
+      if (look.observedAtMs >= wait.giveUpAtMs) return { kind: 'continue' };
+      return {
+        kind: 'continue',
+        budgetMs: look.observedAtMs - loopStartedAtMs + MOVING_TARGET_GATE_SAMPLE_GAP_MS,
+      };
+    },
+    schedule: {
+      intervalMs: MOVING_TARGET_GATE_SAMPLE_GAP_MS,
+      budgetMs: wait.giveUpAtMs - loopStartedAtMs,
+      minPolls: wait.policy.minLooks,
+    },
+    clock: budget.clock,
+    deadlineMs: budget.deadlineMs,
+  });
+  const waitedMs = budget.clock.now() - startedAtMs;
+  switch (observed.kind) {
+    case 'failed':
+      throw observed.error;
+    case 'deadline':
+      assertWithinBudget(budget);
+      throw budget.deadlineRefusal();
+    case 'expired':
+      throw motionRefusal(
+        resolved,
+        observed.last?.measured ? observed.last.rect : undefined,
+        waitedMs,
+      );
+    case 'done':
+      if (observed.result.kind === 'pass') return observed.result.admitted;
+      throw motionRefusal(resolved, undefined, waitedMs);
+  }
+}
+
+type ResolvedElementTarget = Exclude<ResolvedInteractionTarget, { kind: 'point' }>;
+
+/**
+ * Refuses before any dispatch unless the touch at the admitted point reaches the target. A nested
+ * control, the shape of a swipe action beside its row, refuses as not hittable, since revealing
+ * it is the recovery. `read` carries the admission budget.
+ */
+async function refuseUnreachedTarget(
+  runtime: AgentDeviceRuntime,
+  options: AdmissionOptions,
+  action: ResolveInteractionTargetParams['action'],
+  resolved: ResolvedInteractionTarget,
+  read: <T>(
+    read: (signal: AbortSignal | undefined) => Promise<T>,
+    until?: 'deadline',
+  ) => Promise<T>,
+): Promise<void> {
+  const probe = runtime.backend.probeTouchReceiver;
+  if (options.allowNonHittableCoordinateFallback === true || !probe) return;
+  if (resolved.kind === 'point') return;
+  const { node, point } = resolved;
+  const rect = node?.rect;
+  if (!node || !rect || !point) return;
+  const verdict = await read(
+    (signal) =>
+      probe.call(runtime.backend, toBackendContext(runtime, { ...options, signal }), {
+        node: { ...node, rect },
+        point,
+      }),
+    'deadline',
+  );
+  switch (verdict.kind) {
+    case 'target':
+    case 'inapplicable':
+      return;
+    case 'other': {
+      const nodes = resolved.preAction?.nodes;
+      if (!nodes || !isNestedTouchControl(nodes, node)) {
+        throw coveredRefusal(resolved, node, action, verdict.receiver);
+      }
+      throw targetRefusal(
+        resolved,
+        node,
+        INTERACTION_ERROR_REASONS.targetNotHittable.reason,
+        'is not hittable: a tap would land on another element.',
+        'Reveal the control (for example swipe its row), then take a fresh snapshot -i.',
+      );
+    }
+    case 'unknown': {
+      const recovery = unnamedTargetAtScrollEdge(resolved)
+        ? 'If the target is clipped, scroll it fully into view, then take a fresh snapshot -i and retry.'
+        : 'Take a fresh snapshot -i and retry.';
+      throw targetRefusal(
+        resolved,
+        node,
+        INTERACTION_ERROR_REASONS.targetReceiverUnconfirmed.reason,
+        'could not be confirmed as the element a tap would reach.',
+        `${recovery} If it refuses again, inspect with screenshot. A coordinate press skips this check, so use one only at a point the screenshot shows uncovered.`,
+      );
+    }
+  }
+}
+
+function unnamedTargetAtScrollEdge(resolved: ResolvedElementTarget): boolean {
+  const { node, preAction } = resolved;
+  if (!node || node.label?.trim() || node.identifier?.trim() || !preAction) return false;
+  const rect = node.rect;
+  if (!isPositiveFiniteRect(rect)) return false;
+  const viewport = findNearestScrollableAncestor(node, buildSnapshotNodeMap(preAction.nodes))?.rect;
+  if (!isPositiveFiniteRect(viewport) || !intersectRects(rect, viewport)) return false;
+  return (
+    touchesScrollEdge(rect.x, rect.width, viewport.x, viewport.width) ||
+    touchesScrollEdge(rect.y, rect.height, viewport.y, viewport.height)
+  );
+}
+
+function touchesScrollEdge(
+  start: number,
+  size: number,
+  viewportStart: number,
+  viewportSize: number,
+): boolean {
+  return (
+    size < viewportSize &&
+    (Math.round(start) === Math.round(viewportStart) ||
+      Math.round(start + size) === Math.round(viewportStart + viewportSize))
+  );
+}
+
+function targetSubject(resolved: ResolvedElementTarget) {
+  const selector = resolved.target.kind === 'selector' ? resolved.target.selector : undefined;
+  const ref = resolved.target.kind === 'ref' ? resolved.target.ref : undefined;
+  return { selector, ref };
+}
+
+function coveredRefusal(
+  resolved: ResolvedElementTarget,
+  node: NonNullable<ResolvedElementTarget['node']>,
+  action: ResolveInteractionTargetParams['action'],
+  receiver: TouchReceiverElement,
+): AppError {
+  const { selector, ref } = targetSubject(resolved);
+  const name = receiver.label?.trim() || receiver.identifier?.trim();
+  const coveredBy: SnapshotCoveringNode = {
+    kind: 'element',
+    ...(name ? { label: name.slice(0, SNAPSHOT_COVERING_LABEL_MAX_LENGTH) } : {}),
+    rect: receiver.rect,
+  };
+  return buildCoveredInteractionError({
+    label: selector !== undefined ? `Selector ${selector}` : `Ref ${ref ?? `@${node.ref}`}`,
+    node: {
+      ...node,
+      ref: node.ref ?? ref?.replace(/^@/, '') ?? '',
+      interactionBlocked: 'covered',
+      coveredBy,
+    },
+    action,
+    ...(selector !== undefined ? { selector } : {}),
+  });
+}
+
+function targetRefusal(
+  resolved: ResolvedElementTarget,
+  node: NonNullable<ResolvedElementTarget['node']>,
+  reason: string,
+  message: string,
+  hint: string,
+): AppError {
+  const { selector, ref } = targetSubject(resolved);
+  const name = node.label?.trim() || node.identifier?.trim() || selector || ref;
+  return discloseDispatch(
+    new AppError('COMMAND_FAILED', `"${name}" ${message}`, {
+      reason,
+      ...(selector !== undefined ? { selector } : { ref }),
+      ...(node.rect ? { rect: node.rect } : {}),
+      hint,
+    }),
+    'no',
+  );
+}

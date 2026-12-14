@@ -9,8 +9,9 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import type { ReplayScriptSourceBundle } from '@agent-device/contracts/replay';
+import { installedReplayCliTestEnv } from './cli-test-env.ts';
 import { runCliCapture } from './cli-capture.ts';
-import { mkdtempForTestSync } from './test-utils/tmp-dir.ts';
+import { mkdtempForTestSync } from '@agent-device/test-kit';
 
 const REMOTE_DAEMON_ENV = {
   AGENT_DEVICE_DAEMON_BASE_URL: 'http://remote-mac.example.test:7777/agent-device',
@@ -83,7 +84,11 @@ test('a Maestro replay against a remote daemon sends its runFlow includes too', 
 
   const result = await runCliCapture(
     ['replay', './flows/checkout.yaml', '--maestro', '--platform', 'ios'],
-    { cwd, env: REMOTE_DAEMON_ENV, defaultResponse: { ok: true, data: { replayed: 1 } } },
+    {
+      cwd,
+      env: { ...REMOTE_DAEMON_ENV, ...installedReplayCliTestEnv() },
+      defaultResponse: { ok: true, data: { replayed: 1 } },
+    },
   );
 
   const bundle = result.calls[0]?.flags?.replayScriptSource as ReplayScriptSourceBundle | undefined;
@@ -92,3 +97,40 @@ test('a Maestro replay against a remote daemon sends its runFlow includes too', 
     [path.join(cwd, 'flows/shared/login.yaml')]: included,
   });
 });
+
+test.each(['native', 'maestro'])(
+  'test globs send %s sources from a literal cwd',
+  async (backend) => {
+    const maestro = backend === 'maestro';
+    const name = maestro ? 'flow.yaml' : 'flow.ad';
+    const source = maestro ? 'appId: demo\n---\n- runFlow: shared/child.yaml\n' : 'open "Demo"\n';
+    const child = '---\n- back\n';
+    const root = makeFlowsCheckout({
+      [`[workspace]/${name}`]: source,
+      '[workspace]/shared/child.yaml': child,
+    });
+    const cwd = path.join(root, '[workspace]');
+
+    const result = await runCliCapture(
+      ['test', maestro ? './*.yaml' : './*.ad', '--json', ...(maestro ? ['--maestro'] : [])],
+      {
+        cwd,
+        env: { ...REMOTE_DAEMON_ENV, ...(maestro ? installedReplayCliTestEnv() : {}) },
+        defaultResponse: { ok: true, data: { tests: [], total: 0, passed: 0, failed: 0 } },
+      },
+    );
+
+    assert.equal(result.calls.length, 1);
+    assert.equal(result.calls[0]?.command, 'test');
+    const entry = path.join(cwd, name);
+    assert.deepEqual(result.calls[0]?.flags?.replayScriptSources, [
+      {
+        entry,
+        files: {
+          [entry]: source,
+          ...(maestro ? { [path.join(cwd, 'shared/child.yaml')]: child } : {}),
+        },
+      },
+    ]);
+  },
+);

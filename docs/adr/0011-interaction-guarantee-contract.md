@@ -4,90 +4,108 @@
 
 Accepted (implemented through Layer 3, 2026-07-04: #1080, #1082–#1086, #1091, #1092; ambiguity contract amended 2026-08-07)
 
+Completed process history is in git history.
+
+## Rules at a glance
+
+- Classify every dispatch-path × guarantee cell in the typed registry.
+- Link each `gap:` waiver to a tracking issue. Keep command-scoped claims within the commands that the path dispatches.
+- Give each guarantee exactly one TypeScript home that all TypeScript paths import. Prove the parity of runner-side Swift twins through golden fixture tables.
+- Prove every non-waived cell through a tagged contract scenario.
+- Delegation-on-error does not prove success-path parity.
+- On the native-ref path, before `tapTarget`/`fillTarget`, check offscreen, occlusion, and non-hittable against the node from the daemon snapshot.
+- Explicitly unanchored capture geometry cannot authorize input. Check its viewport authority before point resolution, visibility rescue, or native-ref dispatch. Mutating find, Maestro selector coordinates, and snapshot-derived gesture bounds use the same check.
+- The Apple runner does not resend a mutating command whose first send may have run.
+- Multiple mutating selector matches collapse only if they form one ancestor–descendant chain and every member resolves to the same actionable node. Otherwise, the mutation fails with `AMBIGUOUS_MATCH`. Maestro's explicit expected-point/non-hittable compatibility path stays separate.
+- Keep synthesized iOS gesture policy outside the element dispatch-path matrix.
+- On Android, the press/click moving-target guard samples fresh geometry until the target remains on one surface at one position for 100 ms, within a 1,500 ms transition window. A target that cannot establish that evidence is refused. Other platforms retain their existing guard schedule.
+
 ## Context
 
-Interaction commands (`press`/`click`/`fill`/`longpress`, and by extension the
-read/wait surfaces built on the same resolution machinery) reach the device
-through several dispatch paths, each of which chose its latency-vs-semantics
-trade-offs independently:
+Interaction commands reach the device through several dispatch paths.
+These commands are `press`/`click`/`fill`/`longpress` and, by extension, the read/wait surfaces built on the same resolution machinery.
+Each path independently selected its latency-vs-semantics trade-offs:
 
 | Path | What it is | Why it exists |
 | --- | --- | --- |
 | `runtime-selector` | daemon tree capture → `resolveSelectorChain` → guards → coordinate tap | full semantics |
 | `runtime-ref` | session snapshot → ref lookup → guards → coordinate tap | full semantics |
 | `target-drag` | independently resolve source + destination → guards → one pointer plan | dual-endpoint drag semantics |
-| `direct-ios-selector` | selector sent to the XCTest runner, which queries and taps natively | saves a full snapshot round trip |
-| `native-ref` | `backend.tapTarget`/`fillTarget` for `click @ref` / `fill @ref` | saves resolution round trips |
+| `direct-ios-selector` | selector sent to the XCTest runner, which queries and taps natively | avoids a full snapshot round trip |
+| `native-ref` | `backend.tapTarget`/`fillTarget` for `click @ref` / `fill @ref` | avoids resolution round trips |
 | `coordinate` | raw x/y tap | escape hatch; semantics intentionally minimal |
-| replay/maestro variants | `allowNonHittableCoordinateFallback`, replay-heal | third-party compat |
+| replay/maestro variants | `allowNonHittableCoordinateFallback`, replay-heal | third-party compatibility |
 
-Over one week of fixes, every interaction bug we shipped or caught was the same
-shape — a guarantee enforced on one path and silently absent on a sibling:
+Over one week of fixes, every interaction bug that we shipped or caught had the same pattern.
+One path enforced a guarantee, and a sibling path silently did not have it:
 
-- off-screen refusal existed for `@ref` targets but not selector targets, and
-  not in the runner's native tap (Bluesky closed drawer: `Tapped (-161, 265)`
-  reported as success; fixed in #1075);
-- `--verify` evidence attached on `press @ref` but was dropped by
-  `fill @ref`'s hand-built response branch (#1064 review);
-- adb failure classification enriched thrown errors but not
-  `allowFailure`-result errors, and wrapped `exec` but not semantic provider
-  methods (#1067 review);
-- the user's wait budget bounded prepare/replay/snapshot request envelopes but
-  not `wait` itself, and `wait` sat on the daemon-reset timeout path while
-  `snapshot` — same failure mode — preserved the daemon (#1075).
+- Off-screen refusal existed for `@ref` targets, but not for selector targets and not in the runner's native tap.
+  A closed Bluesky drawer reported `Tapped (-161, 265)` as success. #1075 fixed this.
+- `press @ref` attached `--verify` evidence.
+  The hand-built response branch of `fill @ref` dropped it (#1064 review).
+- adb failure classification enriched thrown errors, but not errors from `allowFailure` results.
+  The classification wrapped `exec`, but not semantic provider methods (#1067 review).
+- The user's wait budget bounded prepare/replay/snapshot request envelopes, but not `wait` itself.
+  Also, `wait` was on the daemon-reset timeout path, while `snapshot`, with the same failure mode, preserved the daemon (#1075).
 
-The guarantees themselves are small and well-implemented. What is missing is
-any structure that *knows the full set of paths and the full set of
-guarantees* and can therefore notice an unfilled cell. Reviews catch cells
-only when a reviewer happens to hold both axes in their head; dogfooding
-catches them one production incident at a time.
+The guarantees themselves are small and well implemented.
+The missing part is a structure that knows the full set of paths and the full set of guarantees, and can therefore detect an unfilled cell.
+Reviews find such a cell only if a reviewer happens to know both axes at the same time.
+Dogfooding finds such cells one production incident at a time.
 
 ## Decision
 
-Make the path × guarantee matrix a first-class, machine-checked artifact, with
-three enforcement layers. Types enforce **completeness** of declarations,
-shared implementations prevent **drift**, and generated test coverage enforces
-**truth**.
+Make the path × guarantee matrix a first-class, machine-checked artifact with three enforcement layers.
+Types enforce **completeness** of declarations.
+Shared implementations prevent **drift**.
+Generated test coverage enforces **truth**.
 
 ### Layer 1 — Declare: the matrix as a typed registry with a gate
 
-Layer 1 is an **honesty/completeness gate, not a truth gate**: it proves that
-every path has declared a stance on every guarantee and that the referenced
-implementations exist. It does not prove the declared behavior — behavioral
-parity only starts once the fixture tables (Layer 2) and contract scenarios
-(Layer 3) land. Landing Layer 1 alone still changes the failure mode: an
-unwatched cell becomes impossible; an unproven cell is at least a visible,
-owned claim.
+Layer 1 is an **honesty/completeness gate, not a truth gate**.
+It proves that every path declares a stance on every guarantee and that the referenced implementations exist.
+It does not prove the declared behavior.
+Behavioral parity starts only after the fixture tables (Layer 2) and the contract scenarios (Layer 3) are in place.
+Layer 1 alone still changes the failure mode: an unwatched cell becomes impossible.
+An unproven cell is at least a visible claim that has an owner.
 
-`packages/contracts/src/interaction-guarantees.ts` declares both axes and requires
-every cell to be classified:
+`packages/contracts/src/interaction-guarantees.ts` declares both axes and requires classification of every cell:
 
 ```ts
 export const INTERACTION_GUARANTEES = [
   'disambiguation',        // collapse one equivalent wrapper chain; distinct subtrees fail with candidates
   'occlusion',             // covered targets are refused
+  'keyboardOcclusion',     // refuse tap points behind the visible software keyboard
+  'parentOwnedTouchPoint', // preserve parent identity; avoid interactive descendants
   'offscreen',             // tap point (rect center) must lie in the root viewport
   'nonHittable',           // promotion + targetHittable/hint annotation
   'responseConstruction',  // one shared response construction site (Layer 2)
   'responseIdentity',      // refLabel/selectorChain availability on this path
   'verifyEvidence',        // --verify baseline + post-action digest
+  'settleObservation',     // best-effort --settle diff after the action
   'errorTaxonomy',         // no-match/ambiguous/offscreen codes, messages, hints
+  'resolutionDisclosure',  // disclose the source of target resolution
+  'outcomeObservation',    // state what the path observes after dispatch
+  'targetStability',       // refuse tap positions that change between observations
 ] as const;
 ```
 
-Cells may be **command-scoped** via `appliesTo` when a guarantee only exists
-for a subset of the path's commands — e.g. `verifyEvidence` applies to
-`press`/`click`/`fill` but not `longpress`, and claiming it path-wide would
-overstate coverage. The gate rejects `appliesTo` entries naming commands the
-path does not dispatch, and rejects redundant full-coverage lists.
+If a guarantee exists only for a subset of the path's commands, cells may be **command-scoped** through `appliesTo`.
+For example, `verifyEvidence` applies to `press`/`click`/`fill`, but not to `longpress`.
+A path-wide claim would overstate coverage.
+The gate rejects an `appliesTo` entry that names a command that the path does not dispatch.
+The gate also rejects a redundant `appliesTo` list that covers all commands of the path.
 
-`responseConstruction` and `responseIdentity` are deliberately separate: "use
-one shared construction site" and "which identity fields this path can
-provide" have different closure strategies (the former is a single Layer-2
-refactor; the latter is per-path capability work). `errorTaxonomy` is expected
-to split the same way later — stable codes/fallback classification vs rich
-selector diagnostics and hints — because direct runner paths can close codes
-long before full diagnostics.
+`responseConstruction` and `responseIdentity` are deliberately separate.
+"Use one shared construction site" and "which identity fields this path can provide" have different closure strategies.
+The former is a single Layer-2 refactor.
+The latter is per-path capability work.
+`errorTaxonomy` is expected to split the same way later:
+
+- Stable codes and fallback classification.
+- Rich selector diagnostics and hints.
+
+The reason is that direct runner paths can close codes long before full diagnostics.
 
 ```ts
 
@@ -107,103 +125,177 @@ export const INTERACTION_DISPATCH_PATHS: Record<
 > = { /* every path, every cell */ };
 ```
 
-Because `guarantees` is a `Record` over the guarantee union, **tsc fails** the
-moment someone adds a guarantee without classifying it for every path, or adds
-a path without classifying every guarantee. A unit gate
-(`interaction-guarantees.test.ts`) additionally checks that:
+`guarantees` is a `Record` over the guarantee union.
+Thus, **tsc fails** if someone adds a guarantee without a classification for every path.
+tsc also fails if someone adds a path without a classification of every guarantee.
+The unit gate `interaction-guarantees.test.ts` also checks that:
 
-- every `via` string resolves to a real exported symbol (declarations cannot
-  rot into fiction);
-- every `parityTable` names an existing fixture file;
-- every `waived` reason is non-empty, and every `gap:` waiver carries a
-  `trackingIssue` — waivers must be owned, not merely visible. One umbrella
-  tracking issue with sub-issues split off as work is scheduled is
-  sufficient; the gate enforces the link, not the granularity.
+- Every `via` string resolves to a real exported symbol, so declarations cannot become fiction.
+- Every `parityTable` names an existing fixture file.
+- Every `waived` reason is non-empty.
+- Every `gap:` waiver carries a `trackingIssue`.
 
-This is the same "make the gap declare itself" pattern already proven in this
-repo by `scripts/integration-progress-model.ts` (which caught the unclassified
-`--verify` flag on #1064) and the cross-command apple-leak guard from the
-platform consolidation (ADR 0009).
+Waivers must have an owner, not only visibility.
+One umbrella tracking issue is sufficient, with sub-issues split off when work is scheduled.
+The gate enforces the link, not the granularity.
+
+This repository already proved the same "make the gap declare itself" pattern in two places:
+
+- `scripts/integration-progress-model.ts`, which caught the unclassified `--verify` flag on #1064.
+- The cross-command apple-leak guard from the platform consolidation (ADR 0009).
 
 ### Layer 2 — Share: one implementation per rule, on both sides of the wire
 
-Each guarantee has exactly one home that all TS paths import (most already
-exist after #1075: `isNodeVisibleOnScreen`, `accumulateDisambiguationCandidate`,
-`isSnapshotNodeInteractionBlocked`, `describeResolvedNode`,
-`interactionResultExtra`, `reconcileNonHittableHintWithEvidence`). The
-registry's `via` fields point at them; fallow's duplication gate keeps
-re-implementations from creeping back.
+Each guarantee has exactly one home that all TypeScript paths import.
+Most of these homes already exist after #1075:
 
-Rules that must run **runner-side** (the direct iOS path cannot see the daemon
-tree) get pure-function Swift twins operating on plain geometry — no
-`XCUIElement` — e.g. `TapPointPolicy.isAllowed(elementFrame:windowFrame:)`.
-Parity is enforced by **golden fixture tables**: JSON files under
-`contracts/fixtures/` consumed by three test suites —
+- `throwIfOffscreenInteractionTarget`.
+- `accumulateDisambiguationCandidate`.
+- `isSnapshotNodeInteractionBlocked`.
+- `describeResolvedInteractionNode`.
+- `interactionResultExtra`.
+- `reconcileNonHittableHintWithEvidence`.
 
-1. vitest asserts the TS rule over the table;
-2. the runner's Swift unit tests (already compiled in CI by "Swift Runner Unit
-   Compile") assert the Swift twin over the same table;
-3. the provider harness's fake runner derives its behavior from the same
-   table, so integration scenarios exercise the real contract rather than a
-   hand-written approximation.
+The registry's `via` fields point at them.
+Fallow's duplication gate prevents re-implementations from coming back.
 
-Drift between TS and Swift then turns CI red on whichever side changed,
-without needing a simulator.
+Some rules must run **runner-side**, because the direct iOS path cannot see the daemon tree.
+These rules get pure-function Swift twins that operate on plain geometry, without `XCUIElement`.
+`TapPointPolicy.isAllowed(elementFrame:windowFrame:)` is one example.
+**Golden fixture tables** enforce parity.
+These tables are JSON files under `contracts/fixtures/`.
+`tap-point-policy.json` has two test consumers:
 
-For `responseFields`, one `buildInteractionResponseData(...)` becomes the only
-construction site for interaction response payloads (this deletes the class of
-bug where `fill @ref` rebuilt its response by hand and dropped `evidence`). A
-small guard test — repo-precedented — fails if an interaction handler contains
-a hand-rolled `responseData = {` literal.
+1. `packages/contracts/src/snapshot-visibility-tap-point-policy.test.ts` asserts the TypeScript rule against the table.
+2. `apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests/UnitTests/RunnerTests+TapPointPolicyTests.swift` asserts the Swift twin against the same table.
+   CI already compiles it through "Swift Runner Unit Compile".
+
+The provider harness's fake runner does not consume this table.
+Migration step 3 remains open for that consumer.
+
+Then, a TypeScript or Swift drift turns CI red on the side that changed, without a simulator.
+
+`contracts/fixtures/dispatch-disclosure.json` is the table for `AppErrorDetails.dispatched` on interaction failures.
+It has one row for each producer event, and each row has the value that the producer must leave.
+The field has two values:
+
+- `no`: the operation never reached the device, or the command is a read, so a resend is safe.
+- `unknown`: the operation may have reached the device, so observe before a resend.
+
+Only a producer that refuses before dispatch (target resolution, admission, a runner pre-send refusal) may report `no`.
+No producer can prove execution on its failure path, so there is no third value.
+
+Each request owns one dispatch ledger.
+Every bound runtime operation declares its effect once, in `RUNTIME_OPERATION_EFFECTS`, a record over the runtime operation keys.
+Thus, an operation cannot bind without an effect.
+When the send of a `mutates` operation returns, the request binding records the operation in the request's ledger.
+Thus, no bound runtime operation sends a mutation outside the ledger.
+Android ANR and blocking-dialog recovery is outside the ledger.
+Its `AndroidObservationAdapter.tap` and `openApp` calls reach the device without a record.
+A nested request records into a ledger of its own and moves its sends into its parent's ledger.
+A batch step, a replay action, and a delegated `find` click or fill are nested requests.
+
+The request router discloses around every routed command.
+After the ledger holds a sent mutation, a failure is `unknown`, with the sent count in `details.dispatchedSteps`.
+This applies whatever produced the failure and whatever the command declares.
+The reason: a wrong `no` makes a consumer resend an action that already ran, while a wrong `unknown` only costs an observation.
+Before the ledger holds a sent mutation, the registry's `recordingEffect` decides:
+
+- For `'mutates-app'`, the router keeps a producer's value.
+  If no producer classified the failure, the router fills `unknown`.
+- For `'observes-app'`, the router sets `no` over any producer value.
+- A command with no declared effect passes through.
+
+`resolveCommandDispatchDisclosure` in the command registry owns this verdict.
+The client starts from this verdict for its own transport failures, because the router never sees them.
+A failure after the request left the client gets the verdict: a timeout, a connection lost after the send, or a reply it cannot read or parse.
+The client has no ledger, so it adds one rule: a sent delegating composite (`batch`, `replay`, `test`, declared `refFrameEffect: 'delegated'`) is `unknown`.
+The router needs no such rule: each nested request discloses itself, and a sent nested mutation makes the ledger nonzero.
+A failure before the send is `no`.
+
+For a read, `no` means that a resend repeats no app-visible action.
+The registry declares `record`, `trace`, and `perf` as `'observes-app'`, although their recorder and profiler controls reach the device.
+There are two reasons:
+
+- No registry trait separates a pure read from a device control.
+- `RUNTIME_OPERATION_EFFECTS` declares those controls `repeatable` at the operation level, because the device refuses or ignores a repeat.
+
+A producer can run several device inputs inside one bound operation, such as an Android double tap or an iOS press series.
+That producer counts the inputs in `details.dispatchedSteps` itself, because the ledger sees one operation.
+
+Each row names its driver file by id prefix, and that file drives the real producer.
+
+The Apple runner does not resend a mutating command whose first send may have run.
+A restart resends only a command that the first attempt provably did not write, or a read-only command.
+A mutation reply can stay lost: the runner dies mid-command, or status recovery finds neither a retained result nor a runner answer.
+In that case, the mutation fails with `reason: runner_reply_lost` and `dispatched: unknown`.
+The rows for this case are:
+
+- `ios-runner.transport.written-then-lost`.
+- `ios-runner.status.completed-without-retained-reply`.
+- `ios-runner.status.accepted`.
+- `ios-runner.status.started`.
+- `ios-runner.status.notAccepted`.
+- `ios-runner.status.probe-failed`.
+- `ios-runner.status.unavailable`.
+
+The `ios-runner.status.failed*` rows carry the runner's own answer instead.
+A read keeps its transport error and is resent.
+
+Remaining gaps: a failure before the router's locked scope (session resolution, lock acquisition, lease and daemon-policy admission) never reaches the disclosure and carries no `dispatched`.
+Such a failure sends nothing, but a consumer must read the absent field as `unknown`.
+
+`runBatch` reports `no` only if every executed step is a command declared `observes-app` (a read).
+Any other executed step makes the batch failure `unknown`, including a step with no declared `recordingEffect`.
+This applies to every caller, including a caller that supplies its own `invoke`.
+
+For `responseFields`, one `buildInteractionResponseData(...)` becomes the only construction site for interaction response payloads.
+This deletes the class of bug where `fill @ref` rebuilt its response by hand and dropped `evidence`.
+A small guard test, with precedent in this repository, fails if an interaction handler contains a hand-rolled `responseData = {` literal.
 
 ### Layer 3 — Prove: a contract suite generated from the registry
 
-`test/integration/interaction-contract/` holds table-driven scenarios: fixture
-tree × command × forced path. The fixture trees are the real shapes that found
-this week's bugs, kept permanently:
+`test/integration/interaction-contract/` holds table-driven scenarios: fixture tree × command × forced path.
+The fixture trees are the real shapes that found this week's bugs, and the suite keeps them permanently:
 
-- closed drawer (all candidates off-screen) → `offscreen_selector`/`offscreen_ref`;
-- drawer item + visible twin (ambiguous on/off-screen) → visible candidate wins;
-- edge-grazing container (0.07 px viewport overlap, center off-screen) → still refused;
-- covered node → occlusion refusal;
-- non-hittable target ± `--verify` → hint present / suppressed by evidence;
-- stripped-root tree (no Application/Window) → safe-default visibility.
+- Closed drawer (all candidates off-screen) → `offscreen_selector`/`offscreen_ref`.
+- Stale or unknown `@ref` (errorTaxonomy) → `ref_not_found` beside the stale-ref hint.
+- A listed `@ref` whose node has no usable centre (missing, non-finite, or negative bounds), or a selector target without one → `target_bounds_invalid`.
+- A listed `@ref` with no label to wait on or to scope by → `ref_unlabeled`.
+- Drawer item + visible twin (ambiguous on/off-screen) → the visible candidate wins.
+- Edge-grazing container (0.07 px viewport overlap, center off-screen) → still refused.
+- Covered node → occlusion refusal.
+- Non-hittable target ± `--verify` → hint present / suppressed by evidence.
+- Stripped-root tree (no Application/Window) → safe-default visibility.
 
-Path forcing is explicit (`AGENT_DEVICE_FORCE_INTERACTION_PATH=runtime|direct|native-ref`,
-test-only) so cases stay stable when path-selection heuristics change.
+Path forcing is explicit and test-only: `AGENT_DEVICE_FORCE_INTERACTION_PATH=runtime|direct|native-ref`.
+Thus, cases stay stable when path-selection heuristics change.
 
-The gate closes the loop: it walks the Layer-1 registry and fails when any
-non-waived cell has no contract case tagged for it. Coverage of the matrix is
-therefore by construction, not by reviewer memory.
+The gate closes the loop.
+It walks the Layer-1 registry and fails if any non-waived cell has no contract case tagged for it.
+Coverage of the matrix therefore comes from construction, not from reviewer memory.
 
 ### Closing the gaps: a hybrid strategy, not one answer
 
-The acknowledged gaps close by different mechanisms depending on what the
-guarantee needs:
+The acknowledged gaps close by different mechanisms, which depend on what the guarantee needs:
 
-- **Runner-side parity for cheap geometry-local rules** (offscreen /
-  tappable-frame on the direct iOS path). These are pure frame math, provable
-  with golden tables, and keep the fast path fast.
-- **Delegation-on-error for semantic and rich-runtime cases**
-  (`ELEMENT_OFFSCREEN`, `AMBIGUOUS_MATCH`, `ELEMENT_NOT_FOUND`, non-hittable
-  refusal): the fast path fails cheaply, and the runtime path supplies
-  disambiguation and full diagnostics only when needed. **Delegation-on-error
-  is not success-path parity**: it cannot catch the case where XCTest finds
-  one hittable candidate that runtime rules would refuse or rank differently.
-  Those cells stay `gap:` waivers until parity tables or contract scenarios
-  prove the success path too.
-- **A shared runtime preflight for the native-ref path**: the ref came from a
-  daemon snapshot, so the node is already in hand — check offscreen /
-  occlusion / non-hittable against it *before* calling
-  `tapTarget`/`fillTarget`. A backend fast path can silently "succeed", so
-  delegation-on-error would never trigger there.
+- **Runner-side parity for cheap geometry-local rules** (offscreen/tappable-frame on the direct iOS path).
+  These rules are pure frame math, golden tables can prove them, and they keep the fast path fast.
+- **Delegation-on-error for semantic and rich-runtime cases** (`ELEMENT_OFFSCREEN`, `AMBIGUOUS_MATCH`, `ELEMENT_NOT_FOUND`, non-hittable refusal).
+  The fast path fails cheaply.
+  The runtime path supplies disambiguation and full diagnostics only when they are necessary.
+  **Delegation-on-error is not success-path parity.**
+  It cannot catch the case where XCTest finds one hittable candidate that runtime rules would refuse or rank differently.
+  Those cells stay `gap:` waivers until parity tables or contract scenarios prove the success path too.
+- **A shared runtime preflight for the native-ref path.** The ref came from a daemon snapshot, so the node is already available.
+  Check offscreen, occlusion, and non-hittable against that node *before* the call to `tapTarget`/`fillTarget`.
+  A backend fast path can silently "succeed", so delegation-on-error would never start there.
 
 ### Timeout policy joins the descriptor registry
 
-The `wait` timeout bug existed because request-envelope budgets and
-on-timeout daemon policy lived in two hand-maintained lists in the client
-(`isExplicitTimeoutCommand`, `shouldResetDaemonAfterRequestTimeout`). Both are
-replaced by declarations on the command descriptors (ADR 0008 registry):
+The `wait` timeout bug existed because two hand-maintained lists in the client held request-envelope budgets and on-timeout daemon policy.
+The two lists were `isExplicitTimeoutCommand` and `shouldResetDaemonAfterRequestTimeout`.
+Declarations on the command descriptors (ADR 0008 registry) replace both lists:
 
 ```ts
 timeoutPolicy: {
@@ -212,138 +304,231 @@ timeoutPolicy: {
 }
 ```
 
-with a completeness gate over all public commands. Read-only polling commands
-declare `preserve-daemon`; the client derives the envelope from the declared
-budget source instead of special-casing command names. Since #1105 the
-capture-resolving interaction commands (`click`, `fill`, `longpress`, `press`,
-`type`, `get`, `is`) also declare `preserve-daemon`: their dominant timeout
-mode is the same blocked accessibility capture as `snapshot`, and resetting
-the daemon there destroyed every healthy app session the daemon owned.
+A completeness gate covers all public commands.
+Read-only polling commands declare `preserve-daemon`.
+The client derives the envelope from the declared budget source, instead of special cases for command names.
+Since #1105, the capture-resolving interaction commands also declare `preserve-daemon`:
+
+- `click`.
+- `fill`.
+- `longpress`.
+- `press`.
+- `type`.
+- `get`.
+- `is`.
+
+Their dominant timeout mode is the same blocked accessibility capture as `snapshot`.
+A daemon reset there destroyed every healthy app session that the daemon owned.
 
 ## Consequences
 
-- Adding a dispatch path or a guarantee becomes a *forced* whole-matrix
-  decision: tsc will not compile an unclassified cell, and the gate will not
-  pass an untested one. Silent erosion is structurally impossible; explicit
-  waivers remain possible but visible and linkable to issues.
-- Fast paths keep their latency wins. Their divergence is priced and
-  documented instead of discovered on-device.
-- The Swift/TS split stops being a parity blind spot: golden tables are the
-  single source of truth for cross-language rules, and the fake runner stops
-  being a second, drifting implementation.
-- Initial cost is mostly classification honesty: the first registry will
-  contain `waived('gap: ...')` cells (e.g. the maestro non-hittable fallback
-  intentionally waives `offscreen`), which is the point — the debt becomes a
-  diffable list instead of folklore.
-- The registry doubles as documentation input for help/skill output ("what
-  press guarantees"), which matters for small-model agents that only read the
-  contract, never the code.
+- A new dispatch path or a new guarantee forces a whole-matrix decision.
+  tsc does not compile an unclassified cell, and the gate does not pass an untested cell.
+  Silent erosion is structurally impossible.
+  Explicit waivers remain possible, but they are visible and can link to issues.
+- Fast paths keep their latency wins.
+  Their divergence is priced and documented, instead of discovered on-device.
+- The Swift/TypeScript split stops being a parity blind spot.
+  Golden tables are the single source of truth for cross-language rules.
+  After the remaining migration step 3 work, the fake runner would consume the same table instead of a separate approximation.
+- The initial cost is mostly classification honesty.
+  The first registry contains `waived('gap: ...')` cells, and that is the purpose.
+  For example, the maestro non-hittable fallback intentionally waives `offscreen`.
+  The debt becomes a diffable list instead of folklore.
+- The registry is also documentation input for help/skill output ("what press guarantees").
+  This matters for small-model agents that only read the contract, never the code.
 
 ### 2026-08-07 amendment: mutating ambiguity fails fast
 
-Element-14 realized the matrix's previously owned success-path gap: four exact
-`Team Standup` matches in distinct accessibility subtrees reached ordinary
-runtime selector resolution, whose visible/depth/area ranking silently chose a
-different semantic target. Mutating selectors no longer use geometry to choose
-among distinct subtrees.
+Element-14 made the matrix's previously owned success-path gap real.
+Four exact `Team Standup` matches in distinct accessibility subtrees reached ordinary runtime selector resolution.
+Its visible/depth/area ranking silently chose a different semantic target.
+Mutating selectors no longer use geometry to choose among distinct subtrees.
 
-The replacement contract is structural. Multiple matches collapse only when
-all matches form one ancestor–descendant chain and every member resolves to the
-same actionable node. Otherwise the mutation fails with `AMBIGUOUS_MATCH`, a
-bounded list of snapshot candidate lines, and a partial ref frame generation so
-the caller can retry one listed candidate immediately. On the direct XCTest path
-this applies to mutating dispatches only: they count all raw exact matches before
-hittability can select a winner and delegate multiple matches to the runtime
-classifier. Reads (`querySelector`, and so `get`/`is`/`wait`) keep the prior rule
-— prefer the single hittable match, ambiguous only when hittable matches compete
-— because a read has no side effect to guard and failing it closed would turn a
-decorative duplicate into an error. Maestro's explicit expected-point /
-non-hittable compatibility path remains intentionally separate.
+The replacement contract is structural.
+Multiple matches collapse only if all matches form one ancestor–descendant chain and every member resolves to the same actionable node.
+Otherwise, the mutation fails with `AMBIGUOUS_MATCH`, a bounded list of snapshot candidate lines, and a partial ref frame generation.
+Thus, the caller can immediately retry one listed candidate.
+On the direct XCTest path, this applies only to mutating dispatches.
+They count all raw exact matches before hittability can select a winner, and they delegate multiple matches to the runtime classifier.
+Reads (`querySelector`, and so `get`/`is`/`wait`) keep the prior rule:
+
+- Prefer the single hittable match.
+- Report ambiguity only if hittable matches compete.
+
+The reason: a read has no side effect to guard, and a fail-closed read would turn a decorative duplicate into an error.
+Maestro's explicit expected-point/non-hittable compatibility path remains intentionally separate.
+
+### 2026-09-11 amendment: one collapse for one control, at both doors
+
+Two clauses of the amendment above became stale when the read paths moved.
+Also, the structural rule never reached the read door.
+
+- `querySelector` no longer backs `get`/`is`/`wait`.
+  Those reads resolve against a capture, through the `readUnique`/`readAny`/`readText` rows of `packages/selectors/src/selector-pipeline.ts`.
+  Thus, the runner's hittable-preference rule governs only the direct XCTest paths that still query it: the direct-iOS touch fast path and the off-screen target probe.
+- A control reported through its own accessibility wrapper answers a selector twice.
+  A regular iOS snapshot omits unverified hittability, so the ladder that relates a wrapper to its control cannot fire.
+  #2482 collapsed that chain for mutating resolution only.
+  As a result, `is visible` and `get attrs` refused the same screen as ambiguous, while `press` tapped it.
+  The collapse now sits beside the classification that asks for it (`resolveUnverifiedWrapperControlWithIndex`).
+  The collapse applies where a refusal was the answer.
+  The uniqueness rows resolve the control instead of reporting no match:
+  - `is <predicate>`.
+  - `get attrs`.
+  - `screenshot --crop-on`.
+  The collapse does not touch a row that resolves before any refusal.
+  A wrapper chain always resolves before a refusal, because depth separates a wrapper from its control.
+  Thus, `get text` ranks onto the control.
+  `wait`/`is exists` answer from the document-order head, and do not ask which element was meant.
+  A candidate set that the rule does not recognize as one control still refuses.
+  A cell and the button inside it, or matches in distinct subtrees, are such candidate sets.
+- Replay verifies a recorded target: it resolves the recorded selector again under the same row's refusal rules.
+  Thus, the screen that dispatch had resolved read as an identity mismatch on the first replay of the step.
+  Verification names the collapsed control too.
+  That control is the node that dispatch acted on, and the node that the recorded identity carries.
 
 ### Synthesized iOS gesture policy
 
-Synthesized iOS gestures (`scroll`, synthesized coordinate `tap`, synthesized
-`drag`, and synthesized `sequence` tap/drag steps) are intentionally not folded
-into the element dispatch-path matrix above. They do not resolve selectors or
-refs, so claiming the element-targeting guarantees would be misleading. Their
-AX-health, keyboard-probe, frame-source, activation-preflight, and
-XCTest-coordinate fallback rules stay runner-local in
-`RunnerTests+SynthesizedGesturePolicy.swift`. That Swift policy is the source of
-truth because the current table has only three behaviors:
+The element dispatch-path matrix above intentionally does not include synthesized iOS gestures:
 
-- coordinate synthesized tap never probes keyboards and may use the coordinate
-  fallback;
-- default iOS scroll probes keyboards only after AX is known healthy and must
-  not fall back to `XCUICoordinate`;
-- explicit synthesized drag, including synthesized sequence tap/drag steps, may
-  still use the coordinate fallback before AX health is known, but stops using
-  it once a snapshot stamps AX unavailable.
+- `scroll`.
+- Synthesized coordinate `tap`.
+- Synthesized `drag`.
+- Synthesized `sequence` tap/drag steps.
 
-The non-obvious parts are covered by gated XCTest policy tests instead of a
-cross-language mirror. A future sibling registry should only be introduced once
-gesture policy grows beyond this small runner-local table or needs host-side
-tooling to consume it directly. Synthesized coordinate contexts use screenshot
-dimensions as their only frame source; cheaper frame sources such as
-`app.frame`, windows, accessibility frames, or native screen bounds are
-intentionally excluded because they can diverge from full-screen screenshot
-coordinates on affected simulators.
+They do not resolve selectors or refs, so a claim of the element-targeting guarantees would be misleading.
+Their AX-health, window-source, and keyboard-probe rules stay runner-local in `RunnerTests+SynthesizedGesturePolicy.swift`.
+That Swift file is the source of truth for keyboard probing, because the current table has only two behaviors:
 
-Target-authored `gesture drag` is classified as the `target-drag` path above because it resolves two
-elements and therefore inherits the element guarantees and ADR 0012 identity requirements for both.
+- A coordinate synthesized tap never probes keyboards.
+  This applies to a standalone tap and a `sequence` step.
+- Default iOS scroll probes keyboards whenever AX is not stamped unavailable, including while health is still unknown (#2500).
+
+No synthesized gesture falls back to `XCUICoordinate` (see the amendment below).
+
+Gated XCTest policy tests cover the non-obvious parts, instead of a cross-language mirror.
+A future sibling registry should be introduced only once one of these conditions is true:
+
+- Gesture policy grows beyond this small runner-local table.
+- Host-side tooling needs to consume gesture policy directly.
+
+Synthesized coordinate contexts use screenshot dimensions as their only frame source.
+They intentionally exclude cheaper frame sources, such as:
+
+- `app.frame`.
+- Windows.
+- Accessibility frames.
+- Native screen bounds.
+
+The reason: those sources can diverge from full-screen screenshot coordinates on affected simulators.
+
+#### Simulator tap dispatch (amendment, 2026-12)
+
+On an iOS Simulator, the runner dispatches a synthesized tap as one touchscreen HID contact from inside the simulator.
+The contact goes down at the resolved native point, holds 50 ms, and lifts, as the XCTest tap record does.
+It uses the touchscreen sender of the app's display, the same sender the screen-edge touch uses.
+Within one press series, each tap after the first goes down at least 50 ms after the previous tap's touch-up or cancel, also across runner chunks.
+Without this gap, a touch-down a few milliseconds after the previous lift reached a React Native app with that lift, and the app dropped it (#5474).
+A standalone tap waits for no earlier command, and a tap that would go down after its activation deadline sends nothing.
+A synthesized simulator tap has no XCTest event record.
+If the HID contact cannot be prepared, or does not go down, the tap answers `UNSUPPORTED_OPERATION` with the HID reason and a hint, and sends nothing.
+These cases include missing IOKit symbols, a missing, ambiguous, or unrecognized touchscreen service, an unreadable display size, and HID client or event creation failures before touch-down.
+They are a broken simulator runtime, so the refusal surfaces them, as the screen-edge touch does.
+A contact that went down and then failed answers `SYNTHESIZED_GESTURE_OUTCOME_UNKNOWN`, and nothing repeats it.
+Physical devices keep the XCTest event record, because only a simulator accepts this HID dispatch.
+
+The reason: XCTest event synthesis spends about 280 ms of its own round trip on every tap, and the HID contact returns when the finger lifts.
+The runner process is inside the simulator, so provider simulators get the same route as local ones.
+Consequence for `--settle`: its first capture now starts about 220 ms sooner after the tap.
+An app that changes 300–600 ms after a tap can then give two equal captures before the change, so settle returns the pre-change screen where it used to see the change.
+Measured on the fixture Settle lab, a 500 ms delayed update went from 8/8 seen to 0/8, and a settled tap took about 200 ms longer.
+Settle keeps its quiet-window rule; a delayed result needs `wait` on the expected state.
+Rejected: host-side HID through the simulator host. It works only on a local Mac and not on provider simulators.
+Rejected: accessibility activation (`AXElement press`). It reports success on a React Native `Pressable` without running its press handler.
+
+#### Simulator text clear Delete dispatch (amendment, 2026-12)
+
+On an iOS Simulator, the `fill` clear of a readable field that reports keyboard focus selects its text with the XCTest Command-A record, then presses Delete on the simulator keyboard HID service from inside the simulator.
+UIKit handles that Delete as a hardware key press, so the field's edit callbacks can refuse or rewrite it as they do for the XCTest Delete record.
+The clear reads the field until its value moves off the value before the Delete, for a bounded window, because the app handles the key after its dispatch returns.
+The route is chosen on the first clear pass, and a later pass never switches routes; if the bound input loses keyboard focus, the clear stops without sending another key.
+A HID clear that stops, on lost focus or a failed dispatch, refuses the fill with `TEXT_INPUT_CLEAR_NOT_OBSERVED` and types nothing.
+A keyboard HID service that cannot be prepared refuses the clear with `UNSUPPORTED_OPERATION` and the simulator HID hint before any key of the clear goes out.
+Physical devices and unreadable or masked fields keep the XCTest records.
+The reason: each XCTest key record waits for its own round trip, and the HID Delete returns once it is dispatched.
+Rejected: a HID Command-A. After any XCTest key record with a modifier runs on a simulator boot, a HID Command-A no longer reaches `selectAll:` in apps launched later, while plain keys and Shift still do.
+Rejected: setting the value through accessibility (#5351). It skips UIKit's edit pipeline, so formatters, refusals, and the delivery budget did not run.
+
+#### No XCUICoordinate fallback (amendment, 2026-12)
+
+This amendment withdraws a permission: a synthesized tap, long press, drag, `sequence` step, or one-contact `gesture` plan may no longer fall back to an `XCUICoordinate` gesture when its XCTest event record is refused.
+A synthesis that fails answers by how far it got, with the synthesis hint, and nothing falls back in either case:
+- Nothing sent: the event synthesis refused before it handed XCTest its record, and answers `SYNTHESIZED_GESTURE_NOT_DISPATCHED`.
+  A check that refuses before the synthesis, such as invalid input or the simulator tap's HID refusal above, keeps `UNSUPPORTED_OPERATION`.
+- Sent, then failed: the record or HID contact failed after hand-off, and answers `SYNTHESIZED_GESTURE_OUTCOME_UNKNOWN`.
+  The gesture may have run, so nothing repeats it, and `back` sends no edge swipe after such a tap.
+Responses no longer carry the `gestureFallback` wire fields.
+
+The reason: both routes go through testmanagerd event synthesis, and they differ only when a private XCTest selector is missing.
+Scroll uses the same event record with no fallback, so it shows a missing selector first.
+The `XCUICoordinate` route also needs the application snapshot, and it ended the runner test when XCTest rejected the AX root (#4274).
+No report showed the fallback running.
+Consequence: an event-record failure that only a physical device shows now refuses instead of running the slower XCTest gesture.
+Rejected: keep the fallback on physical devices only. It keeps a second dispatch route that no test exercises.
+
+Target-authored `gesture drag` is classified as the `target-drag` path above, because it resolves two elements.
+Therefore, it inherits the element guarantees and the ADR 0012 identity requirements for both elements.
 Coordinate-authored drag remains outside this matrix.
 
-Two-contact pan/pinch/rotate/transform planning is now owned by the typed
-gesture-plan contract in [ADR 0013](0013-unified-gesture-plans.md). It remains a
-sibling of this element-targeting matrix: coordinate gestures do not acquire
-selector/ref guarantees merely because their native executor uses XCTest.
+The typed gesture-plan contract in [ADR 0013](0013-unified-gesture-plans.md) now owns two-contact pan/pinch/rotate/transform planning.
+That contract remains a sibling of this element-targeting matrix.
+A coordinate gesture does not acquire selector/ref guarantees only because its native executor uses XCTest.
 
 ## Migration plan
 
-Each step lands green and independently useful:
+Each step lands green and is independently useful.
+Steps 1, 2, 4, and 5 are complete, and git history keeps them.
+Step 3 is not complete:
 
-1. **Registry + gate** with an honest initial classification (waivers linked
-   to issues). No behavior change.
-2. **Response builder consolidation** (`buildInteractionResponseData`) + the
-   hand-rolled-literal guard test.
-3. **Golden fixture tables** + `TapPointPolicy` Swift extraction + the three
-   consumers (vitest, XCTest, fake runner).
-4. **Contract scenario suite** + registry-driven coverage gate; port the
-   Bluesky fixtures from #1075's tests into the permanent tables.
-5. **Descriptor timeout policy**; delete the two client-side command lists.
+3. **Golden fixture tables** + `TapPointPolicy` Swift extraction + the three consumers (vitest, XCTest, fake runner).
 
 ## Alternatives considered
 
-- **Delete the fast paths** (single resolution spine): unacceptable — the
-  direct iOS path saves a full snapshot round trip per interaction and the
-  ref fast path is the backbone of replay throughput. The problem is not that
-  fast paths exist; it is that their trade-offs were implicit.
-- **Typestate/branded types** ("cannot construct a response without proof the
-  guards ran"): cannot reach across the wire into Swift, and the proof tokens
-  go viral through every signature for marginal gain over the
-  registry-plus-gate split. Types are used where they are strongest —
-  completeness of the declaration — and tests where they are strongest —
-  truth of the declaration.
-- **More integration tests without the registry**: this is the status quo
-  plus effort. Without the matrix as code, nothing forces a new path to
-  acquire the existing suite, which is exactly how this week's bugs happened.
+- **Delete the fast paths** (single resolution spine): unacceptable.
+  The direct iOS path saves a full snapshot round trip per interaction.
+  The ref fast path is the backbone of replay throughput.
+  The problem is not that fast paths exist.
+  The problem is that their trade-offs were implicit.
+- **Typestate/branded types** ("cannot construct a response without proof the guards ran"): this cannot reach across the wire into Swift.
+  Also, the proof tokens would spread through every signature, for a marginal gain over the registry-plus-gate split.
+  Types are used where they are strongest: completeness of the declaration.
+  Tests are used where they are strongest: truth of the declaration.
+- **More integration tests without the registry**: this is the status quo plus effort.
+  Without the matrix as code, nothing forces a new path to acquire the existing suite.
+  That is exactly how this week's bugs happened.
 
 ### Optional observation before an iOS coordinate tap
 
-A coordinate tap must not depend on a preceding XCTest snapshot failure. Its
-optional text-input lookup may establish a concrete identity for a later bare
-`type`; an absent or unavailable lookup establishes no typing witness. A runner
-snapshot penalty can skip this work, but is only a performance optimization.
+A coordinate tap must not depend on a preceding XCTest snapshot failure.
+Its optional text-input lookup may establish a concrete identity for a later bare `type`.
+An absent or unavailable lookup establishes no typing witness.
+A runner snapshot penalty can skip this work, but the penalty is only a performance optimization.
 
-The lookup owns a thread-bound issue scope in the runner recorder and returns a
-typed result. Any recorded issue, including one otherwise handled by AX suppression,
-discards partial candidates. The scope excludes gesture dispatch and required
-text-entry reads. Those failures retain the existing mutation-outcome rules.
+The lookup owns a thread-bound issue scope in the runner recorder and returns a typed result.
+Any recorded issue discards partial candidates, including an issue that AX suppression otherwise handles.
+The scope excludes gesture dispatch and required text-entry reads.
+Those failures retain the existing mutation-outcome rules.
 
-The iOS PR lane exercises a fresh runner with an unavailable probe, a suppressed
-AX issue with a matching candidate, healthy coordinate tap followed by typing,
-and failures outside the optional observation scope. These tests must not seed a
-snapshot penalty to make the first tap safe.
+The iOS PR lane exercises:
 
-The recorder consumes optional-read issues before forwarding to XCTest. XCTest's
-expected-failure API must not own this scope: in a long-lived command test it can
-complete the enclosing test even when the command response succeeds.
+- A fresh runner with an unavailable probe.
+- A suppressed AX issue with a matching candidate.
+- A healthy coordinate tap followed by typing.
+- Failures outside the optional observation scope.
+
+These tests must not seed a snapshot penalty to make the first tap safe.
+
+The recorder consumes optional-read issues before it forwards issues to XCTest.
+XCTest's expected-failure API must not own this scope.
+The reason: in a long-lived command test, that API can complete the enclosing test even if the command response succeeds.

@@ -1,5 +1,4 @@
 #import <TargetConditionals.h>
-
 #if TARGET_OS_OSX
 #import <Cocoa/Cocoa.h>
 
@@ -54,71 +53,42 @@ int main(int argc, const char *argv[]) {
   return 0;
 }
 
-#else
+// watchOS has no UIApplicationMain. Its host is AgentDeviceRunnerWatchApp.swift.
+#elif !TARGET_OS_WATCH
+#import "AgentDeviceRunnerApp.h"
 #import <UIKit/UIKit.h>
 
-@interface AgentDeviceRunnerViewController : UIViewController
-@property(nonatomic, strong) UILabel *alertActionStatus;
-@property(nonatomic, assign) NSUInteger firstAlertActions;
-@property(nonatomic, assign) NSUInteger replacementAlertActions;
-@property(nonatomic, assign) BOOL alertFixtureStarted;
+// The runner host app ships in the npm package and carries no fixture code. Every
+// `--agent-device-*` fixture screen lives in AgentDeviceRunnerAppFixtures.m, compiled
+// only under the runner's unit-test macro and dropped from the package by
+// scripts/package-apple-runner-source.mjs. The host reaches that file through the two
+// hooks below, resolved by class name rather than by symbol, so a packaged build's
+// app target builds with the fixtures file absent and the unit-test build finds it.
+@interface AgentDeviceRunnerViewController ()
+@property(nonatomic, strong, readwrite) UILabel *label;
 @end
 
 @implementation AgentDeviceRunnerViewController
 
+// The view controller class the scene delegate roots the window at. The fixture host is
+// named here rather than referenced: AgentDeviceRunnerAppFixtures.m declares
+// AgentDeviceRunnerFixtureViewController only under the runner's unit-test macro, so
+// a rename there must update this lookup.
++ (Class)agentDeviceRootViewControllerClass {
 #if TARGET_OS_IOS
-- (void)updateAlertActionStatus {
-  self.alertActionStatus.text = [NSString stringWithFormat:@"First actions: %lu; replacement actions: %lu",
-                                                         (unsigned long)self.firstAlertActions,
-                                                         (unsigned long)self.replacementAlertActions];
-}
-
-- (void)presentAlertFixtureReplacement:(BOOL)replacement {
-  NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
-  BOOL sameTitle = [arguments containsObject:@"--agent-device-alert-same-title"];
-  BOOL sameBody = [arguments containsObject:@"--agent-device-alert-same-body"];
-  NSString *title = replacement && !sameTitle ? @"Next confirmation" : @"First confirmation";
-  NSString *body = replacement && !sameBody ? @"Second request" : @"First request";
-  UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
-                                                               message:body
-                                                        preferredStyle:UIAlertControllerStyleAlert];
-  __weak UIAlertController *weakAlert = alert;
-  for (NSString *buttonTitle in @[@"Cancel", @"OK"]) {
-    UIAlertActionStyle style = [buttonTitle isEqualToString:@"Cancel"]
-        ? UIAlertActionStyleCancel : UIAlertActionStyleDefault;
-    [alert addAction:[UIAlertAction actionWithTitle:buttonTitle style:style handler:^(UIAlertAction *action) {
-      (void)action;
-      if (replacement) {
-        self.replacementAlertActions += 1;
-      } else {
-        self.firstAlertActions += 1;
-      }
-      [self updateAlertActionStatus];
-      if (!replacement) {
-        [weakAlert dismissViewControllerAnimated:NO completion:^{
-          [self presentAlertFixtureReplacement:YES];
-        }];
-      }
-    }]];
+  Class const fixtureHost = NSClassFromString(@"AgentDeviceRunnerFixtureViewController");
+  if (fixtureHost != Nil) {
+    return fixtureHost;
   }
-  [self presentViewController:alert animated:NO completion:nil];
-}
-
-- (void)viewDidAppear:(BOOL)animated {
-  [super viewDidAppear:animated];
-  if (!self.alertFixtureStarted &&
-      [NSProcessInfo.processInfo.arguments containsObject:@"--agent-device-alert-replacement-regression"]) {
-    self.alertFixtureStarted = YES;
-    [self presentAlertFixtureReplacement:NO];
-  }
-}
 #endif
+  return self;
+}
 
-- (void)agentDeviceTextEntryDidChange:(UITextField *)textField {
-  if ([NSProcessInfo.processInfo.arguments containsObject:@"--agent-device-text-entry-disappear-after-input"] &&
-      textField.text.length > 0) {
-    [textField removeFromSuperview];
-  }
+// The one extension point between the shipped host and the fixture host: called after
+// the window carries its root view controller and before it is shown, so a fixture
+// window the override adds stays behind the main window, as before.
+- (void)agentDeviceWillAttachToWindow:(UIWindow *)window {
+  (void)window;
 }
 
 - (void)viewDidLoad {
@@ -137,58 +107,12 @@ int main(int argc, const char *argv[]) {
     [label.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
     [label.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
   ]];
-
-  // Keep the fixture behind a launch argument so normal runner snapshots remain unchanged.
-#if TARGET_OS_IOS
-  if ([NSProcessInfo.processInfo.arguments containsObject:@"--agent-device-alert-replacement-regression"]) {
-    self.alertActionStatus = label;
-    label.accessibilityIdentifier = @"agent-device-alert-actions";
-    [self updateAlertActionStatus];
-  }
-
-  if ([NSProcessInfo.processInfo.arguments containsObject:@"--agent-device-text-entry-regression"]) {
-    UITextField *textField = [[UITextField alloc] init];
-    textField.accessibilityIdentifier = @"agent-device-hardware-keyboard-input";
-    textField.borderStyle = UITextBorderStyleRoundedRect;
-    textField.inputView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 1, 1)];
-    [textField addTarget:self
-                  action:@selector(agentDeviceTextEntryDidChange:)
-        forControlEvents:UIControlEventEditingChanged];
-    textField.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:textField];
-    [NSLayoutConstraint activateConstraints:@[
-      [textField.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-      [textField.topAnchor constraintEqualToAnchor:label.bottomAnchor constant:24],
-      [textField.widthAnchor constraintEqualToConstant:240],
-      [textField.heightAnchor constraintEqualToConstant:44],
-    ]];
-  }
-
-  if ([NSProcessInfo.processInfo.arguments containsObject:@"--agent-device-selector-read-regression"]) {
-    NSString *const duplicateIdentifier = @"agent-device-selector-read-duplicate";
-
-    UIButton *visibleButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    visibleButton.accessibilityIdentifier = duplicateIdentifier;
-    [visibleButton setTitle:@"Readable target" forState:UIControlStateNormal];
-    visibleButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:visibleButton];
-
-    UILabel *offscreenLabel = [[UILabel alloc] initWithFrame:CGRectMake(-200, -200, 100, 40)];
-    offscreenLabel.accessibilityIdentifier = duplicateIdentifier;
-    offscreenLabel.text = @"Decorative duplicate";
-    [self.view addSubview:offscreenLabel];
-
-    [NSLayoutConstraint activateConstraints:@[
-      [visibleButton.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-      [visibleButton.topAnchor constraintEqualToAnchor:label.bottomAnchor constant:24],
-    ]];
-  }
-#endif
+  self.label = label;
 }
 
 @end
 
-#if defined(TARGET_OS_VISION) && TARGET_OS_VISION
+// UIApplicationSceneManifest in Info.plist names this class; a rename must update the manifest.
 @interface AgentDeviceRunnerSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property(nonatomic, strong) UIWindow *window;
 @end
@@ -206,51 +130,19 @@ int main(int argc, const char *argv[]) {
   }
 
   self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
-  self.window.rootViewController = [[AgentDeviceRunnerViewController alloc] init];
+  AgentDeviceRunnerViewController *const rootViewController =
+      [[[AgentDeviceRunnerViewController agentDeviceRootViewControllerClass] alloc] init];
+  self.window.rootViewController = rootViewController;
+  [rootViewController agentDeviceWillAttachToWindow:self.window];
   [self.window makeKeyAndVisible];
 }
 
 @end
-#endif
 
 @interface AgentDeviceRunnerAppDelegate : UIResponder <UIApplicationDelegate>
-@property(nonatomic, strong) UIWindow *window;
 @end
 
 @implementation AgentDeviceRunnerAppDelegate
-
-- (BOOL)application:(UIApplication *)application
-    didFinishLaunchingWithOptions:(NSDictionary<UIApplicationLaunchOptionsKey, id> *)launchOptions {
-  (void)application;
-  (void)launchOptions;
-
-#if defined(TARGET_OS_VISION) && TARGET_OS_VISION
-  return YES;
-#else
-  self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-  self.window.rootViewController = [[AgentDeviceRunnerViewController alloc] init];
-  [self.window makeKeyAndVisible];
-
-  return YES;
-#endif
-}
-
-#if defined(TARGET_OS_VISION) && TARGET_OS_VISION
-- (UISceneConfiguration *)application:(UIApplication *)application
-    configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
-                                   options:(UISceneConnectionOptions *)options {
-  (void)application;
-  (void)connectingSceneSession;
-  (void)options;
-
-  UISceneConfiguration *configuration =
-      [[UISceneConfiguration alloc] initWithName:@"Default Configuration"
-                                     sessionRole:UIWindowSceneSessionRoleApplication];
-  configuration.delegateClass = AgentDeviceRunnerSceneDelegate.class;
-  return configuration;
-}
-#endif
-
 @end
 
 int main(int argc, char *argv[]) {

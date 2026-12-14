@@ -1,7 +1,10 @@
 import type { DeviceInfo, Platform } from '@agent-device/kernel/device';
 import type { JsonObject, JsonValue } from './json.ts';
 import type { AndroidClipboardShellSupport } from './android-clipboard-support.ts';
-import type { ResourceOwnershipFence, RuntimeOwnerRef } from './platform-runtime.ts';
+
+// The composition root names the runtime host through this contract rather than the kernel
+// substrate directly (R13): one host object is the whole configuration surface a runtime reads.
+export type { HostEnvironment } from '@agent-device/kernel/source-value';
 
 export type HostCommandRequest = Readonly<{
   executable: string;
@@ -29,6 +32,15 @@ export type ManagedProcessIdentity = Readonly<{
 export type ManagedProcessOwnership = 'missing' | 'owned-alive' | 'ownership-lost';
 
 /**
+ * Whether a durable process record still names the live process it recorded, as the process that owns
+ * process reads answers. {@link ManagedProcessOwnership} asks a caller's own marker for a process it
+ * started; this asks a record an earlier run wrote. A process the host's table did not list stays
+ * `unobserved` rather than becoming proof it exited, so a caller never acts on a process-tool read
+ * that simply failed.
+ */
+export type RecordedProcessLiveness = 'alive' | 'not-alive' | 'unobserved';
+
+/**
  * A daemon-owned process identity that may outlive the request which spawned
  * it. The purpose is bounded recovery metadata, not a command selector.
  */
@@ -53,14 +65,51 @@ export type HostCommandRunner = Readonly<{
   run(request: HostCommandRequest, signal?: AbortSignal): Promise<HostCommandResult>;
 }>;
 
+/**
+ * How a process the host started detached ended: a start failure, a non-zero exit, or a signal.
+ * Declared once here rather than by its shape in each contract that reports one, because a host that
+ * starts a detached process, a family that launches through that host, and the host's own exec module
+ * all answer the same question. It names `signal` as a `string` rather than as Node's `Signals`, so a
+ * consumer that writes a plugin reads this declaration without Node's own type packages.
+ */
+export type DetachedCommandExit = Readonly<{
+  pid: number;
+  exitCode?: number;
+  signal?: string;
+  error?: string;
+}>;
+
+/** What the host answered a detached launch: the process it started and how that process ended. */
+export type DetachedCommandLaunch = Readonly<{
+  pid: number;
+  exited: Promise<DetachedCommandExit>;
+}>;
+
 export type AppleXcrunTool = 'simctl' | 'devicectl' | 'xctrace';
 
+declare const scopedSimctlArgs: unique symbol;
+/** simctl argv (after the tool name) already scoped to its simulator set; minted only by platform-apple. */
+export type ScopedSimctlArgs = readonly string[] & { readonly [scopedSimctlArgs]: true };
+
+declare const scopedSimctlCommand: unique symbol;
+/** The xcrun argv of one simctl call: `simctl` followed by arguments already scoped to their set. */
+export type ScopedSimctlCommand = readonly ['simctl', ...string[]] & {
+  readonly [scopedSimctlCommand]: true;
+};
+
+/**
+ * `maxStdoutChars` keeps only the newest whole lines of stdout within that many characters and
+ * discards stderr. The local simctl runner honors it; a request-scoped provider may ignore it.
+ */
 export type AppleToolRequest = Readonly<{
-  tool: AppleXcrunTool;
-  args: readonly string[];
   timeoutMs?: number;
   allowFailure?: boolean;
-}>;
+  maxStdoutChars?: number;
+}> &
+  (
+    | Readonly<{ tool: 'simctl'; args: ScopedSimctlArgs }>
+    | Readonly<{ tool: Exclude<AppleXcrunTool, 'simctl'>; args: readonly string[] }>
+  );
 
 /** Request-bound foreground Apple tooling backed by the selected scoped provider. */
 export type AppleToolHost = Readonly<{
@@ -95,7 +144,7 @@ export type AndroidToolHost = Readonly<{
   installPackage(
     device: DeviceInfo,
     packagePath: string,
-    options: Readonly<{ replace: boolean }>,
+    options: Readonly<{ replace: boolean; timeoutMs?: number }>,
     signal?: AbortSignal,
   ): Promise<HostCommandResult>;
   /** Returns false when the selected transport has no bundle installer. */
@@ -103,6 +152,7 @@ export type AndroidToolHost = Readonly<{
     device: DeviceInfo,
     bundlePath: string,
     mode: string,
+    options?: Readonly<{ timeoutMs?: number }>,
     signal?: AbortSignal,
   ): Promise<boolean>;
 }>;
@@ -151,7 +201,12 @@ export type DeviceInventoryHost = Readonly<{
   files: DeviceInventoryFileHost;
   hostOs: HostOperatingSystem;
   hostName: string;
-  homeDirectory: string;
+  /**
+   * The home this host names, or undefined when it names none (HOME and USERPROFILE both
+   * absent). A host with no home still inventories: only default paths derived from the home
+   * turn off, never the whole host.
+   */
+  homeDirectory: string | undefined;
   observations: DeviceObservationSink;
 }>;
 
@@ -159,8 +214,10 @@ export type DeviceInventoryHost = Readonly<{
 export type DeviceInventoryHostByFamily = Readonly<{
   apple: Pick<DeviceInventoryHost, 'appleTools' | 'files' | 'hostName' | 'hostOs' | 'observations'>;
   android: Pick<DeviceInventoryHost, 'commands' | 'files' | 'homeDirectory' | 'toolchains'>;
-  harmonyos: Pick<DeviceInventoryHost, 'commands' | 'files' | 'toolchains'>;
-  vega: Pick<DeviceInventoryHost, 'commands' | 'files' | 'homeDirectory'>;
+  /** The HarmonyOS plugin carries its own host, so its inventory asks the core for nothing. */
+  harmonyos: never;
+  /** The Vega plugin carries its own host, so its inventory asks the core for nothing. */
+  vega: never;
   linux: Pick<DeviceInventoryHost, 'hostName' | 'hostOs'>;
   web: never;
 }>;
@@ -193,13 +250,8 @@ export type PlatformProgressSink = Readonly<{
 /** Request-lifetime attachments; durable handles must never retain this scope. */
 export type PlatformRequestScope = Readonly<{
   signal: AbortSignal;
+  /** Enforces active execution/recovery cutoffs through their live owners, without another timer. */
+  checkDeadline?(): void;
   diagnostics: PlatformDiagnosticSink;
   progress: PlatformProgressSink;
-  managedDevice?: Readonly<{
-    device: DeviceInfo;
-    owner: Extract<RuntimeOwnerRef, { kind: 'managed-local' }>;
-    fence: ResourceOwnershipFence;
-    admit<T>(task: () => Promise<T>): Promise<T>;
-    run<T>(task: () => Promise<T>): Promise<T>;
-  }>;
 }>;

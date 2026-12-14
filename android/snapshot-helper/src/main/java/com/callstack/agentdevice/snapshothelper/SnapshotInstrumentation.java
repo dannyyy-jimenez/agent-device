@@ -2,30 +2,32 @@ package com.callstack.agentdevice.snapshothelper;
 
 import android.app.Instrumentation;
 import android.app.UiAutomation;
+import android.content.res.Resources;
+import android.net.Credentials;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
+import android.text.TextUtils;
 import android.util.Base64;
-import java.io.BufferedReader;
+import android.util.DisplayMetrics;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.net.InetAddress;
-import java.net.ServerSocket;
-import java.net.Socket;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.Locale;
 import java.util.concurrent.TimeoutException;
 
 public final class SnapshotInstrumentation extends Instrumentation {
   private static final long GESTURE_UI_AUTOMATION_CONNECT_TIMEOUT_MS = 8_000;
   private static final int CHUNK_SIZE = 2 * 1024;
-  // Match the host default: bounded wait for microinteraction reliability without the stock
-  // uiautomator idle tax. Direct callers can pass 0 when immediate capture is preferred.
-  private static final long DEFAULT_WAIT_FOR_IDLE_TIMEOUT_MS = 500;
-  private static final long DEFAULT_WAIT_FOR_IDLE_QUIET_MS = 100;
   private static final long DEFAULT_TIMEOUT_MS = 8_000;
+  private static final int SESSION_COMMAND_READ_BASE_TIMEOUT_MS = 2_000;
+  private static final int SESSION_RESPONSE_WRITE_BASE_TIMEOUT_MS = 8_000;
+  private static final long SHORT_IDLE_TIMEOUT_MS = 100;
   private static final long ROOT_CAPTURE_STABILIZATION_TIMEOUT_MS = 500;
   private static final int DEFAULT_MAX_DEPTH = 128;
   private static final int DEFAULT_MAX_NODES = 5_000;
@@ -42,15 +44,16 @@ public final class SnapshotInstrumentation extends Instrumentation {
   public void onStart() {
     super.onStart();
     long waitForIdleTimeoutMs =
-        readLongArgument(arguments, "waitForIdleTimeoutMs", DEFAULT_WAIT_FOR_IDLE_TIMEOUT_MS);
+        readLongArgument(
+            arguments, "waitForIdleTimeoutMs", AccessibilityTreeCapture.DEFAULT_WAIT_FOR_IDLE_TIMEOUT_MS);
     long waitForIdleQuietMs =
-        readLongArgument(arguments, "waitForIdleQuietMs", DEFAULT_WAIT_FOR_IDLE_QUIET_MS);
+        readLongArgument(
+            arguments, "waitForIdleQuietMs", AccessibilityTreeCapture.DEFAULT_WAIT_FOR_IDLE_QUIET_MS);
     long timeoutMs = readLongArgument(arguments, "timeoutMs", DEFAULT_TIMEOUT_MS);
     int maxDepth = readIntArgument(arguments, "maxDepth", DEFAULT_MAX_DEPTH);
     int maxNodes = readIntArgument(arguments, "maxNodes", DEFAULT_MAX_NODES);
     String outputPath = readStringArgument(arguments, "outputPath");
     boolean emitChunks = readBooleanArgument(arguments, "emitChunks", true);
-    int sessionPort = readIntArgument(arguments, "sessionPort", 0);
     String mode = readStringArgument(arguments, "mode");
     Bundle result = new Bundle();
     putBaseMetadata(result, waitForIdleTimeoutMs, waitForIdleQuietMs, timeoutMs, maxDepth, maxNodes);
@@ -64,26 +67,36 @@ public final class SnapshotInstrumentation extends Instrumentation {
         runOneShotGesture(result, readStringArgument(arguments, "payloadBase64"));
         return;
       }
-      if (mode != null && !"snapshot".equals(mode)) {
-        throw new IllegalArgumentException("Unsupported mode: " + mode);
-      }
-      if (sessionPort > 0) {
+      // Versioned activation (#4519): the host names this transport in argv, so a helper that does
+      // not implement it rejects the launch instead of serving an unauthenticated listener. This
+      // helper reads no `sessionPort`, so it cannot be talked into the old TCP session either.
+      if (SessionPeerPolicy.AUTHENTICATED_SESSION_MODE.equals(mode)) {
+        String sessionSocket = readStringArgument(arguments, "sessionSocket");
+        if (sessionSocket == null) {
+          throw new IllegalArgumentException("authenticated-session-v1 requires sessionSocket");
+        }
         runSnapshotSession(
-            sessionPort, waitForIdleQuietMs, waitForIdleTimeoutMs, timeoutMs, maxDepth, maxNodes);
+            sessionSocket,
+            waitForIdleQuietMs,
+            waitForIdleTimeoutMs,
+            timeoutMs,
+            maxDepth,
+            maxNodes);
         result.putString("ok", "true");
         result.putString("sessionEnded", "true");
         finishSafely(0, result);
         return;
       }
-      long startedAtMs = System.currentTimeMillis();
-      AccessibilityTreeCapture.Result capture =
-          captureXml(waitForIdleQuietMs, waitForIdleTimeoutMs, timeoutMs, maxDepth, maxNodes);
-      writeOutputFile(outputPath, capture.xml);
-      if (emitChunks) {
-        emitChunks(capture.xml);
+      if (mode != null && !"snapshot".equals(mode)) {
+        throw new IllegalArgumentException("Unsupported mode: " + mode);
       }
-      result.putString("ok", "true");
-      putCaptureMetadata(result, capture, System.currentTimeMillis() - startedAtMs);
+      String xml =
+          captureInto(
+              result, waitForIdleQuietMs, waitForIdleTimeoutMs, timeoutMs, maxDepth, maxNodes);
+      writeOutputFile(outputPath, xml);
+      if (emitChunks) {
+        emitChunks(xml);
+      }
       finishSafely(0, result);
     } catch (Throwable error) {
       result.putString("ok", "false");
@@ -113,16 +126,36 @@ public final class SnapshotInstrumentation extends Instrumentation {
   }
 
   private static void putCaptureMetadata(
-      Bundle result, AccessibilityTreeCapture.Result capture, long elapsedMs) {
+      Bundle result,
+      AccessibilityTreeCapture.Result capture,
+      DisplayExtent.Extent display,
+      long elapsedMs) {
     result.putString("rootPresent", Boolean.toString(capture.rootPresent));
+    result.putString("cacheInvalidated", Boolean.toString(capture.cacheInvalidated));
     result.putString("captureMode", capture.captureMode);
     result.putString("windowCount", Integer.toString(capture.windowCount));
+    result.putString(
+        "missingRootWindowTypes", TextUtils.join(",", capture.missingRootWindowTypes));
     result.putString("nodeCount", Integer.toString(capture.nodeCount));
     result.putString("truncated", Boolean.toString(capture.truncated));
     result.putString("elapsedMs", Long.toString(elapsedMs));
+    // Physical pixels per dp of the display the bounds above were measured on, from the same
+    // configuration the framework lays out with (a `wm density` override included), so a host that
+    // works in dp has the factor beside the pixels instead of a second adb round trip.
+    DisplayMetrics metrics = Resources.getSystem().getDisplayMetrics();
+    result.putString("pixelDensity", Float.toString(metrics.density));
+    // The real extent of the display those bounds are measured in, read around the tree dump and
+    // published only when both reads agreed, so the host can publish the box the bounds live in
+    // without reading the tree for it. Published by absence: a display this helper could not
+    // address, or one that rotated mid-dump, adds no keys, which the host reads as unknown rather
+    // than as a screen of no size or of another rotation's size (#3182).
+    if (display != null) {
+      result.putString("displayWidth", Integer.toString(display.width));
+      result.putString("displayHeight", Integer.toString(display.height));
+    }
   }
 
-  private void runOneShotViewport(Bundle result) {
+  private void runOneShotViewport(Bundle result) throws InterruptedException {
     TouchCommandHandler.populateViewport(result, getConnectedUiAutomationUnchecked());
     finishSafely(0, result);
   }
@@ -144,76 +177,159 @@ public final class SnapshotInstrumentation extends Instrumentation {
   }
 
   private void runSnapshotSession(
-      int sessionPort,
+      String launchedSocketName,
       long waitForIdleQuietMs,
       long waitForIdleTimeoutMs,
       long timeoutMs,
       int maxDepth,
       int maxNodes)
       throws IOException {
-    try (ServerSocket server =
-        new ServerSocket(sessionPort, 1, InetAddress.getByName("127.0.0.1"))) {
+    // LocalServerSocket(String) binds in the abstract namespace, which the host reaches through
+    // `adb forward tcp:<port> localabstract:<name>`.
+    try (LocalServerSocket server =
+        new LocalServerSocket(SessionPeerPolicy.sessionSocketName(launchedSocketName))) {
+      // The secret goes only to the host that ran `am instrument`, in this status record on its
+      // stdout; it is never in argv, logcat or a file, and it never crosses the socket.
+      SecureRandom random = new SecureRandom();
+      byte[] secret = new byte[32];
+      random.nextBytes(secret);
       Bundle ready = new Bundle();
       putBaseMetadata(
           ready, waitForIdleTimeoutMs, waitForIdleQuietMs, timeoutMs, maxDepth, maxNodes);
       ready.putString("sessionReady", "true");
-      ready.putString("sessionPort", Integer.toString(sessionPort));
+      ready.putString("sessionSocket", launchedSocketName);
+      ready.putString("sessionSecret", SessionPeerPolicy.hex(secret));
+      ready.putString("sessionCommands", "input,screenshot,focus,snapshot-immediate,snapshot-short-idle"
+          + (android.os.Build.VERSION.SDK_INT >= 31 ? ",app" : ""));
       sendStatus(2, ready);
 
       while (!Thread.currentThread().isInterrupted()) {
-        try (Socket socket = server.accept()) {
-          String command =
-              new BufferedReader(
-                      new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8))
-                  .readLine();
-          if (command == null) {
-            SessionResponseWriter.writeSessionError(
-                socket.getOutputStream(), "", "java.io.EOFException", "empty command");
+        try (LocalSocket socket = server.accept()) {
+          // Positive peer identity first: a peer that is not adbd, or whose credentials cannot be
+          // read at all, is rejected before any command byte is read or any response is written.
+          if (!admitSessionPeer(socket)) {
             continue;
           }
-          String[] parts = command.trim().split("\\s+", 3);
-          String action = parts.length > 0 ? parts[0] : "";
-          String requestId = parts.length > 1 ? parts[1] : "";
-          if ("quit".equals(action)) {
-            SessionResponseWriter.writeSessionOk(socket.getOutputStream(), requestId);
-            return;
-          }
-          if ("viewport".equals(action)) {
-            TouchCommandHandler.writeSessionViewport(
-                socket.getOutputStream(), requestId, getConnectedUiAutomationUnchecked());
-            continue;
-          }
-          if ("gesture".equals(action)) {
-            TouchCommandHandler.writeSessionGesture(
-                socket.getOutputStream(),
+          // A response sink, set as soon as the frame can be answered. A read that fails before it
+          // closes the connection without a reply: a peer that never reads could otherwise hold the
+          // only accept loop with the reply.
+          SessionResponseWriter.FrameSink sink = null;
+          String requestId = "";
+          try {
+            LocalSocketSessionChannel channel =
+                new LocalSocketSessionChannel(socket, SystemClock::elapsedRealtime);
+            // Each response goes out in nonblocking sends under one deadline from its first byte.
+            sink =
+                new SessionFrameWriter(
+                    channel,
+                    SystemClock::elapsedRealtime,
+                    SESSION_RESPONSE_WRITE_BASE_TIMEOUT_MS,
+                    SessionPeerPolicy.MIN_COMMAND_BYTES_PER_SECOND);
+            // The handshake shares the accept deadline with the command it guards.
+            long baseDeadlineAtMs = SystemClock.elapsedRealtime() + SESSION_COMMAND_READ_BASE_TIMEOUT_MS;
+            byte[] serverNonce = new byte[32];
+            random.nextBytes(serverNonce);
+            SessionPeerPolicy.authenticatePeer(
+                channel, sink, SystemClock::elapsedRealtime, baseDeadlineAtMs, secret, serverNonce);
+            String[] parts =
+                SessionPeerPolicy.readSessionCommand(
+                        channel,
+                        SystemClock::elapsedRealtime,
+                        baseDeadlineAtMs,
+                        SessionPeerPolicy.MAX_COMMAND_LINE_BYTES)
+                    .trim()
+                    .split("\\s+", 3);
+            String action = parts.length > 0 ? parts[0] : "";
+            requestId = parts.length > 1 ? parts[1] : "";
+            if ("quit".equals(action)) {
+              writeSessionOkQuietly(sink, requestId);
+              return;
+            }
+            boolean automationCommand =
+                "input".equals(action) || "screenshot".equals(action)
+                    || "focus".equals(action) || "app".equals(action);
+            if (automationCommand || "viewport".equals(action) || "gesture".equals(action)) {
+              UiAutomation automation;
+              try {
+                automation = getConnectedUiAutomationUnchecked();
+              } catch (RuntimeException error) {
+                sink.write(SessionResponseWriter.errorFrame(requestId, error));
+                continue;
+              }
+              if (automationCommand) {
+                AutomationCommandHandler.writeSessionResponse(
+                    sink, requestId, action,
+                    parts.length > 2 ? parts[2] : "", automation, getContext());
+              } else if ("viewport".equals(action)) {
+                TouchCommandHandler.writeSessionViewport(sink, requestId, automation);
+              } else {
+                TouchCommandHandler.writeSessionGesture(
+                    sink, requestId, parts.length > 2 ? parts[2] : "", automation);
+              }
+              continue;
+            }
+            if (!"snapshot".equals(action) && !"snapshot-immediate".equals(action)
+                && !"snapshot-short-idle".equals(action)) {
+              sink.write(
+                  SessionResponseWriter.errorFrame(
+                      requestId, new IllegalArgumentException("unknown session command")));
+              continue;
+            }
+            writeSessionSnapshot(
+                sink,
                 requestId,
-                parts.length > 2 ? parts[2] : "",
-                getConnectedUiAutomationUnchecked());
-            continue;
+                waitForIdleQuietMs,
+                "snapshot-immediate".equals(action) ? 0
+                    : "snapshot-short-idle".equals(action) ? Math.min(waitForIdleTimeoutMs, SHORT_IDLE_TIMEOUT_MS)
+                    : waitForIdleTimeoutMs,
+                timeoutMs,
+                maxDepth,
+                maxNodes);
+          } catch (SessionPeerPolicy.CommandRejected rejection) {
+            // The frame cannot be dispatched, but the peer is entitled to one answer.
+            try {
+              sink.write(SessionResponseWriter.errorFrame(requestId, rejection));
+            } catch (IOException ignored) {
+              // A peer that will not take the error frame gets a closed connection.
+            }
+          } catch (IOException ignored) {
+            // Close the failed connection without appending another frame to a partial response.
           }
-          if (!"snapshot".equals(action)) {
-            SessionResponseWriter.writeSessionError(
-                socket.getOutputStream(),
-                requestId,
-                "java.lang.IllegalArgumentException",
-                "unknown session command");
-            continue;
-          }
-          writeSessionSnapshot(
-              socket.getOutputStream(),
-              requestId,
-              waitForIdleQuietMs,
-              waitForIdleTimeoutMs,
-              timeoutMs,
-              maxDepth,
-              maxNodes);
         }
       }
     }
   }
 
+  /**
+   * Admits only a peer positively identified as adbd: a credential read that fails, or answers with
+   * nothing, rejects.
+   */
+  private static boolean admitSessionPeer(LocalSocket socket) {
+    Credentials credentials;
+    try {
+      credentials = socket.getPeerCredentials();
+    } catch (Throwable error) {
+      return false;
+    }
+    return credentials != null && SessionPeerPolicy.isAdmittedPeer(credentials.getUid());
+  }
+
+  private static void writeSessionOkQuietly(
+      SessionResponseWriter.FrameSink sink, String requestId) {
+    try {
+      sink.write(SessionResponseWriter.okFrame(requestId));
+    } catch (IOException ignored) {
+      // A quit the peer never read still ends the session; the host reads release from the
+      // process exit, not from this acknowledgement.
+    }
+  }
+
+  /**
+   * Captures and encodes a snapshot inside the command failure boundary, so an out-of-memory while
+   * the frame is built fails only this request. The XML is encoded once, as the frame body.
+   */
   private void writeSessionSnapshot(
-      OutputStream output,
+      SessionResponseWriter.FrameSink sink,
       String requestId,
       long waitForIdleQuietMs,
       long waitForIdleTimeoutMs,
@@ -221,24 +337,21 @@ public final class SnapshotInstrumentation extends Instrumentation {
       int maxDepth,
       int maxNodes)
       throws IOException {
-    Bundle result = new Bundle();
-    putBaseMetadata(result, waitForIdleTimeoutMs, waitForIdleQuietMs, timeoutMs, maxDepth, maxNodes);
-    result.putString("requestId", requestId);
-    try {
-      long startedAtMs = System.currentTimeMillis();
-      AccessibilityTreeCapture.Result capture =
-          captureXml(waitForIdleQuietMs, waitForIdleTimeoutMs, timeoutMs, maxDepth, maxNodes);
-      result.putString("ok", "true");
-      putCaptureMetadata(result, capture, System.currentTimeMillis() - startedAtMs);
-      result.putString("byteLength", Integer.toString(capture.xml.getBytes(StandardCharsets.UTF_8).length));
-      SessionResponseWriter.writeSessionResponse(output, result, capture.xml);
-    } catch (Throwable error) {
-      SessionResponseWriter.writeSessionError(
-          output,
-          requestId,
-          error.getClass().getName(),
-          error.getMessage() == null ? error.getClass().getName() : error.getMessage());
-    }
+    SessionResponseWriter.respondOnce(
+        sink,
+        () -> {
+          Bundle result = new Bundle();
+          putBaseMetadata(
+              result, waitForIdleTimeoutMs, waitForIdleQuietMs, timeoutMs, maxDepth, maxNodes);
+          result.putString("requestId", requestId);
+          String xml =
+              captureInto(
+                  result, waitForIdleQuietMs, waitForIdleTimeoutMs, timeoutMs, maxDepth, maxNodes);
+          byte[] body = xml.getBytes(StandardCharsets.UTF_8);
+          result.putString("byteLength", Integer.toString(body.length));
+          return SessionResponseWriter.encodeSessionResponse(result, body);
+        },
+        error -> SessionResponseWriter.errorFrame(requestId, error));
   }
 
   private static String readStringArgument(Bundle arguments, String key) {
@@ -319,6 +432,28 @@ public final class SnapshotInstrumentation extends Instrumentation {
   }
 
   @SuppressWarnings("deprecation")
+  /** Captures the tree, records its metadata in result, and returns the XML. */
+  private String captureInto(
+      Bundle result,
+      long waitForIdleQuietMs,
+      long waitForIdleTimeoutMs,
+      long timeoutMs,
+      int maxDepth,
+      int maxNodes)
+      throws TimeoutException,
+          InterruptedException,
+          AccessibilityCaptureStabilizer.IncompleteCaptureException {
+    long startedAtMs = System.currentTimeMillis();
+    DisplayExtent.Extent beforeDump = DisplayExtent.read(getContext());
+    AccessibilityTreeCapture.Result capture =
+        captureXml(waitForIdleQuietMs, waitForIdleTimeoutMs, timeoutMs, maxDepth, maxNodes);
+    DisplayExtent.Extent display =
+        DisplayExtent.whenBothAgree(beforeDump, DisplayExtent.read(getContext()));
+    result.putString("ok", "true");
+    putCaptureMetadata(result, capture, display, System.currentTimeMillis() - startedAtMs);
+    return capture.xml;
+  }
+
   private AccessibilityTreeCapture.Result captureXml(
       long waitForIdleQuietMs,
       long waitForIdleTimeoutMs,
@@ -329,18 +464,7 @@ public final class SnapshotInstrumentation extends Instrumentation {
           InterruptedException,
           AccessibilityCaptureStabilizer.IncompleteCaptureException {
     UiAutomation automation = getConnectedUiAutomation(timeoutMs);
-    AccessibilityTreeCapture.enableInteractiveWindowRetrieval(automation);
-    if (waitForIdleTimeoutMs > 0) {
-      try {
-        // Best-effort settle: wait for the accessibility stream to become idle, but require only
-        // a short quiet window once it does. Using the full timeout as the quiet window made every
-        // stable snapshot pay a fixed 500 ms tax.
-        long quietMs = Math.min(waitForIdleQuietMs, waitForIdleTimeoutMs);
-        automation.waitForIdle(quietMs, waitForIdleTimeoutMs);
-      } catch (TimeoutException ignored) {
-        // Busy or animated apps can still expose a usable root; capture whatever is available.
-      }
-    }
+    AccessibilityTreeCapture.prepare(automation, waitForIdleQuietMs, waitForIdleTimeoutMs);
     return AccessibilityTreeCapture.capture(
         automation, maxDepth, maxNodes, ROOT_CAPTURE_STABILIZATION_TIMEOUT_MS);
   }
@@ -351,7 +475,12 @@ public final class SnapshotInstrumentation extends Instrumentation {
   }
 
   private UiAutomation tryGetConnectedUiAutomation() {
-    UiAutomation automation = getUiAutomation();
+    UiAutomation automation;
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      automation = getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
+    } else {
+      automation = getUiAutomation();
+    }
     if (automation == null) {
       return null;
     }

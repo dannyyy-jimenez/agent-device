@@ -1,8 +1,8 @@
 export type EconomySample = { text: string } | { data: unknown };
 
-// Rendered @ref token grammar (optionally generation-pinned, e.g. `@e12~s3`).
+// Rendered @ref token grammar (optionally generation-pinned, e.g. `@e12-s3`).
 // Shared so ref counting and the routine-workflow oracle agree on what a ref is.
-export const REF_TOKEN_PATTERN = /@e\d+(?:~s\d+)?/g;
+export const REF_TOKEN_PATTERN = /@e\d+(?:-s\d+)?/g;
 
 export type EconomyMetrics = {
   bytes: number;
@@ -29,10 +29,25 @@ export function measureEconomySample(sample: EconomySample): EconomyMetrics {
   return {
     bytes: Buffer.byteLength(serialized),
     lines: 1,
-    refs: counters.refs,
+    refs: counters.refs + textOnlyToolResultRefs(sample.data),
     hints: counters.hints,
     shape,
   };
+}
+
+/**
+ * A text-only MCP tool result carries its refs in the text the model reads. A result with
+ * structuredContent counts its refs there, so no ref is counted twice.
+ */
+function textOnlyToolResultRefs(data: unknown): number {
+  if (!data || typeof data !== 'object' || 'structuredContent' in data) return 0;
+  const content = (data as { content?: unknown }).content;
+  if (!Array.isArray(content)) return 0;
+  const text = content
+    .map((entry) => (entry as { text?: unknown }).text)
+    .filter((entry): entry is string => typeof entry === 'string')
+    .join('\n');
+  return new Set(text.match(REF_TOKEN_PATTERN) ?? []).size;
 }
 
 function collectShape(

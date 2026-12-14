@@ -1,4 +1,11 @@
-import type { DeviceBinding, RuntimeOperationFact } from '@agent-device/contracts/platform-runtime';
+import {
+  type DeviceBinding,
+  type RuntimeOperationFact,
+  PLATFORM_RUNTIME_REASONS,
+  localRuntimeOwner,
+  unavailableFact,
+  whenAdmitted,
+} from '@agent-device/contracts/platform-runtime';
 import type {
   PlatformRuntimeHost,
   PlatformRuntimeOperations,
@@ -7,37 +14,27 @@ import type {
 import {
   applicationLifecycleOperationFacts,
   availableApplicationLifecycleOperations,
+  type ApplicationLifecycleRuntimeOperations,
 } from '@agent-device/contracts/application-lifecycle-runtime';
 import { backRuntimeOperationFacts } from '@agent-device/contracts/back-runtime';
 import { elementTextRuntimeOperationFacts } from '@agent-device/contracts/element-text-runtime';
-import {
-  bindLocalFocusInteractor,
-  focusRuntimeOperationFacts,
-} from '@agent-device/contracts/focus-runtime';
+import { focusRuntimeOperationFacts } from '@agent-device/contracts/focus-runtime';
 import { TARGET_AUTHORED_DRAG_UNSUPPORTED_HINT } from '@agent-device/contracts/gesture-admission';
-import {
-  bindLocalGestureInteractor,
-  gestureRuntimeOperationFacts,
-} from '@agent-device/contracts/gesture-runtime';
-import {
-  bindLocalScrollInteractor,
-  scrollRuntimeOperationFacts,
-} from '@agent-device/contracts/scroll-runtime';
-import { homeRuntimeOperationFacts } from '@agent-device/contracts/home-runtime';
-import { bindAdmittedLocalInteractorOperations } from '@agent-device/contracts/interactor-operation-catalog';
+import { gestureRuntimeOperationFacts } from '@agent-device/contracts/gesture-runtime';
+import { scrollRuntimeOperationFacts } from '@agent-device/contracts/scroll-runtime';
+import { bindLocalInteractorOperationSet } from '@agent-device/contracts/local-interactor-operation-set';
 import { alertRuntimeOperationFacts } from '@agent-device/contracts/alert-runtime';
 import { appEventRuntimeOperationFacts } from '@agent-device/contracts/app-event-runtime';
 import { settingsRuntimeOperationFacts } from '@agent-device/contracts/settings-runtime';
-import { appSwitcherRuntimeOperationFacts } from '@agent-device/contracts/app-switcher-runtime';
+import { systemButtonRuntimeOperationFacts } from '@agent-device/contracts/system-button-runtime';
 import { clipboardRuntimeOperationFacts } from '@agent-device/contracts/clipboard-runtime';
 import { keyboardRuntimeOperationFacts } from '@agent-device/contracts/keyboard-runtime';
 import { orientationRuntimeOperationFacts } from '@agent-device/contracts/orientation-runtime';
 import { audioProbeRuntimeOperationFacts } from '@agent-device/contracts/audio-probe-runtime';
 import { perfRuntimeOperationFacts } from '@agent-device/contracts/perf-runtime';
-import { localRuntimeOwner, whenAdmitted } from '@agent-device/contracts/platform-runtime';
 import {
-  bindLocalScreenshotInteractor,
   screenshotRuntimeOperationFacts,
+  defaultCaptureOnly,
 } from '@agent-device/contracts/screenshot-runtime';
 import { selectorObservationRuntimeOperationFacts } from '@agent-device/contracts/selector-observation-runtime';
 import {
@@ -45,93 +42,81 @@ import {
   snapshotRuntimeOperationFacts,
 } from '@agent-device/contracts/snapshot-runtime';
 import { tvRemoteRuntimeOperationFacts } from '@agent-device/contracts/tv-remote-runtime';
-import {
-  bindLocalTypeTextInteractor,
-  typeTextRuntimeOperationFacts,
-} from '@agent-device/contracts/type-text-runtime';
-import {
-  bindLocalTouchInteractor,
-  touchRuntimeOperationFacts,
-} from '@agent-device/contracts/touch-runtime';
+import { typeTextRuntimeOperationFacts } from '@agent-device/contracts/type-text-runtime';
+import { touchRuntimeOperationFacts } from '@agent-device/contracts/touch-runtime';
 import { viewportRuntimeOperationFacts } from '@agent-device/contracts/viewport-runtime';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { createHarmonyAppLogRuntime } from './logs/runtime.ts';
 import { createHarmonyPerfOperations } from './perf/runtime.ts';
 import {
+  createHarmonyRecordingHost,
   createHarmonyScreenRecordingOperations,
   harmonyScreenRecordingFacts,
 } from './recording/runtime.ts';
-import { readHarmonyAppState } from './app-state.ts';
-import { bindHarmonyApplicationLifecycle } from './lifecycle.ts';
+import { probeHarmonyForegroundBundle, readHarmonyAppState } from './app-state.ts';
+import type { HarmonyToolbox } from './toolbox.ts';
+import type { HarmonyHdcRunner } from './hdc.ts';
+import { requireHarmonyPlainLaunchArgs, verifyHarmonyOpenForeground } from './app-lifecycle.ts';
+import {
+  bindLocalDirectApplicationLifecycle,
+  type DirectApplicationLifecycleParams,
+  type LocalApplicationLifecycleInteractorResolver,
+} from '@agent-device/contracts/application-lifecycle-interaction';
 import {
   createHarmonyAppDeploymentOperations,
   harmonyAppDeploymentFacts,
 } from './deployment/runtime.ts';
 
 const owner = localRuntimeOwner('harmonyos');
-const elementTextUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: 'HarmonyOS reads element text from the captured tree only.',
-} as const);
+const elementTextUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'HarmonyOS reads element text from the captured tree only.',
+);
 /** Focus is available on the two HarmonyOS target kinds HDC can drive. */
-const focusKindUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'focus is supported on HarmonyOS emulators and physical devices.',
-} as const);
+const focusKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'focus is supported on HarmonyOS emulators and physical devices.',
+);
 const available = Object.freeze({ available: true } as const);
-const unavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-} as const);
-const appStateUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'HarmonyOS appstate is supported only for HarmonyOS emulators and devices.',
-} as const);
-const prepareUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: 'Apple runner preparation is supported only for Apple targets.',
-} as const);
+const unavailable = unavailableFact(PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason);
+const appStateUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'HarmonyOS appstate is supported only for HarmonyOS emulators and devices.',
+);
+const prepareUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'Apple runner preparation is supported only for Apple targets.',
+);
 
 const lifecycleAvailable = Object.freeze({ available: true } as const);
-const openTargetKindUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'open is supported only for HarmonyOS emulators and devices.',
-} as const);
-const closeTargetKindUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'close is supported only for HarmonyOS emulators and devices.',
-} as const);
-const portReverseUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Port reverse is supported only by an owning provider runtime.',
-} as const);
-const snapshotKindUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'snapshot is supported only for HarmonyOS emulators and devices.',
-} as const);
-const screenshotKindUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'screenshot is supported only for HarmonyOS emulators and devices.',
-} as const);
-const snapshotCustomActionsUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: 'Re-run without --actions, or target an iOS simulator.',
-} as const);
-const viewportUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: 'viewport resizes web targets only (--platform web).',
-} as const);
+const openTargetKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'open is supported only for HarmonyOS emulators and devices.',
+);
+const closeTargetKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'close is supported only for HarmonyOS emulators and devices.',
+);
+const portReverseUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Port reverse is supported only by an owning provider runtime.',
+);
+const snapshotKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'snapshot is supported only for HarmonyOS emulators and devices.',
+);
+const screenshotKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'screenshot is supported only for HarmonyOS emulators and devices.',
+);
+const snapshotCustomActionsUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'Re-run without --actions, or target an iOS simulator.',
+);
+const viewportUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'viewport resizes web targets only (--platform web).',
+);
 
 function harmonyLifecycleFacts(device: DeviceInfo) {
   const openTarget = harmonyOpenTargetFact(device);
@@ -149,6 +134,41 @@ function harmonyLifecycleFacts(device: DeviceInfo) {
   });
 }
 
+/**
+ * The HarmonyOS lifecycle binding: the shared direct dispatch, plus a foreground verification
+ * after each open. `aa start` reports an accepted launch, not a visible app, so the verification
+ * turns a launch that a lock screen kept invisible into a typed fact on the outcome.
+ */
+function harmonyOpenVerifiedLifecycle(params: {
+  host: { resolve: LocalApplicationLifecycleInteractorResolver };
+  hdc: HarmonyHdcRunner;
+  device: DeviceInfo;
+  signal: AbortSignal;
+  readForegroundBundle?: DirectApplicationLifecycleParams['readForegroundBundle'];
+}): ApplicationLifecycleRuntimeOperations {
+  const direct = bindLocalDirectApplicationLifecycle({
+    owner: 'HarmonyOS',
+    openTargetIdentity: 'bundle-id',
+    host: params.host,
+    device: params.device,
+    signal: params.signal,
+    readForegroundBundle: params.readForegroundBundle,
+  });
+  return {
+    ...direct,
+    openApplication: async (input) => {
+      requireHarmonyPlainLaunchArgs(input.execution.launchArgs);
+      return await verifyHarmonyOpenForeground(
+        params.hdc,
+        input,
+        await direct.openApplication(input),
+        params.device,
+        params.signal,
+      );
+    },
+  };
+}
+
 function harmonyOpenTargetFact(device: DeviceInfo) {
   return device.kind === 'emulator' || device.kind === 'device'
     ? lifecycleAvailable
@@ -161,24 +181,21 @@ function harmonyCloseTargetFact(device: DeviceInfo) {
     : closeTargetKindUnavailable;
 }
 
-const gestureKindUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'Gestures are supported on HarmonyOS emulators and physical devices.',
-} as const);
+const gestureKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'Gestures are supported on HarmonyOS emulators and physical devices.',
+);
 /**
  * hdc synthesizes one contact. The retired admission refused two-contact synthesis on every
  * platform that is neither Android nor Apple, with no hint — that is this cell.
  */
-const multiTouchUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-} as const);
-const targetAuthoredDragUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: TARGET_AUTHORED_DRAG_UNSUPPORTED_HINT,
-} as const);
+const multiTouchUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+);
+const targetAuthoredDragUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  TARGET_AUTHORED_DRAG_UNSUPPORTED_HINT,
+);
 
 function harmonyGestureFact(device: DeviceInfo): RuntimeOperationFact {
   return device.kind === 'emulator' || device.kind === 'device'
@@ -191,27 +208,31 @@ function harmonyFocusFact(device: DeviceInfo): RuntimeOperationFact {
 }
 
 /** Public orientation and TV-remote operations are not supported by the HarmonyOS owner. */
-const harmonyPlatformLeafUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-} as const);
+const harmonyPlatformLeafUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+);
+const harmonySettingUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'HarmonyOS supports settings clear-app-state only.',
+);
 
 /** Android's live IME status read has no HarmonyOS counterpart (parity with the retired leaf,
  * which rejected `status`/`get` on every non-Android family). */
-const harmonyKeyboardStatusUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: 'keyboard status/get is not available through the public HarmonyOS HDC API; use keyboard dismiss or enter',
-} as const);
+const harmonyKeyboardStatusUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'keyboard status/get is not available through the public HarmonyOS HDC API; use keyboard dismiss or enter',
+);
 
-const audioProbeUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: 'audio is supported for web browser sessions, macOS sessions, iOS simulators, and Android emulators on macOS hosts',
-} as const);
+const audioProbeUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'audio is supported for web browser sessions, macOS sessions, iOS simulators, and Android emulators on macOS hosts',
+);
 
-export function createHarmonyPlatformRuntime(host: PlatformRuntimeHost): PlatformRuntimeOwner {
-  const appLogs = createHarmonyAppLogRuntime(host);
+export function createHarmonyPlatformRuntime(
+  host: PlatformRuntimeHost,
+  toolbox: HarmonyToolbox,
+): PlatformRuntimeOwner {
+  const appLogs = createHarmonyAppLogRuntime(host, toolbox);
   const inspectFacts = async (device: Parameters<typeof appLogs.inspectFacts>[0]) => {
     const logs = await appLogs.inspectFacts(device);
     const deployment = harmonyAppDeploymentFacts(device);
@@ -226,6 +247,9 @@ export function createHarmonyPlatformRuntime(host: PlatformRuntimeHost): Platfor
         screenRecordingStart: recordingFacts,
         screenRecordingReattach: recordingFacts,
         screenRecordingCleanup: recordingFacts,
+        accessibilityAudit: unavailableFact(
+          PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+        ),
         ...snapshotRuntimeOperationFacts({
           capture:
             device.kind === 'emulator' || device.kind === 'device'
@@ -243,16 +267,18 @@ export function createHarmonyPlatformRuntime(host: PlatformRuntimeHost): Platfor
               ? available
               : screenshotKindUnavailable,
         }),
-        // No native text reading: every text wait on this owner polls the canonical tree.
+        // No native text reading: every text wait on this owner polls the canonical tree. No live
+        // selector read either: the off-screen guard refuses on the capture's verdict unchanged.
         ...selectorObservationRuntimeOperationFacts({
           findText: snapshotKindUnavailable,
-          findSelector: snapshotKindUnavailable,
+          querySelector: snapshotKindUnavailable,
         }),
         ...viewportRuntimeOperationFacts({ setViewport: viewportUnavailable }),
         ...focusRuntimeOperationFacts({ focus: harmonyFocusFact(device) }),
         // Gestures share focus's HDC-driven kind cell; only the two tiers HDC cannot synthesize
         // are refused.
         ...gestureRuntimeOperationFacts({
+          unsupported: gestureKindUnavailable,
           plan: harmonyGestureFact(device),
           directionalFling: harmonyGestureFact(device),
           multiTouch: multiTouchUnavailable,
@@ -272,13 +298,24 @@ export function createHarmonyPlatformRuntime(host: PlatformRuntimeHost): Platfor
         // the legacy dispatch already did after its Apple-runner attempt failed.
         ...elementTextRuntimeOperationFacts({ readTextAtPoint: elementTextUnavailable }),
         ...backRuntimeOperationFacts({ back: harmonyFocusFact(device) }),
-        ...homeRuntimeOperationFacts({ home: harmonyFocusFact(device) }),
-        // App switcher rides the same HDC-driven key input as home, so it shares that cell.
-        ...appSwitcherRuntimeOperationFacts({ appSwitcher: harmonyFocusFact(device) }),
+        // Home and the app switcher ride the same HDC-driven key input; no other system button
+        // has a HarmonyOS control for HDC to press.
+        ...systemButtonRuntimeOperationFacts({
+          unsupported: harmonyPlatformLeafUnavailable,
+          home: harmonyFocusFact(device),
+          appSwitcher: harmonyFocusFact(device),
+        }),
+        // HarmonyOS devices have no foldable hinge control for HDC to pose.
+        setFoldPose: harmonyPlatformLeafUnavailable,
+        // HDC has no telephony control to simulate a call or text message.
+        sendTelephonyEvent: harmonyPlatformLeafUnavailable,
         // HarmonyOS has no trigger-app-event implementation.
         ...appEventRuntimeOperationFacts({ triggerAppEvent: harmonyPlatformLeafUnavailable }),
-        // The HDC-driven settings surface shares the interaction kind gate.
-        ...settingsRuntimeOperationFacts({ setSetting: harmonyFocusFact(device) }),
+        ...settingsRuntimeOperationFacts({
+          target: harmonyFocusFact(device),
+          unsupported: harmonySettingUnavailable,
+          write: { 'clear-app-state': available },
+        }),
         // HarmonyOS exposes no alert automation operation.
         ...alertRuntimeOperationFacts({
           read: harmonyPlatformLeafUnavailable,
@@ -288,16 +325,15 @@ export function createHarmonyPlatformRuntime(host: PlatformRuntimeHost): Platfor
         }),
         ...orientationRuntimeOperationFacts({ orientation: harmonyPlatformLeafUnavailable }),
         ...tvRemoteRuntimeOperationFacts({ tvRemote: harmonyPlatformLeafUnavailable }),
+        // HDC drives dismissal and the enter key; any other keyboard operation is a leaf gap.
         ...keyboardRuntimeOperationFacts({
+          unsupported: harmonyPlatformLeafUnavailable,
           status: harmonyKeyboardStatusUnavailable,
           dismiss: harmonyFocusFact(device),
           enter: harmonyFocusFact(device),
         }),
         // HarmonyOS exposes no clipboard automation operation.
-        ...clipboardRuntimeOperationFacts({
-          read: harmonyPlatformLeafUnavailable,
-          write: harmonyPlatformLeafUnavailable,
-        }),
+        ...clipboardRuntimeOperationFacts({ unsupported: harmonyPlatformLeafUnavailable }),
         ...audioProbeRuntimeOperationFacts({
           capture: audioProbeUnavailable,
           query: audioProbeUnavailable,
@@ -333,20 +369,20 @@ export function createHarmonyPlatformRuntime(host: PlatformRuntimeHost): Platfor
         operations: Object.freeze({
           ...logs.operations,
           ...createHarmonyAppDeploymentOperations({
-            commands: host.commands,
+            toolbox,
             device: request.device,
             signal: request.scope.signal,
           }),
           ...(facts.operations.appState.available
             ? {
                 appState: async () =>
-                  await readHarmonyAppState(request.device, request.scope.signal),
+                  await readHarmonyAppState(toolbox.hdc, request.device, request.scope.signal),
               }
             : {}),
           ensureReady: async () => ({ ...request.device, booted: true }),
           ...(recordingFacts.available
             ? createHarmonyScreenRecordingOperations({
-                host,
+                host: createHarmonyRecordingHost(host, toolbox),
                 device: request.device,
                 owner,
                 signal: request.scope.signal,
@@ -359,74 +395,40 @@ export function createHarmonyPlatformRuntime(host: PlatformRuntimeHost): Platfor
                 resolveInteractor: host.localInteractors.resolve,
               })
             : {}),
-          ...(facts.operations.captureScreenshot.available
-            ? bindLocalScreenshotInteractor({
-                device: request.device,
-                signal: request.scope.signal,
-                resolveInteractor: host.localInteractors.resolve,
-              })
-            : {}),
-          ...(facts.operations.focusPoint.available
-            ? bindLocalFocusInteractor({
-                device: request.device,
-                signal: request.scope.signal,
-                resolveInteractor: host.localInteractors.resolve,
-              })
-            : {}),
-          ...(facts.operations.typeText.available
-            ? bindLocalTypeTextInteractor({
-                device: request.device,
-                signal: request.scope.signal,
-                resolveInteractor: host.localInteractors.resolve,
-              })
-            : {}),
-          ...bindLocalGestureInteractor({
-            device: request.device,
-            signal: request.scope.signal,
-            facts: facts.operations,
-            resolveInteractor: host.localInteractors.resolve,
-          }),
-          ...(facts.operations.scrollDirection.available
-            ? bindLocalScrollInteractor({
-                device: request.device,
-                signal: request.scope.signal,
-                resolveInteractor: host.localInteractors.resolve,
-              })
-            : {}),
-          ...bindAdmittedLocalInteractorOperations({
+          ...bindLocalInteractorOperationSet({
             device: request.device,
             signal: request.scope.signal,
             resolveInteractor: host.localInteractors.resolve,
             facts: facts.operations,
+            captureCapabilities: defaultCaptureOnly('a HarmonyOS device captures through hdc'),
+            pause: async (milliseconds) =>
+              await host.clock.sleep(milliseconds, request.scope.signal),
           }),
           ...whenAdmitted(facts.operations.perfFrames, () =>
             createHarmonyPerfOperations({
-              resolveHost: () => host.perf.harmony,
+              hdc: toolbox.hdc,
               device: request.device,
-            }),
-          ),
-          ...whenAdmitted(facts.operations.tapPoint, () =>
-            bindLocalTouchInteractor({
-              device: request.device,
-              signal: request.scope.signal,
-              resolveInteractor: host.localInteractors.resolve,
-              facts: facts.operations,
-              pause: async (milliseconds) =>
-                await host.clock.sleep(milliseconds, request.scope.signal),
             }),
           ),
           listApps: async (input: { device: DeviceInfo; filter: 'all' | 'user-installed' }) => {
             request.scope.signal.throwIfAborted();
             const { listHarmonyApps } = await import('./app-lifecycle.ts');
             return (
-              await listHarmonyApps(input.device, input.filter, { signal: request.scope.signal })
+              await listHarmonyApps(toolbox.hdc, input.device, input.filter, {
+                signal: request.scope.signal,
+              })
             ).map((app) => ({ id: app.package, name: app.name }));
           },
           ...availableApplicationLifecycleOperations(
-            bindHarmonyApplicationLifecycle({
+            harmonyOpenVerifiedLifecycle({
+              hdc: toolbox.hdc,
               host: host.localInteractors,
               device: request.device,
               signal: request.scope.signal,
+              readForegroundBundle: (signal, requestDeadlineAtMs) =>
+                probeHarmonyForegroundBundle(toolbox.hdc, request.device, signal, {
+                  deadlineAtMs: requestDeadlineAtMs,
+                }),
             }),
             facts.operations,
           ),

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import { assertRpcError, assertRpcOk } from './assertions.ts';
-import { PROVIDER_SCENARIO_IOS_SIMULATOR } from './fixtures.ts';
+import { FIRST_SCREEN_NODES, PROVIDER_SCENARIO_IOS_SIMULATOR } from './fixtures.ts';
 import { createProviderScenarioHarness, withProviderScenarioResource } from './harness.ts';
 import {
   createAppleRunnerProviderFromTranscript,
@@ -62,7 +62,7 @@ const MAGIC_CODE_NODES = [
   },
 ];
 
-function snapshotEntry(nodes = NODES): ProviderScenarioProviderEntry {
+function snapshotEntry(nodes: readonly unknown[] = NODES): ProviderScenarioProviderEntry {
   return {
     command: 'ios.runner.snapshot',
     deviceId: DEVICE_ID,
@@ -82,6 +82,9 @@ function tapEntry(x: number, y: number): ProviderScenarioProviderEntry {
 
 test('Provider-backed integration iOS @refs reject after a selector press replaces the tree', async () => {
   const runnerTranscript = createProviderTranscript([
+    // The first capture after open settles over a quiet pair of first-screen reads.
+    snapshotEntry(FIRST_SCREEN_NODES),
+    snapshotEntry(FIRST_SCREEN_NODES),
     // snapshot -i: issues refs to the client
     snapshotEntry(),
     // press label=Continue: selector resolution capture replaces the stored tree
@@ -116,6 +119,7 @@ test('Provider-backed integration iOS @refs reject after a selector press replac
         udid: DEVICE_ID,
       });
       assertRpcOk(open);
+      assertRpcOk(await daemon.callCommand('snapshot'));
 
       const snapshot = await daemon.callCommand('snapshot', [], {
         snapshotInteractiveOnly: true,
@@ -127,7 +131,7 @@ test('Provider-backed integration iOS @refs reject after a selector press replac
       assert.equal(selectorData.warning, undefined);
 
       const stalePress = await daemon.callCommand('press', ['@e2'], {});
-      assertRpcError(stalePress, 'COMMAND_FAILED', /Ref @e2 belongs to an expired ref frame/);
+      assertRpcError(stalePress, 500, 'COMMAND_FAILED', /Ref @e2 belongs to an expired ref frame/);
       assert.equal(
         (stalePress.json?.error?.data?.details as Record<string, unknown>)?.reason,
         'ref_frame_expired',
@@ -149,6 +153,9 @@ test('Provider-backed integration iOS @refs reject after a selector press replac
 
 test('Provider-backed iOS press rejects a stale ref after navigation', async () => {
   const runnerTranscript = createProviderTranscript([
+    // The first capture after open settles over a quiet pair of first-screen reads.
+    snapshotEntry(FIRST_SCREEN_NODES),
+    snapshotEntry(FIRST_SCREEN_NODES),
     // snapshot -i: @e3 is Verify on the magic-code screen.
     snapshotEntry(MAGIC_CODE_NODES),
     // press label=Back: the pre-action capture still sees that screen.
@@ -180,6 +187,7 @@ test('Provider-backed iOS press rejects a stale ref after navigation', async () 
           udid: DEVICE_ID,
         }),
       );
+      assertRpcOk(await daemon.callCommand('snapshot'));
       assertRpcOk(
         await daemon.callCommand('snapshot', [], {
           snapshotInteractiveOnly: true,
@@ -188,7 +196,7 @@ test('Provider-backed iOS press rejects a stale ref after navigation', async () 
       assertRpcOk(await daemon.callCommand('press', ['label=Back'], {}));
 
       const stalePress = await daemon.callCommand('press', ['@e3'], {});
-      assertRpcError(stalePress, 'COMMAND_FAILED', /Ref @e3 belongs to an expired ref frame/);
+      assertRpcError(stalePress, 500, 'COMMAND_FAILED', /Ref @e3 belongs to an expired ref frame/);
       assert.equal(
         (stalePress.json?.error?.data?.details as Record<string, unknown>)?.reason,
         'ref_frame_expired',

@@ -4,28 +4,29 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { createServer, type Server } from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { type CliJsonResult, formatResultDebug, runBuiltCliJson } from './cli-json.ts';
 import { assertPngDimensions, assertPngFile } from './provider-scenarios/assertions.ts';
 import { runCleanupWithCoverageReport } from './web-e2e/coverage-report.ts';
+import {
+  installWebPluginForSmoke,
+  stopWebPluginSmokeDaemon,
+} from './web-e2e/web-plugin-artifact.ts';
+import { runLiveFillScenario } from './web-e2e/fill-scenario.ts';
 import { assertNoDaemonLeaks } from './support/daemon-leak-oracle.ts';
+import { webSelectionFixture } from '../../src/platform-runtime-web-provider.fixtures.ts';
 import {
-  getManagedAgentBrowserStatus,
-  inspectManagedAgentBrowserProcesses,
-  summarizeAgentBrowserProcesses,
-  type AgentBrowserProcessSummary,
-  type AgentBrowserToolStatus,
-} from '@agent-device/platform-web';
-import {
-  stopProcessForTakeover,
+  stopDaemonProcess,
   waitForDaemonExit,
   type DaemonProcessIdentity,
-} from '../../src/daemon/daemon-process.ts';
+} from '@agent-device/daemon-contracts/daemon-process';
 import {
   expandProcessTree,
   isProcessAlive,
   listHostProcesses,
   readProcessStartTime,
-  stopPidsWithEscalation,
+  readProcessIdentities,
+  stopProcessAndConfirmExit,
 } from '@agent-device/host-kit/process';
 
 const TEST_NAME = 'live web platform e2e smoke';
@@ -78,6 +79,7 @@ test('web shutdown cleanup reaps the exact daemon that survived graceful shutdow
   child.on('message', (message) => {
     if (message === 'sigterm-ignored') ignoredSigterm = true;
   });
+  const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
 
   const daemonStartTime = readProcessStartTime(daemonPid);
   assert.ok(daemonStartTime, 'expected the fake daemon to report a start time');
@@ -101,6 +103,13 @@ test('web shutdown cleanup reaps the exact daemon that survived graceful shutdow
     true,
     'expected cleanup to escalate after the child ignored SIGTERM',
   );
+  // The killed child stays a zombie, alive to kill(pid, 0), until this process reaps it on exit.
+  const bound = new AbortController();
+  await Promise.race([
+    exited,
+    delay(5_000, undefined, { signal: bound.signal }).catch(() => undefined),
+  ]);
+  bound.abort();
   assert.equal(isProcessAlive(daemonPid), false);
 });
 
@@ -138,6 +147,16 @@ test(
   },
 );
 
+test(
+  'live web coordinate fill selects in the page and refuses what it cannot confirm',
+  {
+    skip: WEB_E2E_ENABLED
+      ? false
+      : 'Set AGENT_DEVICE_WEB_E2E=1 to run the managed web backend smoke.',
+  },
+  runLiveFillScenario,
+);
+
 // #1868: teardownSessionResources gained a best-effort web-close step so a daemon shutdown (or
 // an expired-session reap) tells agent-browser to close its Chrome fleet immediately instead of
 // leaving it for agent-browser's own multi-minute idle timer. The unit tests around
@@ -166,19 +185,19 @@ async function runWebShutdownSmoke(context: WebSmokeContext): Promise<void> {
   // above (including the very failure this test exists to catch: processes still alive when the
   // fix regresses) can never leave a daemon or a Chrome fleet running on the host afterward.
   let daemonIdentity: DaemonProcessIdentity | undefined;
-  let status: AgentBrowserToolStatus | undefined;
+  let inspect: InspectManagedBrowserProcesses | undefined;
   try {
+    await installWebPluginForSmoke(context.env);
     await runStep(context, 'set up managed web backend', ['web', 'setup', '--json']);
     await runStep(context, 'open local fixture', ['open', context.url, ...context.common]);
 
     const stateDir = context.env.AGENT_DEVICE_STATE_DIR;
     assert.ok(stateDir, 'expected the smoke context to configure a state dir');
-    status = await getManagedAgentBrowserStatus({ stateDir });
-
-    const before = await inspectManagedAgentBrowserProcesses(status);
+    inspect = inspectManagedBrowserProcesses(context.env, stateDir);
+    const before = await inspect();
     assert.ok(
       before.count > 0,
-      `expected the managed browser fleet to be running after open, found none: ${formatProcessSummary(before)}`,
+      `expected the managed browser fleet to be running after open, found none: ${JSON.stringify(before)}`,
     );
 
     const daemonPid = readDaemonPid(stateDir);
@@ -192,7 +211,7 @@ async function runWebShutdownSmoke(context: WebSmokeContext): Promise<void> {
     process.kill(daemonPid, 'SIGTERM');
 
     const [after, daemonExit] = await Promise.all([
-      settleManagedBrowserProcesses(status),
+      settleManagedBrowserProcesses(inspect),
       waitForDaemonExit(daemonIdentity, {
         timeoutMs: WEB_SHUTDOWN_SETTLE_TIMEOUT_MS,
         pollMs: WEB_SHUTDOWN_SETTLE_POLL_MS,
@@ -201,7 +220,7 @@ async function runWebShutdownSmoke(context: WebSmokeContext): Promise<void> {
     assert.equal(
       after.count,
       0,
-      `expected zero owned Chrome processes after daemon shutdown, found: ${formatProcessSummary(after)}`,
+      `expected zero owned Chrome processes after daemon shutdown, found: ${JSON.stringify(after)}`,
     );
     assert.equal(
       daemonExit.exited,
@@ -213,12 +232,12 @@ async function runWebShutdownSmoke(context: WebSmokeContext): Promise<void> {
     // state-dir residue either, on top of the process-level proof above.
     await assertNoDaemonLeaks({ stateDir, daemonPids: [daemonPid], phase: 'after-shutdown' });
   } finally {
-    await cleanupWebShutdownSmoke(context, daemonIdentity, status);
+    await cleanupWebShutdownSmoke(context, daemonIdentity, inspect);
   }
 }
 
 // Best-effort and independent of how far the `try` block got: a daemon that survived SIGTERM
-// (stopProcessForTakeover escalates to SIGKILL) and a Chrome fleet that outlived it (a forceful
+// (stopDaemonProcess escalates to SIGKILL) and a Chrome fleet that outlived it (a forceful
 // reap, not cleanupManagedAgentBrowserOrphans — see forceKillManagedBrowserProcesses) are reaped
 // here regardless of which assertion above failed, or whether none did. Mirrors cleanupWebSmoke's
 // AggregateError shape so a cleanup failure never silently swallows the assertion failure it ran
@@ -226,7 +245,7 @@ async function runWebShutdownSmoke(context: WebSmokeContext): Promise<void> {
 async function cleanupWebShutdownSmoke(
   context: WebSmokeContext,
   daemonIdentity: DaemonProcessIdentity | undefined,
-  status: AgentBrowserToolStatus | undefined,
+  inspect: InspectManagedBrowserProcesses | undefined,
   timeouts = {
     termTimeoutMs: WEB_SHUTDOWN_CLEANUP_TIMEOUT_MS,
     killTimeoutMs: WEB_SHUTDOWN_CLEANUP_TIMEOUT_MS,
@@ -235,18 +254,14 @@ async function cleanupWebShutdownSmoke(
   const errors: unknown[] = [];
   if (daemonIdentity !== undefined) {
     try {
-      await stopProcessForTakeover(daemonIdentity.pid, {
-        termTimeoutMs: timeouts.termTimeoutMs,
-        killTimeoutMs: timeouts.killTimeoutMs,
-        expectedStartTime: daemonIdentity.startTime,
-      });
+      await stopWebSmokeDaemon(daemonIdentity, timeouts);
     } catch (error) {
       errors.push(error);
     }
   }
-  if (status) {
+  if (inspect) {
     try {
-      await forceKillManagedBrowserProcesses(status);
+      await forceKillManagedBrowserProcesses(inspect);
     } catch (error) {
       errors.push(error);
     }
@@ -260,6 +275,16 @@ async function cleanupWebShutdownSmoke(
   if (errors.length > 1) throw new AggregateError(errors, 'web shutdown smoke cleanup failed');
 }
 
+async function stopWebSmokeDaemon(
+  identity: DaemonProcessIdentity,
+  timeouts: { termTimeoutMs: number; killTimeoutMs: number },
+): Promise<void> {
+  const termination = await stopDaemonProcess(identity, { mode: 'graceful', ...timeouts });
+  if (termination.status === 'retained') {
+    throw new Error(`Daemon cleanup retained the process: ${termination.reason}`);
+  }
+}
+
 // Deliberately NOT cleanupManagedAgentBrowserOrphans: that function exists to leave an actively
 // used fleet alone, and skips killing anything once it sees activity inside the (here, minutes-
 // long) idle window — precisely the state this test's own fleet is always in. A forced safety-net
@@ -267,18 +292,33 @@ async function cleanupWebShutdownSmoke(
 // of how recently it was used, so a planted regression (no active close on shutdown) cannot leave
 // Chrome processes running on the host just because cleanup honored the same idle guard the
 // regression exploits.
-async function forceKillManagedBrowserProcesses(status: AgentBrowserToolStatus): Promise<void> {
+async function forceKillManagedBrowserProcesses(
+  inspect: InspectManagedBrowserProcesses,
+): Promise<void> {
   const processes = await listHostProcesses({ timeoutMs: WEB_SHUTDOWN_CLEANUP_TIMEOUT_MS });
-  const summary = await summarizeAgentBrowserProcesses(processes, status);
+  const summary = await inspect();
   if (summary.count === 0) return;
-  const signalPids = expandProcessTree(summary.pids, processes).map(
-    (processInfo) => processInfo.pid,
+  // Chrome renderers share command lines, so each stop also names the lifetime read beside them.
+  const fleet = expandProcessTree(summary.pids, processes);
+  const identities = await readProcessIdentities(fleet.map(({ pid }) => pid));
+  await Promise.all(
+    fleet.map(
+      async (processInfo) =>
+        await stopProcessAndConfirmExit(
+          {
+            pid: processInfo.pid,
+            identity: {
+              startTime: identities.get(processInfo.pid)?.startTime ?? undefined,
+              matches: (command) => command === processInfo.command,
+            },
+          },
+          {
+            termTimeoutMs: WEB_SHUTDOWN_CLEANUP_TIMEOUT_MS,
+            killTimeoutMs: WEB_SHUTDOWN_CLEANUP_TIMEOUT_MS,
+          },
+        ),
+    ),
   );
-  await stopPidsWithEscalation({
-    pids: signalPids,
-    termTimeoutMs: WEB_SHUTDOWN_CLEANUP_TIMEOUT_MS,
-    killTimeoutMs: WEB_SHUTDOWN_CLEANUP_TIMEOUT_MS,
-  });
 }
 
 function readDaemonPid(stateDir: string): number {
@@ -289,30 +329,42 @@ function readDaemonPid(stateDir: string): number {
   return info.pid as number;
 }
 
-async function settleManagedBrowserProcesses(
-  status: AgentBrowserToolStatus,
-): Promise<AgentBrowserProcessSummary> {
-  const deadline = Date.now() + WEB_SHUTDOWN_SETTLE_TIMEOUT_MS;
-  let summary = await inspectManagedAgentBrowserProcesses(status);
-  while (summary.count > 0 && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, WEB_SHUTDOWN_SETTLE_POLL_MS));
-    summary = await inspectManagedAgentBrowserProcesses(status);
-  }
-  return summary;
+type ManagedBrowserProcessSummary = { count: number; pids: number[]; matchReasons: string[] };
+type InspectManagedBrowserProcesses = () => Promise<ManagedBrowserProcessSummary>;
+
+function inspectManagedBrowserProcesses(
+  env: NodeJS.ProcessEnv,
+  stateDir: string,
+): InspectManagedBrowserProcesses {
+  const { operations } = webSelectionFixture({ env, cwd: process.cwd() }, stateDir).get();
+  return async () => {
+    const result = await operations.browserLifecycleCheck(stateDir);
+    const { count, pids, matchReasons } = result.evidence ?? {};
+    assert.ok(
+      typeof count === 'number' && Array.isArray(pids) && Array.isArray(matchReasons),
+      JSON.stringify(result),
+    );
+    return { count, pids, matchReasons };
+  };
 }
 
-function formatProcessSummary(summary: AgentBrowserProcessSummary): string {
-  return JSON.stringify({
-    count: summary.count,
-    pids: summary.pids,
-    reasons: summary.processes.map((match) => match.reason),
-  });
+async function settleManagedBrowserProcesses(
+  inspect: InspectManagedBrowserProcesses,
+): Promise<ManagedBrowserProcessSummary> {
+  const deadline = Date.now() + WEB_SHUTDOWN_SETTLE_TIMEOUT_MS;
+  let summary = await inspect();
+  while (summary.count > 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, WEB_SHUTDOWN_SETTLE_POLL_MS));
+    summary = await inspect();
+  }
+  return summary;
 }
 
 async function runWebSmoke(context: WebSmokeContext): Promise<void> {
   let opened = false;
 
   try {
+    await installWebPluginForSmoke(context.env);
     await runStep(context, 'set up managed web backend', ['web', 'setup', '--json']);
     await runStep(context, 'verify managed web backend', ['web', 'doctor', '--json']);
     await runStep(context, 'open local fixture', ['open', context.url, ...context.common]);
@@ -348,6 +400,7 @@ async function createWebSmokeContext(
   const env = {
     ...process.env,
     AGENT_DEVICE_STATE_DIR: stateDir,
+    AGENT_DEVICE_HOME: path.join(artifactDir, 'plugin-home'),
     AGENT_BROWSER_CONFIG: agentBrowserConfigPath,
     AGENT_BROWSER_HEADED: 'false',
     ...(options.agentBrowserIdleTimeoutMs === undefined
@@ -510,6 +563,11 @@ async function cleanupWebSmoke(context: WebSmokeContext, opened: boolean): Promi
     } catch (error) {
       errors.push(error);
     }
+  }
+  try {
+    await stopWebPluginSmokeDaemon(context.env);
+  } catch (error) {
+    errors.push(error);
   }
   try {
     await closeServer(context.server);

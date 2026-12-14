@@ -11,6 +11,7 @@ import {
   coveredButtonSnapshot,
   dragEndpointsSnapshot,
   fullyTiledParentSnapshot,
+  keyboardCoveredTabBarSnapshot,
   runnerPresentedDragEndpointsNodes,
 } from './fixtures.ts';
 import { createContractDevice } from './runtime-harness.ts';
@@ -103,6 +104,42 @@ test(scenario('parentOwnedTouchPoint'), async () => {
   assert.equal(dispatches, 0);
 });
 
+test(scenario('keyboardOcclusion'), async () => {
+  let dispatches = 0;
+  const keyboard = keyboardCoveredTabBarSnapshot();
+  const source = {
+    index: 5,
+    depth: 1,
+    parentIndex: 0,
+    type: 'Button',
+    identifier: 'source',
+    rect: { x: 20, y: 100, width: 100, height: 44 },
+    hittable: true,
+  };
+  const device = createContractDevice(makeSnapshotState([...keyboard.nodes, source]), {
+    resolveGestureViewport: async () => ({ x: 0, y: 0, width: 402, height: 874 }),
+    performGesture: async () => {
+      dispatches += 1;
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      device.interactions.gesture({
+        session: 'default',
+        gesture: { intent: 'drag', source: 'id="source"', destination: 'label="Form"' },
+      }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /behind the visible keyboard/);
+      const details = (error as { details?: Record<string, unknown> }).details;
+      assert.equal(details?.reason, 'tap_keyboard_occludes_target');
+      return true;
+    },
+  );
+  assert.equal(dispatches, 0);
+});
+
 test(scenario('offscreen'), async () => {
   let dispatches = 0;
   const snapshot = dragEndpointsSnapshot();
@@ -182,6 +219,54 @@ test(
         });
         assert.ok(data.targets);
         assert.equal(data.synthesized, true);
+      },
+    );
+  },
+  PARALLEL_PROVIDER_SCENARIO_TIMEOUT_MS,
+);
+
+test(
+  scenario('settleObservation'),
+  async () => {
+    const before = runnerPresentedDragEndpointsNodes();
+    const after = before.map((node) =>
+      node.identifier === 'destination'
+        ? { ...node, identifier: 'dropped', label: 'Dropped' }
+        : node,
+    );
+    await withIosContractDaemon(
+      [
+        runnerSnapshotEntry(before),
+        runnerGestureViewportEntry(),
+        runnerSnapshotEntry(before),
+        runnerSnapshotEntry(before),
+        runnerGestureEntry(),
+        { ...runnerSnapshotEntry(after), repeat: true },
+      ],
+      async (daemon) => {
+        const baseline = assertRpcOk(await daemon.callCommand('snapshot'));
+        const data = assertRpcOk(
+          await daemon.callCommand(
+            'gesture',
+            [],
+            { settle: true, settleQuietMs: 25, timeoutMs: 2_000 },
+            { input: { kind: 'drag', source: 'id="source"', destination: 'id="destination"' } },
+          ),
+        );
+        assert.equal(data.kind, 'drag');
+        const settle = data.settle as
+          | import('@agent-device/contracts/interaction').SettleObservation
+          | undefined;
+        assert.ok(settle?.settled, JSON.stringify(settle));
+        assert.ok(settle.waitedMs >= 25);
+        assert.equal(settle.timeoutMs, 2_000);
+        assert.ok(
+          settle.diff?.lines.some(
+            (line) => line.kind === 'added' && line.text.includes('Dropped') && line.ref,
+          ),
+        );
+        assert.ok(typeof settle.refsGeneration === 'number');
+        assert.notEqual(settle.refsGeneration, baseline.refsGeneration);
       },
     );
   },

@@ -1,5 +1,8 @@
+import type { AndroidBlockingDialogObservation } from '@agent-device/contracts/android-observation';
+
 export type AndroidBlockingDialogFocus = {
   package?: string;
+  process?: string;
   focusedWindow: string;
   raw: string;
 };
@@ -12,6 +15,13 @@ export type AndroidBlockingDialogFocus = {
  */
 export const ANDROID_FOCUSED_WINDOW_MARKER = 'mCurrentFocus=Window{';
 
+/** Markers that name the ActivityManager resumed activity in a `dumpsys activity` dump. */
+export const ANDROID_RESUMED_ACTIVITY_MARKERS = [
+  'mResumedActivity:',
+  'ResumedActivity:',
+  'topResumedActivity=',
+] as const;
+
 /** The line prefixes a `dumpsys` dump uses to name the focused window or resumed activity. */
 export const ANDROID_FOCUS_MARKERS = [
   ANDROID_FOCUSED_WINDOW_MARKER,
@@ -19,8 +29,22 @@ export const ANDROID_FOCUS_MARKERS = [
   'mResumedActivity:',
   'ResumedActivity:',
 ] as const;
-const ANDROID_ANR_TITLE_PATTERN = /\bApplication Not Responding:\s*([A-Za-z0-9_.]+)/i;
-const ANDROID_PACKAGE_PATTERN = /\b([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\b/;
+/** A process name keeps its `:suffix`: `android:process=":worker"` runs as `<package>:worker`. */
+const ANDROID_ANR_TITLE_PATTERN = /\bApplication Not Responding:\s*([A-Za-z0-9_.:]+)/i;
+const ANDROID_PROCESS_PATTERN = /\b([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+(?::[A-Za-z0-9_.]+)?)/;
+const ANDROID_COMPONENT_PATTERN =
+  /\b([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\/([A-Za-z0-9_.$]+)/;
+
+/**
+ * The first `package/Activity` component in a dump segment. Callers choose the segment (a marker's
+ * line remainder, or the window text up to `}`) and the marker order.
+ */
+export function parseAndroidComponent(
+  segment: string,
+): { package: string; activity: string } | null {
+  const match = ANDROID_COMPONENT_PATTERN.exec(segment);
+  return match?.[1] && match[2] ? { package: match[1], activity: match[2] } : null;
+}
 
 export function parseAndroidLaunchablePackages(stdout: string): string[] {
   const packages = new Set<string>();
@@ -58,19 +82,35 @@ export function parseAndroidUserInstalledPackages(stdout: string): string[] {
  * title. The other markers are still parsed — the marker order is unchanged (#592) — but a dump
  * that names just the focused app token has NOT answered this question and must not suppress the
  * variant that can.
+ *
+ * `focusedPackage` is the package of the `package/Activity` component the first focused-window
+ * line names. A window without a component (a popup, the keyboard, the notification shade) names
+ * no package.
  */
 export type AndroidBlockingDialogRead = {
   focusObserved: boolean;
   focus: AndroidBlockingDialogFocus | null;
+  focusedPackage?: string;
 };
 
 export function readAndroidBlockingDialogFocus(text: string): AndroidBlockingDialogRead {
   let focusObserved = false;
+  let focusedPackage: string | undefined;
   const focus = parseAndroidFocusSegment(text, (segment, raw, marker) => {
-    if (marker === ANDROID_FOCUSED_WINDOW_MARKER) focusObserved = true;
+    if (marker === ANDROID_FOCUSED_WINDOW_MARKER && !focusObserved) {
+      focusObserved = true;
+      focusedPackage = parseAndroidComponent(segment.split('}')[0] ?? '')?.package;
+    }
     return parseAndroidBlockingDialogFromSegment(segment, raw);
   });
-  return { focusObserved, focus };
+  return { focusObserved, focus, ...(focusedPackage ? { focusedPackage } : {}) };
+}
+
+/** A clear blocking-dialog observation that names the focused package when the read did. */
+export function clearAndroidBlockingDialogObservation(
+  focusedPackage: string | undefined,
+): Extract<AndroidBlockingDialogObservation, { status: 'clear' }> {
+  return focusedPackage ? { status: 'clear', focusedPackage } : { status: 'clear' };
 }
 
 export function parseAndroidFocusSegment<T>(
@@ -90,6 +130,28 @@ export function parseAndroidFocusSegment<T>(
   return null;
 }
 
+/**
+ * Reads the resumed activity out of an AMS dump (`dumpsys activity …`). Only a
+ * resumed-marker line counts: an activity dump lists the whole back stack, so any
+ * other `package/Activity` token is not evidence about what is resumed.
+ */
+export function parseAndroidResumedActivity(
+  text: string,
+): { package: string; activity: string } | null {
+  for (const line of text.split('\n')) {
+    for (const marker of ANDROID_RESUMED_ACTIVITY_MARKERS) {
+      const markerIndex = line.indexOf(marker);
+      // Unanchored match would also hit stale fields such as `mLastResumedActivity:`: a
+      // marker only counts at the start of a field, i.e. at line start or after whitespace.
+      if (markerIndex === -1 || (markerIndex > 0 && /\S/.test(line[markerIndex - 1] ?? '')))
+        continue;
+      const component = parseAndroidComponent(line.slice(markerIndex + marker.length));
+      if (component) return component;
+    }
+  }
+  return null;
+}
+
 function parseAndroidBlockingDialogFromSegment(
   segment: string,
   raw: string,
@@ -97,10 +159,10 @@ function parseAndroidBlockingDialogFromSegment(
   const windowText = segment.split('}')[0]?.trim() ?? segment.trim();
   const anrMatch = ANDROID_ANR_TITLE_PATTERN.exec(windowText);
   if (anrMatch) {
-    const packageName = anrMatch[1];
+    const processName = anrMatch[1];
     return {
-      package: packageName,
-      focusedWindow: `Application Not Responding: ${packageName}`,
+      process: processName,
+      focusedWindow: `Application Not Responding: ${processName}`,
       raw,
     };
   }
@@ -113,10 +175,61 @@ function parseAndroidBlockingDialogFromSegment(
     return null;
   }
   const focusedWindow = windowText.trim().replaceAll(/\s+/g, ' ');
-  const packageName = ANDROID_PACKAGE_PATTERN.exec(focusedWindow)?.[1];
+  const processName = ANDROID_PROCESS_PATTERN.exec(focusedWindow)?.[1];
   return {
-    ...(packageName ? { package: packageName } : {}),
+    ...(processName ? { process: processName } : {}),
     focusedWindow,
     raw,
   };
+}
+
+/** One process record of a `dumpsys activity processes` dump. */
+export type AndroidProcessRecord = {
+  process: string;
+  packages: string[];
+};
+
+const ANDROID_PROCESS_RECORD_PATTERN =
+  /^\s*\*[A-Z]+\*.*\bProcessRecord\{[0-9a-f]+ \d+:([^/\s}]+)\//;
+const ANDROID_PACKAGE_LIST_PATTERN = /^\s*packageList=\{([^}]*)\}/;
+
+/**
+ * Reads the process records of a `dumpsys activity processes` dump. A record starts at a
+ * `*APP*`-style line, and its `packageList` names the packages that run in that process. Other
+ * lines that mention a ProcessRecord (PID mappings, home process) do not start a record.
+ */
+export function parseAndroidProcessRecords(text: string): AndroidProcessRecord[] {
+  const records: AndroidProcessRecord[] = [];
+  let current: AndroidProcessRecord | undefined;
+  for (const line of text.split('\n')) {
+    const recordMatch = ANDROID_PROCESS_RECORD_PATTERN.exec(line);
+    if (recordMatch?.[1]) {
+      current = { process: recordMatch[1], packages: [] };
+      records.push(current);
+      continue;
+    }
+    if (!current) continue;
+    const packageList = ANDROID_PACKAGE_LIST_PATTERN.exec(line)?.[1];
+    if (packageList !== undefined) {
+      current.packages = packageList
+        .split(/[,\s]+/)
+        .map((name) => name.trim())
+        .filter(Boolean);
+    }
+  }
+  return records;
+}
+
+/**
+ * The one package that owns `processName`, or undefined when no record names the process or its
+ * records name more than one package. An undefined owner must not be treated as the session app.
+ */
+export function resolveAndroidProcessOwner(
+  records: readonly AndroidProcessRecord[],
+  processName: string,
+): string | undefined {
+  const owners = new Set(
+    records.filter((record) => record.process === processName).flatMap((record) => record.packages),
+  );
+  return owners.size === 1 ? [...owners][0] : undefined;
 }

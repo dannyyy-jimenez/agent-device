@@ -7,12 +7,14 @@
   "dependencies": {
     "@agent-device/capture-kit": "workspace:*",
     "@agent-device/contracts": "workspace:*",
+    "@agent-device/gestures": "workspace:*",
     "@agent-device/host-kit": "workspace:*",
     "@agent-device/kernel": "workspace:*",
     "@agent-device/provision-kit": "workspace:*",
     "@agent-device/xml": "workspace:*"
   },
   "devDependencies": {
+    "@agent-device/test-kit": "workspace:*",
     "fast-check": "^4.9.0"
   },
   "exports": {
@@ -24,9 +26,21 @@
       "types": "./src/adb-host.ts",
       "default": "./src/adb-host.ts"
     },
+    "./device-boot": {
+      "types": "./src/device-boot.ts",
+      "default": "./src/device-boot.ts"
+    },
     "./mechanics": {
       "types": "./src/mechanics.ts",
       "default": "./src/mechanics.ts"
+    },
+    "./snapshot-capture-fixtures": {
+      "types": "./src/snapshot-capture.fixtures.ts",
+      "default": "./src/snapshot-capture.fixtures.ts"
+    },
+    "./ui-hierarchy-fixtures": {
+      "types": "./src/ui-hierarchy.fixtures.ts",
+      "default": "./src/ui-hierarchy.fixtures.ts"
     }
   }
 }

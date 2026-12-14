@@ -1,4 +1,11 @@
 import {
+  attachSnapshotTextInputGeometry,
+  attachSnapshotViewportEvidence,
+  type SnapshotTextInputGeometry,
+} from '@agent-device/contracts/snapshot-private-evidence';
+import { isFillableType, normalizeType } from '@agent-device/contracts/snapshot';
+import { stampSnapshotIdentity } from '@agent-device/contracts/snapshot-producers';
+import {
   IosSnapshotEngineError,
   publishIosSnapshot,
   toIosSnapshotEngineErrorDetails,
@@ -8,6 +15,7 @@ import type {
   IosAcquisitionResidue,
   IosSnapshotFact,
   IosSnapshotInput,
+  IosSnapshotAcquisitionFacts,
 } from '@agent-device/contracts/ios-snapshot';
 import type {
   SnapshotOptions,
@@ -15,6 +23,7 @@ import type {
   SnapshotRuntimeAcquiredResult,
 } from '@agent-device/contracts/interactor-types';
 import { AppError } from '@agent-device/kernel/errors';
+import { isPositiveFiniteRect, snapshotViewportSizeFrom } from '@agent-device/kernel/rect';
 
 const IOS_SNAPSHOT_FACT_WARNINGS: Partial<Record<IosSnapshotFact, string>> = {
   'acquisition-depth':
@@ -40,17 +49,33 @@ export function presentIosSnapshotAcquisition(
   const input = iosSnapshotInput(acquired, request);
 
   try {
+    const textInputGeometry = acquiredTextInputGeometry(acquired.acquisition);
     const presentation = publishIosSnapshot(input, request);
-    return {
-      backend: 'xctest',
-      producer: acquired.acquisition.producer,
-      nodes: [...presentation.payload.nodes],
-      comparisonIdentity: presentation.comparisonIdentity,
-      ...(acquired.acquisition.truncated === undefined
-        ? {}
-        : { truncated: acquired.acquisition.truncated }),
-      ...snapshotWarnings(acquired.acquisition.residue),
-    };
+    // A local box can validate the fold without establishing a screen-coordinate origin.
+    const validatedViewport =
+      acquired.acquisition.viewport.kind === 'reported'
+        ? snapshotViewportSizeFrom(presentation.validatedViewport)
+        : undefined;
+    const nodes = [...presentation.payload.nodes];
+    attachSnapshotViewportEvidence(nodes, acquired.acquisition.viewport);
+    if (textInputGeometry) attachSnapshotTextInputGeometry(nodes, textInputGeometry);
+    return stampSnapshotIdentity(
+      {
+        ...(presentation.qualityNotes ? { qualityNotes: presentation.qualityNotes } : {}),
+        nodes,
+        ...(acquired.acquisition.keyboard ? { keyboard: acquired.acquisition.keyboard } : {}),
+        comparisonIdentity: presentation.comparisonIdentity,
+        ...(acquired.acquisition.truncated === undefined
+          ? {}
+          : { truncated: acquired.acquisition.truncated }),
+        ...(validatedViewport ? { viewport: validatedViewport } : {}),
+        ...(presentation.presentedSurface
+          ? { presentedSurface: presentation.presentedSurface }
+          : {}),
+        ...snapshotWarnings(acquired.acquisition.residue),
+      },
+      { backend: 'xctest', producer: acquired.acquisition.producer },
+    );
   } catch (error) {
     throwIosSnapshotPresentationError(error);
   }
@@ -89,6 +114,11 @@ function snapshotWarnings(residue: readonly IosAcquisitionResidue[]): { warnings
           `iOS snapshot acquisition did not provide a valid viewport (${entry.reason}); retry with --raw to inspect the acquired tree, while regular presentation requires viewport evidence.`,
         ];
       }
+      if (entry.kind === 'collapsed-tab-bar-probe-failed') {
+        return [
+          `iOS snapshot could not read the tabs of a collapsed tab bar (${entry.reason}); the bar is listed without its tabs.${entry.reason === 'budget-exhausted' ? '' : ' Retry the snapshot.'}`,
+        ];
+      }
       if (entry.kind !== 'unavailable-fact') return [];
       const warning = IOS_SNAPSHOT_FACT_WARNINGS[entry.fact];
       return warning ? [warning] : [];
@@ -110,4 +140,49 @@ function throwIosSnapshotPresentationError(error: unknown): never {
     { ...details, ...(hint ? { hint } : {}) },
     error,
   );
+}
+
+function acquiredTextInputGeometry(
+  acquisition: IosSnapshotAcquisitionFacts,
+): SnapshotTextInputGeometry | undefined {
+  if (
+    acquisition.intent !== 'full' ||
+    acquisition.truncated !== false ||
+    acquisition.nodes.length === 0
+  )
+    return undefined;
+  if (
+    acquisition.residue.some(
+      (entry) =>
+        entry.kind === 'provider-pruned' ||
+        entry.kind === 'truncated' ||
+        (entry.kind === 'unavailable-fact' && entry.fact === 'acquisition-depth'),
+    )
+  )
+    return undefined;
+  const rects = [];
+  for (const node of acquisition.nodes) {
+    const input = [node.type, node.role].some((type) => {
+      if (!type) return false;
+      const normalized = normalizeType(type).replaceAll(/[-_ ]/g, '');
+      return (
+        normalized !== '' &&
+        (isFillableType(normalized, 'ios') ||
+          normalized === 'textbox' ||
+          normalized === 'searchbox')
+      );
+    });
+    if (!input) continue;
+    if (
+      node.rect &&
+      Object.values(node.rect).every(Number.isFinite) &&
+      node.rect.width >= 0 &&
+      node.rect.height >= 0 &&
+      (node.rect.width === 0 || node.rect.height === 0)
+    )
+      continue;
+    if (!isPositiveFiniteRect(node.rect)) return undefined;
+    rects.push({ ...node.rect });
+  }
+  return { rects };
 }

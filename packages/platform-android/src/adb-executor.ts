@@ -2,6 +2,7 @@ export {
   androidAdbResultError,
   attachAdbFailureHint,
   classifyAndroidAdbFailure as classifyAdbFailure,
+  type AndroidAdbFailureClassification,
 } from './adb-failure.ts';
 export { runAndroidHostAdb, withAndroidHostAdbTransport } from './adb-host.ts';
 export { createAndroidPortReverseManager } from './adb-port-reverse.ts';
@@ -13,6 +14,8 @@ export {
   resolveAndroidTextInjector,
   resolveAndroidTouchProvider,
   resolveScopedAndroidAdbBackgroundTransport,
+  runAdbExecOut,
+  runAdbShell,
   withAndroidAdbProvider,
 } from './adb-provider-scope.ts';
 export { installAndroidAdbPackage, pullAndroidAdbFile } from './adb-transfer.ts';
@@ -24,5 +27,6 @@ export type {
   AndroidAdbProvider,
   AndroidPortReverseEndpoint,
   AndroidTextInputAction,
+  AndroidTextInjectionRequest,
   AndroidTouchInjector,
 } from './adb-transport.ts';

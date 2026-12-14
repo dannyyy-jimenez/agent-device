@@ -1,3 +1,4 @@
+import type { EnvMap } from '@agent-device/kernel/source-value';
 import type {
   CloudArtifactProvider,
   CloudArtifactsResult,
@@ -18,6 +19,7 @@ import type {
   PlatformRuntimeProviderModule,
 } from '@agent-device/contracts/platform-runtime-operations';
 import { providerRuntimeOwner } from '@agent-device/contracts/platform-runtime';
+import type { ProviderProfileFieldDeclaration } from '@agent-device/contracts/provider-profile-fields';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import {
   createCloudWebDriverCapabilities,
@@ -26,7 +28,11 @@ import {
 } from './capabilities.ts';
 import { createWebDriverDeploymentRuntime } from './runtime-deployment.ts';
 import { WebDriverSessionManager } from './runtime-session.ts';
-import type { WebDriverAuth, WebDriverRequestPolicy } from './webdriver-client.ts';
+import type {
+  WebDriverAuth,
+  WebDriverClientOptions,
+  WebDriverRequestPolicy,
+} from './webdriver-client.ts';
 
 export type CloudWebDriverPlatform = 'android' | 'ios';
 
@@ -85,6 +91,8 @@ export type CloudWebDriverPrepareSession = (params: {
 
 export type CloudWebDriverRuntimeOptions = {
   clientVersion: string;
+  env: Readonly<EnvMap>;
+  diagnostics?: WebDriverClientOptions['diagnostics'];
   provider: string;
   endpoint: string | URL;
   platform: CloudWebDriverPlatform;
@@ -100,6 +108,14 @@ export type CloudWebDriverRuntimeOptions = {
   deviceId?: (lease: DeviceLease) => string;
   prepareSession?: CloudWebDriverPrepareSession;
   capabilityOverrides?: CloudWebDriverCapabilityOverrides;
+  /** Profile fields this provider reads; any field it refuses fails lease allocation. */
+  profileFields: ProviderProfileFieldDeclaration;
+  /**
+   * Budget for a prepared session's `cleanup` on disposal and on a failed create, and for `listArtifacts`
+   * during teardown. Defaults to 30,000 ms. This budget does not bound `prepareSession`; release and
+   * shutdown still wait for preparation to finish.
+   */
+  providerCallbackTimeoutMs?: number;
 };
 
 export function createCloudWebDriverRuntime(
@@ -107,8 +123,6 @@ export function createCloudWebDriverRuntime(
 ): CloudWebDriverRuntime {
   return new CloudWebDriverRuntimeImplementation(options);
 }
-
-export { buildCloudWebDriverBaseCapabilities } from './runtime-session.ts';
 
 /** Public façade: provider wiring stays small while session/deployment mechanics stay focused. */
 class CloudWebDriverRuntimeImplementation implements CloudWebDriverRuntime {
@@ -187,14 +201,6 @@ class CloudWebDriverRuntimeImplementation implements CloudWebDriverRuntime {
     installOptions?: ProviderDeviceInstallOptions,
   ): Promise<ProviderDeviceInstallResult | undefined> {
     return await this.deployment.installApp(device, app, appPath, installOptions);
-  }
-
-  async installInstallablePath(
-    device: DeviceInfo,
-    installablePath: string,
-    installOptions?: ProviderDeviceInstallOptions,
-  ): Promise<ProviderDeviceInstallResult | undefined> {
-    return await this.deployment.installInstallablePath(device, installablePath, installOptions);
   }
 
   async shutdown(): Promise<void> {

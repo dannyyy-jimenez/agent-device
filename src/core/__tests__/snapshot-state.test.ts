@@ -2,6 +2,7 @@ import { expect, test } from 'vitest';
 import { buildSnapshotState } from '@agent-device/capture-kit/snapshot-state';
 import { resolveActionableTouchResolution } from '@agent-device/selectors/interaction-targeting';
 import { createSnapshotVisibility } from '@agent-device/contracts/snapshot';
+import { snapshotViewportSizeFrom } from '@agent-device/kernel/rect';
 import { attachSnapshotOcclusionContextEvidence } from '@agent-device/contracts/capture';
 import {
   buildUiHierarchySnapshot,
@@ -627,4 +628,136 @@ test('buildSnapshotState preserves macOS helper scope behavior', () => {
 
   expect(state.nodes.map((node) => node.label)).toEqual(['Desktop surface', 'Target']);
   expect(state.nodes.every((node) => node.ref)).toBe(true);
+});
+
+// The measured keyboard band rides the capture into the state the tap guards read (#2660), and a
+// producer that never looked has to leave it unasked rather than publishing an empty answer.
+
+test('buildSnapshotState carries the keyboard band the producer measured', () => {
+  const band = { kind: 'visible', frame: { x: 0, y: 583, width: 402, height: 291 } } as const;
+  const state = buildSnapshotState(
+    { nodes: [{ index: 0, type: 'Application' }], keyboard: band },
+    undefined,
+  );
+
+  expect(state.keyboard).toEqual(band);
+});
+
+test('buildSnapshotState leaves an unmeasured keyboard unclaimed instead of absent', () => {
+  const state = buildSnapshotState({ nodes: [{ index: 0, type: 'Application' }] }, undefined);
+
+  expect('keyboard' in state).toBe(false);
+});
+
+// #3182: the stored tree keeps the box the producer measured, so a consumer of the session snapshot —
+// the find path, a later diff — reads the same box the response published instead of inferring one
+// from the largest rect still on screen. A capture with no box leaves it absent rather than minting one.
+test('buildSnapshotState carries the producer viewport into the stored state (#3182)', () => {
+  const state = buildSnapshotState(
+    {
+      nodes: [{ index: 0, type: 'Application' }],
+      backend: 'android',
+      producer: 'android-uiautomator',
+      viewport: snapshotViewportSizeFrom({ x: 0, y: 0, width: 1080, height: 2400 }),
+    },
+    undefined,
+  );
+
+  expect(state.viewport).toEqual({ width: 1080, height: 2400 });
+});
+
+test('buildSnapshotState leaves an unmeasured viewport absent (#3182)', () => {
+  const state = buildSnapshotState(
+    { nodes: [], backend: 'android', producer: 'android-uiautomator' },
+    undefined,
+  );
+
+  expect('viewport' in state).toBe(false);
+});
+
+// The ref-minting mode reaches the stored tree through ONE argument here, and the whole web
+// ref-collision fix (#2283) rests on it: an agent-browser tree that got dense numbering publishes
+// refs its own backend cannot resolve. These two cases are that argument's only end-to-end pin —
+// delete the `snapshotRefMinting(data)` argument and the first one goes red.
+test('buildSnapshotState publishes only the refs an agent-browser capture issued (#2283)', () => {
+  const state = buildSnapshotState(
+    {
+      nodes: [
+        {
+          index: 0,
+          depth: 0,
+          type: 'document',
+          label: 'Checkout',
+          ref: 'e1',
+          rect: { x: 0, y: 0, width: 390, height: 720 },
+          hittable: true,
+        },
+        // On-screen text the backend reports without a ref: it cannot be addressed, so nothing
+        // here may hand it a positional one that collides with a real control.
+        { index: 1, depth: 1, parentIndex: 0, type: 'static text', value: 'Order summary' },
+        {
+          index: 2,
+          depth: 1,
+          parentIndex: 0,
+          type: 'button',
+          label: 'Submit order',
+          ref: 'e3',
+          rect: { x: 24, y: 120, width: 160, height: 44 },
+          hittable: true,
+        },
+      ],
+      backend: 'web',
+      producer: 'agent-browser',
+    },
+    undefined,
+  );
+
+  expect('ref' in state.nodes[1]!).toBe(false);
+  // The producer's own numbering is non-dense (tree order, gaps where it minted nothing) and stays
+  // byte-identical: a renumbered tree would read as a working capture acting on another element.
+  expect(state.nodes.map((node) => node.ref)).toEqual(['e1', undefined, 'e3']);
+});
+
+test('buildSnapshotState numbers an Android capture densely so every node is addressable', () => {
+  const state = buildSnapshotState(
+    {
+      nodes: [
+        { index: 0, depth: 0, type: 'android.widget.FrameLayout', label: 'Checkout' },
+        { index: 1, depth: 1, parentIndex: 0, type: 'android.widget.TextView', label: 'Total' },
+        {
+          index: 2,
+          depth: 1,
+          parentIndex: 0,
+          type: 'android.widget.Button',
+          label: 'Submit order',
+        },
+      ],
+      backend: 'android',
+      producer: 'android-uiautomator',
+    },
+    undefined,
+  );
+
+  expect(state.nodes.map((node) => node.ref)).toEqual(['e1', 'e2', 'e3']);
+});
+
+// #3565: the presentation fact belongs to the capture, so the assembly carries it verbatim into the
+// state every consumer reads. What it must never do is mint a value: a capture whose producer could
+// not decide — every non-iOS backend among them — leaves the field off, and a reader treats that as
+// `unknown` rather than as a screen someone proved clear.
+test('buildSnapshotState carries the presented-surface fact its producer published (#3565)', () => {
+  for (const presentedSurface of ['presented', 'absent', 'unknown'] as const) {
+    const state = buildSnapshotState(
+      { nodes: [{ index: 0, type: 'Application' }], presentedSurface },
+      undefined,
+    );
+
+    expect(state.presentedSurface).toBe(presentedSurface);
+  }
+});
+
+test('buildSnapshotState leaves an unclassified capture without a presented surface (#3565)', () => {
+  const state = buildSnapshotState({ nodes: [{ index: 0, type: 'Application' }] }, undefined);
+
+  expect('presentedSurface' in state).toBe(false);
 });

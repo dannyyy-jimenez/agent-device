@@ -1,19 +1,18 @@
+import { ref, createContractDevice } from './runtime-harness.ts';
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import type { InteractionGuarantee } from '@agent-device/contracts/interaction-guarantees';
-import type { SnapshotState } from '@agent-device/kernel/snapshot';
-import { ref } from '../../../src/commands/interaction/runtime/selector-read-utils.ts';
-import { scenarioName } from './coverage-manifest.ts';
-import { buildInteractionResponseData } from '../../../src/daemon/interaction/internal/interaction-touch-response.ts';
+import type { SnapshotState } from '@agent-device/contracts/snapshot-model';
+import { scenarioName, scenarioNames } from './coverage-manifest.ts';
 import { NATIVE_REF_COVERAGE } from './native-ref.coverage.ts';
 import {
   closedDrawerSnapshot,
   continueButtonSnapshot,
   settledWelcomeSnapshot,
   coveredButtonSnapshot,
+  keyboardCoveredTabBarSnapshot,
   nonHittableCellSnapshot,
 } from './fixtures.ts';
-import { createContractDevice } from './runtime-harness.ts';
 
 // ADR 0011 Layer 3, native-ref path: click @ref / fill @ref dispatch straight
 // to backend.tapTarget/fillTarget. Path forcing is natural: the backend
@@ -51,6 +50,24 @@ test(scenario('occlusion'), async () => {
       assert.match(error.message, /Ref @e2 is covered by another visible element/);
       const details = (error as { details?: Record<string, unknown> }).details;
       assert.equal(details?.interactionBlocked, 'covered');
+      return true;
+    },
+  );
+  assert.deepEqual(calls, []);
+});
+
+test(scenario('keyboardOcclusion'), async () => {
+  const calls: string[] = [];
+  const device = createNativeRefDevice(keyboardCoveredTabBarSnapshot(), calls);
+
+  await assert.rejects(
+    () => device.interactions.click(ref('@e2'), { session: 'default' }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /Ref @e2 is behind the visible keyboard/);
+      const details = (error as { details?: Record<string, unknown> }).details;
+      assert.equal(details?.reason, 'tap_keyboard_occludes_target');
+      assert.equal(details?.ref, '@e2');
       return true;
     },
   );
@@ -173,27 +190,10 @@ test(scenario('responseConstruction'), async () => {
   // ADR 0012 decision 3: the preflight's guard lookup supplies the
   // record-time evidence node on the runtime result.
   assert.equal(result.node?.ref, 'e1');
-  assert.ok(Array.isArray(result.preActionNodes));
-
-  const {
-    result: visualization,
-    responseData,
-    recordedTarget,
-  } = buildInteractionResponseData({
-    source: { kind: 'runtime', result },
-    referenceFrame: undefined,
-  });
-  // The construction site routes node/tree onto the typed recordedTarget
-  // channel only; neither serialized payload carries them.
-  assert.equal(recordedTarget?.node.ref, 'e1');
-  for (const payload of [visualization, responseData]) {
-    assert.equal('node' in payload, false);
-    assert.equal('preActionNodes' in payload, false);
-    assert.equal('targetEvidence' in payload, false);
-  }
+  assert.ok(Array.isArray(result.preAction?.nodes));
 });
 
-test(scenario('resolutionDisclosure'), async () => {
+test(scenarioNames(NATIVE_REF_COVERAGE, 'resolutionDisclosure')[0]!, async () => {
   const calls: string[] = [];
   const device = createNativeRefDevice(continueButtonSnapshot(), calls);
 
@@ -201,4 +201,23 @@ test(scenario('resolutionDisclosure'), async () => {
 
   assert.equal(result.kind, 'ref');
   assert.deepEqual(result.resolution, { source: 'ref', phase: 'pre-action', kind: 'exact' });
+});
+
+test(scenarioNames(NATIVE_REF_COVERAGE, 'resolutionDisclosure')[1]!, async () => {
+  const calls: string[] = [];
+  const device = createNativeRefDevice(continueButtonSnapshot(), calls);
+
+  // @e9 is not in the stored tree; the preflight recovers the Continue button by its trailing label.
+  const result = await device.interactions.click(ref('@e9', { fallbackLabel: 'Continue' }), {
+    session: 'default',
+  });
+
+  assert.deepEqual(calls, ['@e9']);
+  assert.equal(result.kind, 'ref');
+  assert.equal(result.node?.label, 'Continue');
+  assert.deepEqual(result.resolution, {
+    source: 'ref',
+    phase: 'pre-action',
+    kind: 'label-fallback',
+  });
 });

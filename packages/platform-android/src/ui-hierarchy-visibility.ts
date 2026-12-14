@@ -1,7 +1,9 @@
 import type { AndroidSnapshotPresentationBudget } from './snapshot-presentation.ts';
-import type { AndroidNode, AndroidUiHierarchy } from './ui-hierarchy-node.ts';
-
-const ANDROID_WINDOW_TYPE_APPLICATION = 1;
+import {
+  ANDROID_WINDOW_TYPE_APPLICATION,
+  type AndroidNode,
+  type AndroidUiHierarchy,
+} from './ui-hierarchy-node.ts';
 
 /**
  * What the regular Android projection hides before daemon publication: nodes the acquisition marks
@@ -53,7 +55,9 @@ function collectInactiveApplicationWindows(
 
   // Android can keep stale application windows in the accessibility tree after drawer and
   // navigation transitions. Keep dialogs/system windows, but expose only the foreground
-  // application layer so agents do not act on content that is hidden from users.
+  // application layer and the windows above it, so agents do not act on content that is hidden
+  // from users. A popup that does not take focus sits above that layer but is never active or
+  // focused.
   const foregroundApplicationWindows = windows.filter(
     (window) => isAndroidApplicationWindow(window) && isAndroidForegroundWindow(window),
   );
@@ -64,8 +68,11 @@ function collectInactiveApplicationWindows(
     presentationBudget?.check('work');
     if (!isAndroidApplicationWindow(window)) continue;
     const keep =
-      isAndroidForegroundWindow(window) &&
-      (foregroundLayer === undefined || window.windowLayer === foregroundLayer);
+      (foregroundLayer !== undefined &&
+        window.windowLayer !== undefined &&
+        window.windowLayer > foregroundLayer) ||
+      (isAndroidForegroundWindow(window) &&
+        (foregroundLayer === undefined || window.windowLayer === foregroundLayer));
     if (!keep) hidden.add(window);
   }
 }
@@ -85,6 +92,9 @@ function isAndroidApplicationWindow(node: AndroidNode): boolean {
   return node.windowType === ANDROID_WINDOW_TYPE_APPLICATION;
 }
 
-function isAndroidForegroundWindow(node: AndroidNode): boolean {
+/** A window the user is in: active or focused. Shared with the snapshot header's foreground app. */
+export function isAndroidForegroundWindow(
+  node: Pick<AndroidNode, 'windowActive' | 'windowFocused'>,
+): boolean {
   return node.windowActive === true || node.windowFocused === true;
 }

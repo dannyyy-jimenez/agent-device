@@ -1,10 +1,13 @@
 import fs from 'node:fs/promises';
+import { PROVIDER_LARGE_BODY_LIMIT_BYTES } from '@agent-device/host-kit/response-body';
 import { AppError } from '@agent-device/kernel/errors';
 import {
+  isWebDriverInvalidSession,
+  isWebDriverRouteUnsupported,
   WebDriverTransport,
-  type WebDriverAuth,
   type WebDriverRequestOverrides,
   type WebDriverRequestPolicy,
+  type WebDriverTransportOptions,
 } from './webdriver-transport.ts';
 
 export type { WebDriverAuth, WebDriverRequestPolicy } from './webdriver-transport.ts';
@@ -17,11 +20,7 @@ export type { WebDriverAuth, WebDriverRequestPolicy } from './webdriver-transpor
  */
 const DEFAULT_SESSION_CREATE_TIMEOUT_MS = 180_000;
 
-export type WebDriverClientOptions = {
-  clientVersion: string;
-  endpoint: string | URL;
-  auth?: WebDriverAuth;
-  headers?: Record<string, string>;
+export type WebDriverClientOptions = Omit<WebDriverTransportOptions, 'requestPolicy'> & {
   requestPolicy?: WebDriverRequestPolicy;
 };
 
@@ -38,7 +37,7 @@ export type WebDriverWindowRect = {
 };
 
 export type WebDriverActiveElement = {
-  /** Opaque W3C element reference; only ever compared for equality. */
+  /** Opaque W3C element reference. */
   id: string;
   rect: WebDriverWindowRect;
 };
@@ -92,20 +91,26 @@ export class WebDriverClient {
       'POST',
       '/session',
       { capabilities: normalizeCapabilities(capabilities) },
-      {
-        retryAttempts: 0,
-        timeoutMs: budgetWithin(this.sessionCreateTimeoutMs, options?.deadline),
-      },
+      { timeoutMs: budgetWithin(this.sessionCreateTimeoutMs, options?.deadline) },
     );
     const session = readSession(value);
     this.sessionId = session.sessionId;
     return session;
   }
 
-  // fallow-ignore-next-line unused-class-member
+  /**
+   * `DELETE /session/{id}` is idempotent, so it gets the retry budget: one transient failure must
+   * not leave a billed session. A driver that answers `invalid session id` no longer has the
+   * session, which is the outcome the delete asked for, including when an earlier attempt landed
+   * before its answer was lost.
+   */
   async deleteSession(): Promise<void> {
     const sessionId = this.requireSessionId();
-    await this.requestValue('DELETE', `/session/${sessionId}`);
+    try {
+      await this.requestValue('DELETE', `/session/${sessionId}`, undefined, { idempotent: true });
+    } catch (error) {
+      if (!isWebDriverInvalidSession(error)) throw error;
+    }
     this.sessionId = undefined;
   }
 
@@ -114,18 +119,36 @@ export class WebDriverClient {
   }
 
   async activateApp(appId: string): Promise<void> {
-    try {
-      await this.sessionRequest('POST', '/appium/device/activate_app', { appId });
-    } catch {
-      await this.executeScript('mobile: activateApp', [{ appId, bundleId: appId }]);
-    }
+    await this.appRouteWithSibling('/appium/device/activate_app', 'mobile: activateApp', appId);
   }
 
   async terminateApp(appId: string): Promise<void> {
+    await this.appRouteWithSibling('/appium/device/terminate_app', 'mobile: terminateApp', appId);
+  }
+
+  /**
+   * Sends the Appium app route, and the `mobile:` sibling script only when the driver answered
+   * that it does not implement the first route.
+   */
+  private async appRouteWithSibling(
+    route: string,
+    siblingScript: string,
+    appId: string,
+  ): Promise<void> {
     try {
-      await this.sessionRequest('POST', '/appium/device/terminate_app', { appId });
-    } catch {
-      await this.executeScript('mobile: terminateApp', [{ appId, bundleId: appId }]);
+      await this.sessionRequest('POST', route, { appId });
+    } catch (error) {
+      if (!isWebDriverRouteUnsupported(error)) throw error;
+      const { status } = await this.transport.request(
+        'POST',
+        `/session/${this.requireSessionId()}/execute/sync`,
+        { script: siblingScript, args: [{ appId, bundleId: appId }] },
+      );
+      this.transport.emitDiagnostic('webdriver_route_fallback', {
+        from: route,
+        to: siblingScript,
+        status,
+      });
     }
   }
 
@@ -140,17 +163,26 @@ export class WebDriverClient {
   }
 
   async releaseActions(): Promise<void> {
-    await this.sessionRequest('DELETE', '/actions', undefined, { retryAttempts: 0 });
+    await this.sessionRequest('DELETE', '/actions');
   }
 
   async sendKeys(text: string): Promise<void> {
     await this.sessionRequest('POST', '/keys', { value: Array.from(text) });
   }
 
-  async hideKeyboard(): Promise<void> {
-    await this.sessionRequest('POST', '/appium/device/hide_keyboard', undefined, {
-      retryAttempts: 0,
+  async clearElement(elementId: string): Promise<void> {
+    await this.sessionRequest('POST', `/element/${encodeURIComponent(elementId)}/clear`);
+  }
+
+  async sendElementKeys(elementId: string, text: string): Promise<void> {
+    await this.sessionRequest('POST', `/element/${encodeURIComponent(elementId)}/value`, {
+      text,
+      value: Array.from(text),
     });
+  }
+
+  async hideKeyboard(): Promise<void> {
+    await this.sessionRequest('POST', '/appium/device/hide_keyboard');
   }
 
   /**
@@ -165,18 +197,39 @@ export class WebDriverClient {
    * driver does not implement — or one that answers with a non-boolean — is
    * reported as unsupported; everything else throws.
    */
-  async isKeyboardShown(timeoutMs?: number): Promise<boolean | 'unsupported'> {
+  async isKeyboardShown(
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ): Promise<boolean | 'unsupported'> {
     let value: unknown;
     try {
       value = await this.sessionRequest('GET', '/appium/device/is_keyboard_shown', undefined, {
         retryAttempts: 0,
         ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        ...(signal === undefined ? {} : { signal }),
       });
     } catch (error) {
-      if (isUnimplementedWebDriverRoute(error)) return 'unsupported';
+      if (isWebDriverRouteUnsupported(error)) return 'unsupported';
       throw error;
     }
     return typeof value === 'boolean' ? value : 'unsupported';
+  }
+
+  /** Focus identity without geometry, for comparisons that do not consume the rect. */
+  async activeElementReference(
+    timeoutMs?: number,
+  ): Promise<Pick<WebDriverActiveElement, 'id'> | 'none' | 'unsupported'> {
+    const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
+    try {
+      const id = readW3CElementId(
+        await this.sessionRequest('GET', '/element/active', undefined, requestBudget(deadline)),
+      );
+      return id === undefined ? 'unsupported' : { id };
+    } catch (error) {
+      if (isWebDriverRouteUnsupported(error)) return 'unsupported';
+      if (isNoSuchElementError(error)) return 'none';
+      throw error;
+    }
   }
 
   /**
@@ -207,17 +260,10 @@ export class WebDriverClient {
     // overrun the deadline it was derived from. One deadline, and the second
     // request gets only what the first left.
     const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
-    let elementId: string | undefined;
-    try {
-      elementId = readW3CElementId(
-        await this.sessionRequest('GET', '/element/active', undefined, requestBudget(deadline)),
-      );
-    } catch (error) {
-      if (isUnimplementedWebDriverRoute(error)) return 'unsupported';
-      if (isNoSuchElementError(error)) return 'none';
-      throw error;
-    }
-    if (elementId === undefined) return 'unsupported';
+    // The ID lookup receives only the outer operation's remaining budget.
+    const reference = await this.activeElementReference(requestBudget(deadline).timeoutMs);
+    if (typeof reference === 'string') return reference;
+    const elementId = reference.id;
     try {
       const value = await this.sessionRequest(
         'GET',
@@ -227,7 +273,7 @@ export class WebDriverClient {
       );
       return { id: elementId, rect: readWindowRect(value) };
     } catch (error) {
-      if (isUnimplementedWebDriverRoute(error)) return 'unsupported';
+      if (isWebDriverRouteUnsupported(error)) return 'unsupported';
       // The focused element went away between the two calls — a stale answer,
       // not a broken driver. Report it as "nothing focused" so the caller polls
       // again rather than failing on a race it can simply retry out of.
@@ -250,8 +296,17 @@ export class WebDriverClient {
     await this.sessionRequest('POST', '/orientation', { orientation });
   }
 
-  async source(): Promise<string> {
-    const value = await this.sessionRequest('GET', '/source');
+  /**
+   * The driver's whole page source. This is the provider's most expensive call and
+   * the only one whose duration the device's own UI decides — a screen that never
+   * goes idle has no reason to settle — so a caller that can be cancelled should
+   * hand its `signal` down rather than abandon a read still running server-side.
+   */
+  async source(overrides?: WebDriverRequestOverrides): Promise<string> {
+    const value = await this.sessionRequest('GET', '/source', undefined, {
+      ...overrides,
+      responseLimitBytes: overrides?.responseLimitBytes ?? PROVIDER_LARGE_BODY_LIMIT_BYTES,
+    });
     if (typeof value !== 'string') {
       throw new AppError('COMMAND_FAILED', 'WebDriver source response was not a string', {
         valueType: typeof value,
@@ -261,7 +316,9 @@ export class WebDriverClient {
   }
 
   async screenshot(outPath: string): Promise<void> {
-    const value = await this.sessionRequest('GET', '/screenshot');
+    const value = await this.sessionRequest('GET', '/screenshot', undefined, {
+      responseLimitBytes: PROVIDER_LARGE_BODY_LIMIT_BYTES,
+    });
     if (typeof value !== 'string') {
       throw new AppError('COMMAND_FAILED', 'WebDriver screenshot response was not base64 text', {
         valueType: typeof value,
@@ -270,12 +327,27 @@ export class WebDriverClient {
     await fs.writeFile(outPath, Buffer.from(value, 'base64'));
   }
 
-  async windowRect(): Promise<WebDriverWindowRect> {
-    return readWindowRect(await this.sessionRequest('GET', '/window/rect'));
+  async windowRect(options?: WebDriverRequestOverrides): Promise<WebDriverWindowRect> {
+    return readWindowRect(await this.sessionRequest('GET', '/window/rect', undefined, options));
   }
 
+  /** A script that may change device state; it is sent once. */
   async executeScript(script: string, args: unknown[] = []): Promise<unknown> {
     return await this.sessionRequest('POST', '/execute/sync', { script, args });
+  }
+
+  /** A script that only reads, so it may be resent after an ambiguous failure. */
+  async executeReadScript(
+    script: string,
+    args: unknown[] = [],
+    options: Readonly<{ signal?: AbortSignal; timeoutMs?: number }> = {},
+  ): Promise<unknown> {
+    return await this.sessionRequest(
+      'POST',
+      '/execute/sync',
+      { script, args },
+      { idempotent: true, ...options },
+    );
   }
 
   private async sessionRequest(
@@ -363,18 +435,6 @@ function readSession(value: unknown): WebDriverSession {
 }
 
 /**
- * A route this driver does not implement, as opposed to one that failed.
- *
- * Classified from the W3C error code, NOT from the HTTP status: `unknown
- * command` and `invalid session id` are both 404, so a status test would read a
- * dead session as a missing feature — exactly the confusion that turns a broken
- * session into a blind text entry. Only 405/501 are unambiguous enough to stand
- * on their own. A 5xx, an auth rejection, or a timeout is a real failure.
- */
-const UNIMPLEMENTED_WEBDRIVER_STATUSES = new Set([405, 501]);
-const UNIMPLEMENTED_WEBDRIVER_ERRORS = new Set(['unknown command', 'unknown method']);
-
-/**
  * The W3C element identifier, whose key is the spec's fixed UUID rather than a
  * readable name. Appium also echoes the legacy `ELEMENT` key; accept either so
  * the caller works across grid versions.
@@ -412,13 +472,6 @@ function remainingMs(deadline: number): number {
 function isNoSuchElementError(error: unknown): boolean {
   if (!(error instanceof AppError)) return false;
   return readWebDriverErrorCode(error).toLowerCase() === 'no such element';
-}
-
-function isUnimplementedWebDriverRoute(error: unknown): boolean {
-  if (!(error instanceof AppError)) return false;
-  const status = error.details?.status;
-  if (typeof status === 'number' && UNIMPLEMENTED_WEBDRIVER_STATUSES.has(status)) return true;
-  return UNIMPLEMENTED_WEBDRIVER_ERRORS.has(readWebDriverErrorCode(error).toLowerCase());
 }
 
 function readWebDriverErrorCode(error: AppError): string {

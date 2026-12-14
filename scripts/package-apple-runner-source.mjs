@@ -2,16 +2,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stripSwiftComments } from './strip-swift-comments.mjs';
 
-const UNIT_TEST_CONDITION = 'AGENT_DEVICE_RUNNER_UNIT_TESTS';
+// The macro the packager strips unit-test source under. One owner for the stripper and the leak
+// guard: scripts/lib/shipped-test-code.ts imports this value, so they cannot drift apart.
+export const UNIT_TEST_CONDITION = 'AGENT_DEVICE_RUNNER_UNIT_TESTS';
 const SOURCE_DIR = path.join('apple', 'runner');
 const OUTPUT_DIR = path.join('dist', 'apple', 'runner');
+// The UITests target finds the snapshot bridge reader and its shared full-screen header through
+// HEADER_SEARCH_PATHS, which resolves `apple/snapshot-bridge` from the runner project in both the
+// checkout and the installed package (the package ships that directory at its root). Nothing is
+// mirrored.
 const SNAPSHOT_PRESENTATION_SOURCE_DIR = path.join('apple', 'snapshot-presentation');
 const SNAPSHOT_PRESENTATION_OUTPUT_DIR = path.join('dist', 'apple', 'snapshot-presentation');
 const SNAPSHOT_PRESENTATION_RUNNER_MANIFEST = 'Package.runner.swift';
 const SNAPSHOT_PRESENTATION_DEVELOPMENT_DIR_NAMES = new Set([
   'Tests',
   'SnapshotPresentationConformance',
+  'RecordingSupport',
   '.build',
   '.swiftpm',
   'UnitTests',
@@ -27,6 +35,20 @@ const LEGACY_OUTPUT_DIRS = [
 ];
 const SKIPPED_DIR_NAMES = new Set(['.build', '.swiftpm', 'UnitTests', 'xcuserdata']);
 const SKIPPED_ROOT_FILES = new Set(['README.md', 'RUNNER_PROTOCOL.md']);
+// The isolation scan's positive control compiles only in scripts/build-xcuitest-apple.sh builds:
+// the repo gates and the prebuilt release runner. Runners built from this package omit it.
+const SKIPPED_RUNNER_FILE_PATHS = new Set([
+  path.join('AgentDeviceRunner', 'AgentDeviceRunnerUITests', 'RunnerIsolationCanary.swift'),
+  // The runner's host app ships without its fixture screens: this file is the `--agent-device-*`
+  // fixture host the UnitTests/ suites launch, compiled only under AGENT_DEVICE_RUNNER_UNIT_TESTS.
+  // It joins the UnitTests/ directory and the stripped Swift `#if` blocks as the same rule: test
+  // code never enters the package. scripts/check-package.ts fails if it ever does.
+  path.join('AgentDeviceRunner', 'AgentDeviceRunner', 'AgentDeviceRunnerAppFixtures.m'),
+]);
+const RUNNER_SELECTION = {
+  skipDirectoryNames: SKIPPED_DIR_NAMES,
+  skipFilePaths: SKIPPED_RUNNER_FILE_PATHS,
+};
 // XCTest discovers instance methods named test*; anything matching this that survives stripping
 // would ship to (and compile on) every user's machine. Only the runner's command-loop entrypoint
 // is a legitimate test method in the packaged source.
@@ -52,9 +74,17 @@ function packageAppleRunnerSource(options = {}) {
     copiedFiles: 0,
     strippedFiles: 0,
     strippedBlocks: 0,
+    strippedComments: 0,
+    strippedCommentBytes: 0,
   };
 
-  processDirectory(sourceRoot, options.checkOnly ? undefined : outputRoot, '', summary);
+  processDirectory(
+    sourceRoot,
+    options.checkOnly ? undefined : outputRoot,
+    '',
+    summary,
+    RUNNER_SELECTION,
+  );
   packageSnapshotPresentationSource(root, options, summary);
   return summary;
 }
@@ -97,7 +127,7 @@ function prepareOutput(root, outputRoot, checkOnly) {
   }
 }
 
-function stripRunnerUnitTestBlocks(source, filePath = '<swift source>') {
+export function stripRunnerUnitTestBlocks(source, filePath = '<swift source>') {
   const lines = source.match(/[^\n]*\n|[^\n]+/g) ?? [];
   const state = {
     output: [],
@@ -105,7 +135,12 @@ function stripRunnerUnitTestBlocks(source, filePath = '<swift source>') {
     skippedDepth: 0,
   };
 
-  for (const line of lines) {
+  for (const [index, line] of lines.entries()) {
+    if (state.skippedDepth === 1 && /^\s*#else(?:if)?\b/.test(line)) {
+      throw new Error(
+        `${filePath}:${index + 1}: move production branches outside the stripped ${UNIT_TEST_CONDITION} block.`,
+      );
+    }
     consumeSwiftLine(state, line);
   }
 
@@ -127,6 +162,7 @@ function consumeSwiftLine(state, line) {
   if (isRunnerUnitTestBlockStart(line)) {
     state.skippedDepth = 1;
     state.strippedBlocks += 1;
+    state.output.push(emptiedLine(line));
     return;
   }
   state.output.push(line);
@@ -139,6 +175,16 @@ function consumeSkippedConditionalLine(state, line) {
   if (isConditionalEnd(line)) {
     state.skippedDepth -= 1;
   }
+  state.output.push(emptiedLine(line));
+}
+
+/**
+ * A removed line, reduced to its newline. Keeping it is what makes the packaged file's line N the
+ * same line N as the checkout's: a user's `xcodebuild` failure names the packaged path, and the
+ * block strip would otherwise move everything below a unit-test block by hundreds of lines.
+ */
+function emptiedLine(line) {
+  return line.endsWith('\n') ? '\n' : '';
 }
 
 function processDirectory(sourceDir, outputDir, relativeDir, summary, options = {}) {
@@ -171,10 +217,6 @@ function processIncludedEntry(entry, sourceDir, outputDir, relativePath, summary
   if (!entry.isFile()) {
     return;
   }
-  processFile(sourcePath, outputPath, relativePath, summary, options);
-}
-
-function processFile(sourcePath, outputPath, relativePath, summary, options) {
   if (outputPath) {
     copyFile(sourcePath, outputPath, relativePath, summary, options);
     return;
@@ -183,21 +225,33 @@ function processFile(sourcePath, outputPath, relativePath, summary, options) {
 }
 
 function copyFile(sourcePath, outputPath, relativePath, summary, options) {
-  if (path.extname(sourcePath) !== '.swift') {
+  const extension = path.extname(sourcePath);
+  if (extension === '.swift' && options.validateSwift !== false) {
+    fs.writeFileSync(outputPath, validateSwiftFile(sourcePath, relativePath, summary).contents);
+  } else if (extension === '.m' || extension === '.h') {
+    fs.writeFileSync(
+      outputPath,
+      stripObjectiveCCommentLines(fs.readFileSync(sourcePath, 'utf8'), summary),
+    );
+  } else {
     fs.copyFileSync(sourcePath, outputPath);
-    summary.copiedFiles += 1;
-    return;
   }
-
-  if (options.validateSwift === false) {
-    fs.copyFileSync(sourcePath, outputPath);
-    summary.copiedFiles += 1;
-    return;
-  }
-
-  const stripped = validateSwiftFile(sourcePath, relativePath, summary);
-  fs.writeFileSync(outputPath, stripped.contents);
   summary.copiedFiles += 1;
+}
+
+// Block comments and line splices can change what looks like a standalone comment.
+// A notice can cover several lines. In each case keep the whole file intact.
+export function canStripObjectiveCCommentLines(source) {
+  return !/\/\*|(?:\\|\?\?\/)[ \t\f\v]*[\r\n]|copyright|license|SPDX|\/\/!/i.test(source);
+}
+
+function stripObjectiveCCommentLines(source, summary) {
+  if (!canStripObjectiveCCommentLines(source)) return source;
+  return source.replaceAll(/(?<=^|\n)[ \t]*\/\/[^\r\n]*/g, (line) => {
+    summary.strippedComments += 1;
+    summary.strippedCommentBytes += Buffer.byteLength(line);
+    return '';
+  });
 }
 
 function validateFile(sourcePath, relativePath, summary, options) {
@@ -210,15 +264,24 @@ function validateFile(sourcePath, relativePath, summary, options) {
   return validateSwiftFile(sourcePath, relativePath, summary);
 }
 
+// The unit-test strip runs first and stays line-based, so which blocks it removes does not depend
+// on comment removal. The comment scanner then reads Swift that is already in its shipped shape,
+// and the shipped-test-method guard sees exactly the text the package will contain. Both passes
+// empty the lines they remove rather than deleting them, so the packaged file has the checkout's
+// line numbering; `pnpm check:packaged-runner-swift` asserts that, file by file.
 function validateSwiftFile(sourcePath, relativePath, summary) {
   const source = fs.readFileSync(sourcePath, 'utf8');
   const stripped = stripRunnerUnitTestBlocks(source, sourcePath);
-  assertNoShippedTestMethods(stripped.contents, relativePath);
+  const withoutComments = stripSwiftComments(stripped.contents, sourcePath);
+  assertNoShippedTestMethods(withoutComments.contents, relativePath);
   if (stripped.strippedBlocks > 0) {
     summary.strippedFiles += 1;
     summary.strippedBlocks += stripped.strippedBlocks;
   }
-  return stripped;
+  summary.strippedComments += withoutComments.removedComments;
+  summary.strippedCommentBytes +=
+    Buffer.byteLength(stripped.contents) - Buffer.byteLength(withoutComments.contents);
+  return { contents: withoutComments.contents, strippedBlocks: stripped.strippedBlocks };
 }
 
 function assertNoShippedTestMethods(strippedContents, relativePath) {
@@ -233,6 +296,10 @@ function assertNoShippedTestMethods(strippedContents, relativePath) {
         `wrap it in #if ${UNIT_TEST_CONDITION}.`,
     );
   }
+}
+
+export function shouldSkipRunnerEntry(entry, relativePath) {
+  return shouldSkipEntry(entry, relativePath, RUNNER_SELECTION);
 }
 
 function shouldSkipEntry(entry, relativePath, options) {
@@ -323,7 +390,8 @@ if (isMainModule()) {
       const relativeOutput = path.relative(path.resolve(options.root), summary.outputRoot);
       console.log(
         `Packaged Apple runner source at ${relativeOutput} ` +
-          `(${summary.copiedFiles} files, stripped ${summary.strippedBlocks} unit-test blocks).`,
+          `(${summary.copiedFiles} files, stripped ${summary.strippedBlocks} unit-test blocks ` +
+          `and ${summary.strippedComments} comments worth ${summary.strippedCommentBytes} bytes).`,
       );
     }
   }

@@ -5,22 +5,18 @@ import { test } from 'vitest';
 import type {
   CaptureHint,
   IosSnapshotComparisonIdentity,
-  IosSnapshotEvidenceAvailability,
   IosSnapshotInput,
-  IosSnapshotProducer,
   IosSnapshotRequestInput,
 } from '@agent-device/contracts/ios-snapshot';
 import {
-  areIosSnapshotComparisonIdentitiesEqual,
+  iosSnapshotComparisonIdentityKey,
   buildIosSnapshotComparisonIdentity,
   buildIosSnapshotPresentationKey,
   createIosSnapshotRequest,
   deriveIosCaptureHint,
 } from '@agent-device/capture-kit/ios-snapshot-planning';
-import {
-  createIosSnapshotAcquisition,
-  iosSnapshotTruncationEvidence,
-} from '@agent-device/capture-kit/ios-snapshot-acquisition';
+import { createIosSnapshotAcquisition } from '@agent-device/capture-kit/ios-snapshot-acquisition';
+import type { ThirdPartySnapshotProducer } from '@agent-device/contracts/snapshot-producers';
 
 type CaptureHintFixture = Readonly<{
   name: string;
@@ -72,8 +68,12 @@ test('normalization makes raw, scope, and absent values explicit', () => {
   });
 });
 
-test('acquisition derives unavailable provider facts from the registry', () => {
-  for (const producer of ['appium-source', 'limrun-ios-tree'] as const) {
+test('acquisition derives unavailable provider facts for known and third-party producers', () => {
+  for (const producer of [
+    'appium-source',
+    'revyl-ios-tree',
+    'vphone-ios-tree' as ThirdPartySnapshotProducer,
+  ] as const) {
     assert.deepEqual(
       createIosSnapshotAcquisition({
         producer,
@@ -91,50 +91,42 @@ test('acquisition derives unavailable provider facts from the registry', () => {
   }
 });
 
-/**
- * The producers that build their own residue have no row in the provider capability table, so
- * this is the only place they declare a capability at all — and it must keep saying what it said
- * before the table was narrowed, or `snapshotTruncationForResult` would start upgrading an absent
- * `truncated` to `false` (or stop doing so) for a real capture (#2199).
- */
-test('truncation evidence is declared for every iOS producer', () => {
-  const expected = {
-    'apple-runner': 'available',
-    'simulator-ax-bridge': 'available',
-    'appium-source': 'unavailable',
-    'limrun-ios-tree': 'unavailable',
-  } as const satisfies Record<IosSnapshotProducer, IosSnapshotEvidenceAvailability>;
-
-  for (const producer of Object.keys(expected) as IosSnapshotProducer[]) {
-    assert.equal(iosSnapshotTruncationEvidence(producer), expected[producer], producer);
-  }
-});
-
 test('comparison identity rejects every identity axis and residue mismatch', () => {
   const base = comparisonIdentity();
   const mismatches: IosSnapshotComparisonIdentity[] = [
-    { ...base, producer: 'limrun-ios-tree' },
+    { ...base, producer: 'revyl-ios-tree' },
     { ...base, intent: 'surface-observation' },
     { ...base, lineage: { targetId: 'simulator-1', generation: 'generation-2' } },
     { ...base, presentationKey: { ...base.presentationKey, depth: 1 } },
-    { ...base, residue: [{ kind: 'truncated', dimension: 'nodes' }] },
+    { ...base, residue: [{ kind: 'truncated' }] },
   ];
-  assert.equal(areIosSnapshotComparisonIdentitiesEqual(base, { ...base }), true);
   assert.equal(
-    areIosSnapshotComparisonIdentitiesEqual(base, {
-      ...base,
-      residue: [{ kind: 'provider-pruned', fields: ['scope', 'nodes'] }],
-    }),
+    iosSnapshotComparisonIdentityKey(base) === iosSnapshotComparisonIdentityKey({ ...base }),
+    true,
+  );
+  assert.equal(
+    iosSnapshotComparisonIdentityKey(base) ===
+      iosSnapshotComparisonIdentityKey({
+        ...base,
+        residue: [{ kind: 'provider-pruned', fields: ['scope', 'nodes'] }],
+      }),
     false,
   );
   for (const mismatch of mismatches) {
-    assert.equal(areIosSnapshotComparisonIdentitiesEqual(base, mismatch), false);
+    assert.equal(
+      iosSnapshotComparisonIdentityKey(base) === iosSnapshotComparisonIdentityKey(mismatch),
+      false,
+    );
   }
   assert.equal(
-    areIosSnapshotComparisonIdentitiesEqual(
-      { ...base, residue: [{ kind: 'provider-pruned', fields: ['scope', 'nodes'] }] },
-      { ...base, residue: [{ kind: 'provider-pruned', fields: ['nodes', 'scope'] }] },
-    ),
+    iosSnapshotComparisonIdentityKey({
+      ...base,
+      residue: [{ kind: 'provider-pruned', fields: ['scope', 'nodes'] }],
+    }) ===
+      iosSnapshotComparisonIdentityKey({
+        ...base,
+        residue: [{ kind: 'provider-pruned', fields: ['nodes', 'scope'] }],
+      }),
     true,
   );
 });

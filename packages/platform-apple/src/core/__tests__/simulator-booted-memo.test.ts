@@ -3,13 +3,13 @@ import type { DeviceInfo } from '@agent-device/kernel/device';
 import {
   ensureBootedSimulator,
   markSimulatorBooted,
-  shutdownSimulator,
   SIMULATOR_BOOTED_MEMO_TTL_MS,
   wasSimulatorRecentlyObservedBooted,
 } from '../simulator.ts';
 import { runXcrun } from '../tool-provider.ts';
 
-vi.mock('../tool-provider.ts', () => ({
+vi.mock('../tool-provider.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../tool-provider.ts')>()),
   runAppleToolCommand: vi.fn(async () => ({ stdout: '', stderr: '', exitCode: 0 })),
   runXcrun: vi.fn(),
 }));
@@ -61,27 +61,6 @@ test('ensureBootedSimulator skips the state listing within the booted memo TTL',
   expect(countSimctlListCalls()).toBe(2);
 });
 
-test('shutdownSimulator invalidates the booted memo', async () => {
-  await ensureBootedSimulator(simulator);
-  expect(countSimctlListCalls()).toBe(1);
-
-  await shutdownSimulator(simulator);
-
-  await ensureBootedSimulator(simulator);
-  expect(countSimctlListCalls()).toBe(2);
-});
-
-test('shutdownSimulator forwards cancellation to the native simctl command', async () => {
-  const controller = new AbortController();
-
-  await shutdownSimulator(simulator, controller.signal);
-
-  expect(mockRunXcrun).toHaveBeenCalledWith(
-    ['simctl', 'shutdown', simulator.id],
-    expect.objectContaining({ signal: controller.signal }),
-  );
-});
-
 test('markSimulatorBooted seeds the memo so the first boot check skips the listing', async () => {
   markSimulatorBooted(simulator);
 
@@ -99,16 +78,49 @@ test('booted memo is scoped per simulator set path', async () => {
   expect(countSimctlListCalls()).toBe(2);
 });
 
-test.sequential('process memo test setup clears simulator boot memo: seed', async () => {
-  markSimulatorBooted(simulator);
+test(
+  'process memo test setup clears simulator boot memo: seed',
+  { concurrent: false },
+  async () => {
+    markSimulatorBooted(simulator);
 
+    await ensureBootedSimulator(simulator);
+
+    expect(countSimctlListCalls()).toBe(0);
+  },
+);
+
+test(
+  'process memo test setup clears simulator boot memo: verify',
+  { concurrent: false },
+  async () => {
+    await ensureBootedSimulator(simulator);
+
+    expect(countSimctlListCalls()).toBe(1);
+  },
+);
+
+test('repeated memo hits expire and recover an externally stopped simulator', async () => {
+  let state = 'Booted';
+  mockRunXcrun.mockImplementation(async (args) => {
+    if (args.includes('list'))
+      return {
+        stdout: JSON.stringify({ devices: { ios: [{ udid: 'sim-1', state }] } }),
+        stderr: '',
+        exitCode: 0,
+      };
+    if (args.includes('boot')) state = 'Booted';
+    return { stdout: '', stderr: '', exitCode: 0 };
+  });
   await ensureBootedSimulator(simulator);
-
-  expect(countSimctlListCalls()).toBe(0);
-});
-
-test.sequential('process memo test setup clears simulator boot memo: verify', async () => {
+  state = 'Shutdown';
+  for (let i = 0; i < 4; i++) {
+    vi.advanceTimersByTime(SIMULATOR_BOOTED_MEMO_TTL_MS / 4);
+    await ensureBootedSimulator(simulator);
+  }
+  expect(countSimctlListCalls()).toBeGreaterThan(1);
+  expect(mockRunXcrun.mock.calls.some(([args]) => args.includes('boot'))).toBe(true);
+  const reads = countSimctlListCalls();
   await ensureBootedSimulator(simulator);
-
-  expect(countSimctlListCalls()).toBe(1);
+  expect(countSimctlListCalls()).toBe(reads);
 });

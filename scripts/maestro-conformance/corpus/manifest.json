@@ -561,11 +561,19 @@
       }
     },
     {
+      "id": "authored/repeat-while",
+      "file": "authored/repeat-while.yaml",
+      "origin": {
+        "kind": "authored",
+        "note": "Coverage: repeat.while selector and JavaScript conditions, with and without a times limit."
+      }
+    },
+    {
       "id": "authored/repeat",
       "file": "authored/repeat.yaml",
       "origin": {
         "kind": "authored",
-        "note": "Coverage: repeat.times (upstream 053 also uses the unsupported evalScript command)."
+        "note": "Coverage: repeat.times with ${output.list.length} (upstream 053 exercises the same evalScript-to-repeat shape)."
       }
     },
     {

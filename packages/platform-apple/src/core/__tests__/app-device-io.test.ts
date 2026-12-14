@@ -1,66 +1,58 @@
-import { beforeEach, expect, test, vi } from 'vitest';
-import type { DeviceInfo } from '@agent-device/kernel/device';
+import assert from 'node:assert/strict';
+import { test, vi } from 'vitest';
+import { withAppleRunnerProvider } from '@agent-device/apple-runner';
+import { IOS_SIMULATOR, TVOS_SIMULATOR } from '@agent-device/test-kit';
+import {
+  recordingRunnerProvider,
+  type RecordedRunnerCall,
+} from '../../__tests__/recording-runner-provider.ts';
+import { createLocalAppleToolProvider, withAppleToolProvider } from '../tool-provider.ts';
+import { writeIosClipboardText } from '../app-device-io.ts';
 
-const { ensureBootedSimulator, runSimctl } = vi.hoisted(() => ({
-  ensureBootedSimulator: vi.fn(),
-  runSimctl: vi.fn(),
+vi.mock('../simulator.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../simulator.ts')>()),
+  ensureBootedSimulator: async () => {},
 }));
 
-vi.mock('../simulator.ts', () => ({
-  ensureBootedSimulator,
-  requireSimulatorDevice: (device: DeviceInfo) => {
-    if (device.kind !== 'simulator') throw new Error('simulator required');
-  },
-}));
-vi.mock('../apps-simctl.ts', () => ({ runSimctl }));
-
-import { pushIosNotification } from '../app-device-io.ts';
-
-const device: DeviceInfo = {
-  platform: 'apple',
-  appleOs: 'ios',
-  id: 'apple-push-abort',
-  name: 'Apple push abort',
-  kind: 'simulator',
-  target: 'mobile',
-  booted: true,
-};
-
-beforeEach(() => {
-  ensureBootedSimulator.mockReset();
-  ensureBootedSimulator.mockResolvedValue(undefined);
-  runSimctl.mockReset();
-});
-
-test('aborts an in-flight simctl push with the deployment binding signal', async () => {
-  const controller = new AbortController();
-  const aborted = new Error('request aborted');
-  runSimctl.mockImplementation(
-    async (_device: DeviceInfo, _args: string[], options: Readonly<{ signal?: AbortSignal }>) =>
-      await rejectWhenAborted(options.signal),
-  );
-
-  const pending = pushIosNotification(
-    device,
-    'com.example.app',
-    { aps: {} },
-    {
-      signal: controller.signal,
+async function writeThroughBothRoutes(
+  device: typeof IOS_SIMULATOR,
+  text: string,
+  signal = new AbortController().signal,
+) {
+  const runnerCalls: RecordedRunnerCall[] = [];
+  const toolCalls: Array<{ args: string[]; stdin: unknown; signal: unknown }> = [];
+  const tools = createLocalAppleToolProvider({
+    runCommand: async (_cmd, args, options) => {
+      toolCalls.push({ args, stdin: options?.stdin, signal: options?.signal });
+      return { exitCode: 0, stdout: '', stderr: '' };
     },
+  });
+  await withAppleToolProvider(tools, () =>
+    withAppleRunnerProvider(recordingRunnerProvider(runnerCalls), { deviceId: device.id }, () =>
+      writeIosClipboardText(device, text, { signal }),
+    ),
   );
-  await vi.waitFor(() => expect(runSimctl).toHaveBeenCalledOnce());
-  expect(runSimctl).toHaveBeenCalledWith(
-    device,
-    ['push', device.id, 'com.example.app', expect.stringContaining('payload.apns')],
-    { signal: controller.signal },
-  );
-  controller.abort(aborted);
+  return { runnerCommands: runnerCalls.map(({ command }) => command), toolCalls };
+}
 
-  await expect(pending).rejects.toBe(aborted);
+test('an iOS simulator clipboard write is the runner setting the pasteboard, not simctl', async () => {
+  const { runnerCommands, toolCalls } = await writeThroughBothRoutes(IOS_SIMULATOR, 'code 246810');
+  assert.equal(runnerCommands.length, 1);
+  assert.equal(runnerCommands[0]?.command, 'pasteboardWrite');
+  assert.equal(runnerCommands[0]?.text, 'code 246810');
+  assert.deepEqual(toolCalls, []);
 });
 
-async function rejectWhenAborted(signal: AbortSignal | undefined): Promise<never> {
-  return await new Promise<never>((_resolve, reject) => {
-    signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
-  });
-}
+test('a tvOS simulator, whose runner has no pasteboard, writes through simctl pbcopy', async () => {
+  const signal = new AbortController().signal;
+  const { runnerCommands, toolCalls } = await writeThroughBothRoutes(
+    TVOS_SIMULATOR,
+    'code 246810',
+    signal,
+  );
+  assert.deepEqual(runnerCommands, []);
+  assert.equal(toolCalls.length, 1);
+  assert.deepEqual(toolCalls[0]?.args.slice(-2), ['pbcopy', TVOS_SIMULATOR.id]);
+  assert.equal(toolCalls[0]?.stdin, 'code 246810');
+  assert.equal(toolCalls[0]?.signal, signal);
+});

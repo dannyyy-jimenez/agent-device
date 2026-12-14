@@ -1,7 +1,10 @@
+import { bindTestCommandHost } from '@agent-device/test-kit';
 import { expect, test } from 'vitest';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { createApplePlatformRuntime } from './runtime.ts';
 import { platformRuntimeHostFixture } from './runtime.fixtures.ts';
+
+bindTestCommandHost();
 
 function appleDevice(overrides: Partial<DeviceInfo> = {}): DeviceInfo {
   return {
@@ -36,7 +39,7 @@ test.each([
     appleDevice({ kind: 'device', iosPhysicalDeviceBackend: 'coredevice' }),
     true,
     true,
-    false,
+    true,
     true,
     true,
     true,
@@ -45,7 +48,7 @@ test.each([
   ['tvOS simulator', leaves.tvos, true, true, false, false, true, true],
   ['macOS host', leaves.macos, true, true, false, false, true, true],
   ['visionOS simulator', leaves.visionos, false, false, false, false, true, true],
-  ['watchOS sentinel', leaves.watchos, false, false, false, false, false, true],
+  ['watchOS simulator', leaves.watchos, true, true, false, false, true, true],
 ])(
   'declares the %s gesture and scroll cells',
   async (_name, device, plan, directionalFling, multiTouch, drag, viewport, scroll) => {
@@ -61,14 +64,8 @@ test.each([
   },
 );
 
-test('carries the retired multi-touch hints verbatim on every Apple leaf that refused', async () => {
+test('carries the retired multi-touch hints on every Apple leaf that refused', async () => {
   const runtime = createApplePlatformRuntime(platformRuntimeHostFixture());
-  const physical = await runtime.inspectFacts(appleDevice({ kind: 'device' }));
-  expect(physical.operations.performMultiTouchGesturePlan).toEqual({
-    available: false,
-    reason: 'unsupported-device-kind',
-    hint: 'Two-finger gesture synthesis is iOS-simulator only — not available on physical iOS devices.',
-  });
   const macos = await runtime.inspectFacts(leaves.macos);
   expect(macos.operations.performMultiTouchGesturePlan).toMatchObject({
     available: false,
@@ -78,12 +75,10 @@ test('carries the retired multi-touch hints verbatim on every Apple leaf that re
     available: false,
     hint: expect.stringContaining('source hold, timed movement, and destination hold'),
   });
-  // watchOS was caught by the retired admission's FIRST branch, before the policy that carries
-  // the per-OS hints ever ran, so it refuses without one.
   const watchos = await runtime.inspectFacts(leaves.watchos);
-  expect(watchos.operations.performGesturePlan).toEqual({
+  expect(watchos.operations.performMultiTouchGesturePlan).toMatchObject({
     available: false,
-    reason: 'unsupported-platform-leaf',
+    hint: expect.stringContaining('watchOS apps have no multi-touch gestures'),
   });
 });
 
@@ -104,5 +99,8 @@ test('binds only the gesture tiers the leaf admitted', async () => {
   expect(simulator.operations.scrollDirection).toBeTypeOf('function');
   const physical = await bind(appleDevice({ kind: 'device' }));
   expect(physical.operations.performGesturePlan).toBeTypeOf('function');
-  expect(physical.operations.performMultiTouchGesturePlan).toBeUndefined();
+  expect(physical.operations.performMultiTouchGesturePlan).toBeTypeOf('function');
+  const macos = await bind(leaves.macos);
+  expect(macos.operations.performGesturePlan).toBeTypeOf('function');
+  expect(macos.operations.performMultiTouchGesturePlan).toBeUndefined();
 });

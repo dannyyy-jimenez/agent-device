@@ -1,22 +1,28 @@
+import { createTestHostEnvironment } from '@agent-device/test-kit';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import type { TestContext } from 'node:test';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import type { AgentDeviceDaemonTransport } from '@agent-device/contracts/client';
 import { PUBLIC_COMMANDS } from '@agent-device/command-registry/catalog';
-import { sendToDaemon } from '../../../src/daemon-client/daemon-client.ts';
+import { sendToRecordedDaemon } from '../../../scripts/lib/recorded-daemon.ts';
 import { assertPngFile } from '../provider-scenarios/assertions.ts';
 import {
+  assertElementText,
   assertFilesDiffer,
   assertJsonContains,
+  assertMp4File,
+  assertWaitSelector,
   assertWaitText,
   capturePng,
   requireNodeRect,
 } from './live-assertions.ts';
-import { assertAutomationInput } from './live-automation-scenario.ts';
+import { assertAutomationInput, assertColdDeepLinkNavigation } from './live-automation-scenario.ts';
 import { assertDeviceLifecycle } from './live-device-lifecycle.ts';
 import { assertRegularVisibleDepthFrontier } from './live-snapshot-depth-frontier.ts';
+import { assertWebViewRemoteContent } from './live-webview-remote-content.ts';
 import {
   assertLifecycleAndSystem,
   assertObservabilityAndArtifacts,
@@ -44,6 +50,7 @@ import {
 } from './snapshot-backend-conformance.ts';
 
 const C = PUBLIC_COMMANDS;
+const DEFAULT_RUNNER_PREPARE_TIMEOUT_MS = 420_000;
 
 type AgentDeviceSdk = typeof import('../../../src/sdk/index.ts');
 
@@ -51,13 +58,16 @@ const sendToDaemonTransport: AgentDeviceDaemonTransport = async (request, contex
   if (request.session === undefined) {
     throw new Error('Snapshot conformance transport requires an explicit session.');
   }
-  return await sendToDaemon({ ...request, session: request.session }, context);
+  const stateDir = request.flags?.stateDir;
+  assert.ok(typeof stateDir === 'string', 'backend conformance requires the smoke state directory');
+  return await sendToRecordedDaemon(
+    { ...request, session: request.session },
+    { host: createTestHostEnvironment(), stateDir, timeoutMs: 90_000, signal: context?.signal },
+  );
 };
 
 async function loadBuiltAgentDeviceClient() {
-  // The live harness drives the built CLI, so use the built SDK entry as well. Importing the
-  // source SDK here would intentionally take over the daemon on code-signature mismatch and make
-  // the forced-backend evidence come from a different runtime than the rest of the scenario.
+  // Exercise the same built SDK and CLI revision; the injected transport owns no daemon lifecycle.
   const builtSdk = (await import(
     pathToFileURL(path.resolve('dist/src/index.js')).href
   )) as AgentDeviceSdk;
@@ -71,19 +81,22 @@ const LIVE_SCENARIOS = bindIosSimulatorScenarios<LiveContext>({
     await assertClose(context);
   },
   deviceLifecycle: assertDeviceLifecycle,
+  deepLinkNavigation: assertColdDeepLinkNavigation,
   fixtureReplays: assertFixtureReplays,
   formInput: assertFormInput,
   inventoryInstall: assertInventoryAndInstall,
   lifecycleSystem: assertLifecycleAndSystem,
   observabilityArtifacts: assertObservabilityAndArtifacts,
   snapshotDepthFrontier: assertRegularVisibleDepthFrontier,
+  webviewRemoteContent: assertWebViewRemoteContent,
 });
 
-export async function runIosSimulatorE2E(): Promise<void> {
+export async function runIosSimulatorE2E(testContext?: TestContext): Promise<void> {
   const context = createContext();
   let primaryError: unknown;
   try {
-    await executeLiveScenarios(context);
+    await prepareRunner(context);
+    await executeLiveScenarios(context, testContext);
   } catch (error) {
     primaryError = error;
   }
@@ -91,10 +104,72 @@ export async function runIosSimulatorE2E(): Promise<void> {
   throwLiveRunErrors(primaryError, cleanupError);
 }
 
-async function executeLiveScenarios(context: LiveContext): Promise<void> {
+/** A runner start must not spend the first runner-backed command's 90 s request timeout. */
+async function prepareRunner(context: LiveContext): Promise<void> {
+  const timeoutMs = Number(
+    process.env.AGENT_DEVICE_IOS_PREPARE_TIMEOUT_MS ?? DEFAULT_RUNNER_PREPARE_TIMEOUT_MS,
+  );
+  await runStep(
+    context,
+    'prepare iOS runner',
+    [
+      'prepare',
+      'ios-runner',
+      '--platform',
+      'ios',
+      '--udid',
+      context.udid,
+      '--state-dir',
+      context.stateDir,
+      '--timeout',
+      String(timeoutMs),
+      '--json',
+    ],
+    { commonFlags: false, timeoutMs: timeoutMs + 30_000 },
+  );
+}
+
+async function executeLiveScenarios(
+  context: LiveContext,
+  testContext?: TestContext,
+): Promise<void> {
+  let assertionCaptureVerified = false;
+  const sessionPrefix = context.session;
   for (const scenario of LIVE_SCENARIOS.filter((candidate) => candidate.tier === 'smoke')) {
-    await runScenario(context, scenario);
+    const run = async () => {
+      await runScenario(context, {
+        ...scenario,
+        run: async () => {
+          if (await sessionExists(context)) {
+            await runStep(context, 'release preceding scenario session', ['close']);
+          }
+          context.session = `${sessionPrefix}-${scenario.id.replace(':', '-')}`;
+          if (scenario.setup === 'fixture-home') {
+            const opened = await runStep(context, `reset fixture for ${scenario.id}`, [
+              'open',
+              context.appId,
+              '--relaunch',
+            ]);
+            context.runnerLogPath = opened.json?.data?.runnerLogPath;
+            await assertWaitSelector(context, 'id="home-title" visible=true');
+            await assertWaitSelector(context, 'label="Form" visible=true');
+          }
+          await scenario.run(context);
+        },
+      });
+    };
+    if (testContext) await testContext.test(scenario.id, run);
+    else await run();
+    if (
+      !assertionCaptureVerified &&
+      context.sessionOpen &&
+      context.completedScenarios.includes(scenario.id)
+    ) {
+      await assertLiveAssertionCapture(context);
+      assertionCaptureVerified = true;
+    }
   }
+  assert.ok(assertionCaptureVerified, 'iOS smoke did not open a session for assertion capture');
   if (context.tier === 'full') {
     await runStep(context, 'reopen fixture for full tier', ['open', context.appId, '--relaunch']);
     for (const scenario of LIVE_SCENARIOS.filter((candidate) => candidate.tier === 'full')) {
@@ -104,14 +179,58 @@ async function executeLiveScenarios(context: LiveContext): Promise<void> {
   assertCoverageComplete(context);
 }
 
+async function assertLiveAssertionCapture(context: LiveContext): Promise<void> {
+  const startedAt = Date.now();
+  const stem = `failed-step-${context.stepHistory.length}`;
+  const failure = new assert.AssertionError({ message: 'deliberate live assertion capture' });
+  await assert.rejects(
+    runScenario(context, {
+      id: 'smoke:failure-evidence-canary',
+      run: async () => {
+        throw failure;
+      },
+    }),
+    (error: unknown) => error === failure,
+  );
+
+  const screenshotPath = path.join(context.artifactDir, `${stem}.png`);
+  const snapshotPath = path.join(context.artifactDir, `${stem}-snapshot.json`);
+  const reportPath = path.join(context.artifactDir, 'failed-step.txt');
+  assertPngFile(screenshotPath);
+  const snapshot = JSON.parse(fs.readFileSync(snapshotPath, 'utf8')) as { success?: unknown };
+  assert.equal(snapshot.success, true);
+  const report = fs.readFileSync(reportPath, 'utf8');
+  assert.match(report, /deliberate live assertion capture/);
+  assert.ok(report.includes(screenshotPath));
+  assert.ok(report.includes(snapshotPath));
+  console.log(`iOS live assertion capture: ${Date.now() - startedAt}ms; ${context.artifactDir}`);
+}
+
 async function finalizeLiveRun(context: LiveContext): Promise<unknown> {
   let cleanupError = await finalizeSessionCleanup(context, sessionExists, cleanupSession);
+  try {
+    await stopDaemon(context);
+  } catch (error) {
+    cleanupError = combineErrors(cleanupError, error, 'cleanup and daemon stop failed');
+  }
   try {
     writeCoverageReport(context);
   } catch (error) {
     cleanupError = combineErrors(cleanupError, error, 'cleanup and coverage reporting failed');
   }
   return cleanupError;
+}
+
+/** The daemon holds this run's TMPDIR and claims directory, which the test wrapper deletes. */
+async function stopDaemon(context: LiveContext): Promise<void> {
+  await runStep(
+    context,
+    'stop daemon',
+    ['daemon', 'stop', '--state-dir', context.stateDir, '--json'],
+    {
+      commonFlags: false,
+    },
+  );
 }
 
 /**
@@ -200,7 +319,19 @@ async function assertFormInput(context: LiveContext): Promise<void> {
   verifyCommand(context, C.diff, 'snapshot diff reports a non-empty form mutation');
   const name = await runStep(context, 'read filled full name', ['get', 'attrs', 'id="field-name"']);
   assertJsonContains(name, 'Ada Lovelace', 'filled name should be observable');
-  verifyCommand(context, C.fill, 'replacement name text is read back from the fixture field');
+  // The field now holds text, so this fill clears it first: a controlled React Native input whose
+  // clear must leave nothing for the typing to append to.
+  await runStep(context, 'replace prefilled full name', [
+    'fill',
+    'id="field-name"',
+    'Ada Lovelace',
+  ]);
+  await assertElementText(context, 'id="field-name"', 'Ada Lovelace');
+  verifyCommand(
+    context,
+    C.fill,
+    'replacement name text is read back from the fixture field, and a refill replaces it exactly',
+  );
 
   const editable = await runStep(context, 'assert email is editable', [
     'is',
@@ -211,39 +342,58 @@ async function assertFormInput(context: LiveContext): Promise<void> {
 
   await runStep(context, 'seed email field', ['fill', 'id="field-email"', 'ada@example']);
   // Pins the exact point a truncated field value first appears, rather than inferring it from
-  // the final read. If this fails, `fill` itself lost the seed — the dismiss/refocus/type steps
+  // the final read. If this fails, `fill` itself lost the seed — the submit/refocus/type steps
   // below never ran on the wrong content in the first place.
-  const seededEmail = await runStep(context, 'read seeded email before dismiss', [
+  const seededEmail = await runStep(context, 'read seeded email before submit', [
     'get',
     'attrs',
     'id="field-email"',
   ]);
-  assertJsonContains(
-    seededEmail,
-    'ada@example',
-    'seeded email should be observable before dismiss',
-  );
+  assertJsonContains(seededEmail, 'ada@example', 'seeded email should be observable before submit');
+
+  await assertWaitSelector(context, 'label="Done" visible=true');
+  const keyboardStatus = await runStep(context, 'read the visible software keyboard', [
+    'keyboard',
+    'status',
+  ]);
+  assert.equal(keyboardStatus.json?.data?.visible, true, JSON.stringify(keyboardStatus.json));
 
   const keyboardVisiblePath = path.join(context.artifactDir, 'keyboard-visible.png');
   await capturePng(context, 'capture visible input keyboard', keyboardVisiblePath);
-  const keyboard = await runStep(context, 'dismiss input keyboard', ['keyboard', 'dismiss']);
-  assert.equal(keyboard.json?.data?.dismissed, true, JSON.stringify(keyboard.json));
-  assert.equal(keyboard.json?.data?.visible, false, JSON.stringify(keyboard.json));
+  // The email field's return key reads "Done" and submits, so `keyboard dismiss` must refuse it
+  // untapped; `keyboard enter` is the way to submit, and this field's submit hides the keyboard.
+  const refused = await runStep(
+    context,
+    'refuse to dismiss through the Done return key',
+    ['keyboard', 'dismiss'],
+    { allowFailure: true },
+  );
+  assert.equal(refused.json?.success, false, JSON.stringify(refused.json));
+  assert.equal(
+    refused.json?.error?.details?.reason,
+    'keyboard_dismiss_unavailable',
+    JSON.stringify(refused.json),
+  );
+  assert.equal(refused.json?.error?.details?.dispatched, 'no', JSON.stringify(refused.json));
+  await runStep(context, 'submit input keyboard through its return key', ['keyboard', 'enter']);
+  await runStep(context, 'let the keyboard finish hiding', ['wait', '1000']);
+  const hidden = await runStep(context, 'read keyboard after submit', ['keyboard', 'status']);
+  assert.equal(hidden.json?.data?.visible, false, JSON.stringify(hidden.json));
   const keyboardHiddenPath = path.join(context.artifactDir, 'keyboard-hidden.png');
-  await capturePng(context, 'capture dismissed input keyboard', keyboardHiddenPath);
+  await capturePng(context, 'capture hidden input keyboard', keyboardHiddenPath);
   assertFilesDiffer(
     keyboardVisiblePath,
     keyboardHiddenPath,
-    'keyboard dismissal should change simulator pixels',
+    'hiding the keyboard should change simulator pixels',
   );
   verifyCommand(
     context,
     C.keyboard,
-    'dismiss reports dismissed=true and visible=false while before/after pixels differ',
+    'dismiss refuses a Done return key untapped, and enter hides the keyboard while before/after pixels differ',
   );
-  // Pins whether `keyboard dismiss` itself clears the field, independent of the coordinate
+  // Pins whether the keyboard hiding itself clears the field, independent of the coordinate
   // refocus + type steps that follow.
-  const emailAfterDismiss = await runStep(context, 'read email after dismiss', [
+  const emailAfterDismiss = await runStep(context, 'read email after submit', [
     'get',
     'attrs',
     'id="field-email"',
@@ -251,16 +401,21 @@ async function assertFormInput(context: LiveContext): Promise<void> {
   assertJsonContains(
     emailAfterDismiss,
     'ada@example',
-    'seeded email should survive keyboard dismiss, before any refocus or further typing',
+    'seeded email should survive the keyboard hiding, before any refocus or further typing',
   );
 
-  const formSnapshot = await runStep(context, 'locate email coordinates', ['snapshot', '-i']);
+  const formSnapshot = await runStep(context, 'locate email coordinates', [
+    'snapshot',
+    '-i',
+    '--debug',
+  ]);
   const emailRect = requireNodeRect(formSnapshot, 'field-email');
   await runStep(context, 'focus email by snapshot-derived coordinates', [
     'focus',
     String(emailRect.x + emailRect.width / 2),
     String(emailRect.y + emailRect.height / 2),
   ]);
+  await assertWaitSelector(context, 'role="keyboard" visible=true', { debug: true });
   const typedSuffix = await runStep(context, 'append email suffix from coordinate focus', [
     'type',
     '.test',
@@ -276,7 +431,7 @@ async function assertFormInput(context: LiveContext): Promise<void> {
   verifyBehavior(
     context,
     'text-entry-keyboard-lifecycle',
-    'fill showed the keyboard, dismissal changed pixels, and coordinate focus enabled typed text',
+    'fill showed the keyboard, enter hid it and changed pixels, and coordinate focus enabled typed text',
   );
   verifyCommand(context, C.focus, 'snapshot-derived coordinate focus directs subsequent typing');
   verifyCommand(
@@ -289,9 +444,9 @@ async function assertFormInput(context: LiveContext): Promise<void> {
 }
 
 async function assertSnapshotBackendConformanceLive(context: LiveContext): Promise<void> {
-  await runStep(context, 'dismiss keyboard before backend conformance capture', [
+  await runStep(context, 'submit keyboard before backend conformance capture', [
     'keyboard',
-    'dismiss',
+    'enter',
   ]);
   const fixture = loadSnapshotBackendConformanceFixture();
   const createAgentDeviceClient = await loadBuiltAgentDeviceClient();
@@ -339,6 +494,28 @@ async function assertCapture(context: LiveContext): Promise<void> {
   assertJsonContains(screenshot, screenshotPath, 'screenshot response should return artifact path');
   assertPngFile(screenshotPath);
   verifyCommand(context, C.screenshot, 'captured fixture file has a valid PNG signature');
+
+  const recordingPath = path.join(context.artifactDir, 'fixture.mp4');
+  const recording = await runStep(context, 'start screen recording', [
+    'record',
+    'start',
+    recordingPath,
+    '--hide-touches',
+    '--debug',
+  ]);
+  assert.equal(recording.json?.data?.recording, 'started', JSON.stringify(recording.json));
+  assert.equal(recording.json?.data?.recordingBackend, 'simctl recordVideo');
+  assert.equal(recording.json?.data?.activeSessionApp?.bundleId, context.appId);
+  await runStep(context, 'record a visible mutation', ['click', 'label="Form"']);
+  await assertWaitText(context, 'Checkout form');
+  const stopped = await runStep(context, 'stop screen recording', ['record', 'stop']);
+  assert.equal(stopped.json?.data?.recording, 'stopped', JSON.stringify(stopped.json));
+  await assertMp4File(recordingPath);
+  verifyCommand(
+    context,
+    C.record,
+    'active-session capture records a visible mutation into a playable MP4',
+  );
 }
 
 async function assertClose(context: LiveContext): Promise<void> {

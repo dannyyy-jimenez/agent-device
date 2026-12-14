@@ -1,6 +1,7 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { AppError } from '@agent-device/kernel/errors';
+import { readInputFromCli } from '@agent-device/command-surface';
 import { parseArgs } from '../args.ts';
 
 test('parseArgs accepts clipboard subcommands', () => {
@@ -50,6 +51,33 @@ test('parseArgs accepts scroll pixel distance and duration flags', () => {
   assert.deepEqual(parsed.positionals, ['down']);
   assert.equal(parsed.flags.pixels, 240);
   assert.equal(parsed.flags.durationMs, 50);
+});
+
+test('parseArgs accepts the post-gesture stabilization opt-out on the gestures that stabilize', () => {
+  const scroll = parseArgs(['scroll', 'down', '--no-post-gesture-stabilization'], {
+    strictFlags: true,
+  });
+  assert.equal(scroll.flags.postGestureStabilization, false);
+
+  const swipe = parseArgs(['swipe', '0', '0', '10', '10', '--no-post-gesture-stabilization'], {
+    strictFlags: true,
+  });
+  assert.equal(swipe.flags.postGestureStabilization, false);
+
+  const gestureSwipe = parseArgs(['gesture', 'swipe', 'left', '--no-post-gesture-stabilization'], {
+    strictFlags: true,
+  });
+  assert.equal(gestureSwipe.flags.postGestureStabilization, false);
+
+  assert.equal(parseArgs(['scroll', 'down']).flags.postGestureStabilization, undefined);
+  assert.throws(
+    () =>
+      parseArgs(['press', '10', '10', '--no-post-gesture-stabilization'], { strictFlags: true }),
+    (error) =>
+      error instanceof AppError &&
+      error.code === 'INVALID_ARGS' &&
+      /--no-post-gesture-stabilization is not supported for command press/.test(error.message),
+  );
 });
 
 test('parseArgs keeps no-record accepted on recordable commands', () => {
@@ -217,7 +245,10 @@ test('parseArgs rejects removed record --max-size flag with migration guidance',
       parseArgs(['record', 'start', './capture.mp4', '--max-size', '1024'], {
         strictFlags: true,
       }),
-    /Unknown flag: --max-size\. .*record --max-size was removed/,
+    (error: unknown) =>
+      error instanceof AppError &&
+      error.message ===
+        'Unknown flag. screenshot --max-size was removed; use --scale <0.01-1> (or AGENT_DEVICE_SCREENSHOT_SCALE) to downscale proportionally. record --max-size was removed; recordings capture at native resolution.',
   );
 });
 
@@ -227,7 +258,10 @@ test('parseArgs rejects removed screenshot --max-size flag with migration guidan
       parseArgs(['screenshot', 'page.png', '--max-size', '1024'], {
         strictFlags: true,
       }),
-    /Unknown flag: --max-size\. screenshot --max-size was removed; use --scale/,
+    (error: unknown) =>
+      error instanceof AppError &&
+      error.message ===
+        'Unknown flag. screenshot --max-size was removed; use --scale <0.01-1> (or AGENT_DEVICE_SCREENSHOT_SCALE) to downscale proportionally. record --max-size was removed; recordings capture at native resolution.',
   );
 });
 
@@ -256,6 +290,8 @@ test('parseArgs recognizes screenshot flags', () => {
       'page.png',
       '--pixel-density',
       '2',
+      '--screen-mask',
+      'black',
       '--full',
       '-f',
       '--fullscreen',
@@ -263,6 +299,8 @@ test('parseArgs recognizes screenshot flags', () => {
       '0.3',
       '--no-stabilize',
       '--normalize-status-bar',
+      '--capture-backend',
+      'runner',
     ],
     {
       strictFlags: true,
@@ -271,7 +309,9 @@ test('parseArgs recognizes screenshot flags', () => {
   assert.equal(parsed.command, 'screenshot');
   assert.deepEqual(parsed.positionals, ['page.png']);
   assert.equal(parsed.flags.screenshotPixelDensity, 2);
+  assert.equal(parsed.flags.screenshotScreenMask, 'black');
   assert.equal(parsed.flags.screenshotFullscreen, true);
+  assert.equal(parsed.flags.screenshotCaptureBackend, 'runner');
   assert.equal(parsed.flags.screenshotScale, 0.3);
   assert.equal(parsed.flags.screenshotNoStabilize, true);
   assert.equal(parsed.flags.screenshotNormalizeStatusBar, true);
@@ -386,4 +426,131 @@ test('diff snapshot command accepts snapshot flags', () => {
   assert.equal(parsed.flags.snapshotDepth, 4);
   assert.equal(parsed.flags.snapshotScope, 'Counter');
   assert.equal(parsed.flags.snapshotRaw, true);
+});
+
+test('parseArgs reads the tap series flags on gesture tap', () => {
+  const tap = parseArgs(
+    [
+      'gesture',
+      'tap',
+      '80',
+      '300',
+      '200',
+      '450',
+      '--hold-ms',
+      '40',
+      '--count',
+      '3',
+      '--pause-ms',
+      '100',
+    ],
+    { strictFlags: true },
+  );
+  assert.deepEqual(tap.positionals, ['tap', '80', '300', '200', '450']);
+  assert.equal(tap.flags.holdMs, 40);
+  assert.equal(tap.flags.count, 3);
+  assert.equal(tap.flags.pauseMs, 100);
+});
+
+test('parseArgs accepts --hold-ms on gesture pan and tap, and refuses it on other kinds', () => {
+  const pan = parseArgs(['gesture', 'pan', '200', '420', '0', '160', '500', '--hold-ms', '800'], {
+    strictFlags: true,
+  });
+  assert.deepEqual(pan.positionals, ['pan', '200', '420', '0', '160', '500']);
+  assert.equal(pan.flags.holdMs, 800);
+  const tap = parseArgs(['gesture', 'tap', '80', '300', '200', '450', '--hold-ms', '40'], {
+    strictFlags: true,
+  });
+  assert.equal(tap.flags.holdMs, 40);
+});
+
+test('parseArgs reads a gesture pan hold only from a typed --hold-ms, never from config defaults', () => {
+  const configHold = { holdMs: 300 };
+
+  const plain = parseArgs(['gesture', 'pan', '200', '420', '0', '160', '500'], {
+    strictFlags: true,
+    defaultFlags: configHold,
+  });
+  assert.equal(plain.flags.holdMs, undefined);
+  assert.equal(readInputFromCli('gesture', plain.positionals, plain.flags).holdMs, undefined);
+
+  const typed = parseArgs(['gesture', 'pan', '200', '420', '0', '160', '500', '--hold-ms', '800'], {
+    strictFlags: true,
+    defaultFlags: configHold,
+  });
+  assert.equal(typed.flags.holdMs, 800);
+  assert.equal(readInputFromCli('gesture', typed.positionals, typed.flags).holdMs, 800);
+
+  const twoFinger = parseArgs(
+    ['gesture', 'pan', '200', '420', '0', '160', '500', '--pointer-count', '2'],
+    { strictFlags: true, defaultFlags: configHold },
+  );
+  assert.equal(twoFinger.flags.pointerCount, 2);
+  assert.equal(twoFinger.flags.holdMs, undefined);
+  assert.doesNotThrow(() => readInputFromCli('gesture', twoFinger.positionals, twoFinger.flags));
+  assert.equal(
+    readInputFromCli('gesture', twoFinger.positionals, twoFinger.flags).holdMs,
+    undefined,
+  );
+
+  // A config holdMs still applies to the kind it was requested for.
+  const tap = parseArgs(['gesture', 'tap', '80', '300', '200', '450'], {
+    strictFlags: true,
+    defaultFlags: configHold,
+  });
+  assert.equal(tap.flags.holdMs, 300);
+});
+
+test('parseArgs refuses a gesture option the chosen kind never reads', () => {
+  const cases: Array<[string[], string]> = [
+    [['gesture', 'pinch', '1.5', '--count', '2'], 'gesture pinch does not read --count'],
+    [
+      ['gesture', 'fling', 'up', '200', '420', '--hold-ms', '40'],
+      'gesture fling does not read --hold-ms',
+    ],
+    [
+      ['gesture', 'tap', '80', '300', '200', '450', '--pointer-count', '2'],
+      'gesture tap does not read --pointer-count',
+    ],
+    [
+      ['gesture', 'fling', 'up', '200', '420', '--no-post-gesture-stabilization'],
+      'gesture fling does not read --no-post-gesture-stabilization',
+    ],
+  ];
+  for (const [argv, message] of cases) {
+    assert.throws(
+      () => parseArgs(argv, { strictFlags: true }),
+      (error: unknown) =>
+        error instanceof AppError &&
+        error.code === 'INVALID_ARGS' &&
+        error.message.startsWith(message),
+      `expected ${argv.join(' ')} to be refused`,
+    );
+  }
+});
+
+test('parseArgs maps scroll until and max passes', () => {
+  const parsed = parseArgs(['scroll', 'down', '--until', 'id="row-512"', '--max-passes', '90'], {
+    strictFlags: true,
+  });
+  assert.equal(parsed.command, 'scroll');
+  assert.deepEqual(parsed.positionals, ['down']);
+  assert.equal(parsed.flags.until, 'id="row-512"');
+  assert.equal(parsed.flags.maxPasses, 90);
+});
+
+test('screen-mask is accepted for live screenshot diffs and refuses unknown values', () => {
+  const parsed = parseArgs(
+    ['diff', 'screenshot', '--baseline', 'base.png', '--screen-mask', 'black'],
+    { strictFlags: true },
+  );
+  assert.equal(parsed.flags.screenshotScreenMask, 'black');
+  assert.throws(() => parseArgs(['screenshot', '--screen-mask', 'alpha'], { strictFlags: true }));
+});
+
+test('screen-mask is refused for diff snapshot', () => {
+  assert.throws(
+    () => parseArgs(['diff', 'snapshot', '--screen-mask', 'black'], { strictFlags: true }),
+    { code: 'INVALID_ARGS' },
+  );
 });

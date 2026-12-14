@@ -4,9 +4,11 @@ import {
   type DeviceBindingRequest,
   type DeviceRuntimeGateway,
   type RuntimeOwnerRef,
+  type RuntimeOperationKey,
   providerRuntimeOwner,
   runtimeOwnerKey,
   sameRuntimeOwner,
+  PLATFORM_RUNTIME_REASONS,
 } from '@agent-device/contracts/platform-runtime';
 import type {
   PlatformRuntimeHost,
@@ -21,6 +23,7 @@ import {
   createUnavailablePlatformRuntimeFacts,
 } from '@agent-device/contracts/platform-runtime-unavailable';
 import { runStartupRecoveryFence } from '@agent-device/contracts/startup-recovery-fence';
+import type { PlatformModuleRegistry } from '@agent-device/contracts/platform-module';
 import {
   deviceIdentity,
   deviceShape,
@@ -29,25 +32,33 @@ import {
   type DeviceInfo,
   type Platform,
 } from '@agent-device/kernel/device';
-import { AppError } from '@agent-device/kernel/errors';
-import type { ManagedLocalRuntimeOwnerRef } from './platform-runtime-managed-owner.ts';
+import {
+  AppError,
+  normalizeError,
+  DURABLE_RESOURCE_REASONS,
+  RUNTIME_CONTRACT_REASONS,
+  type ReasonTable,
+} from '@agent-device/kernel/errors';
 
 export type PlatformRuntimeProviderRegistration = Readonly<{
   runtime: ProviderDeviceRuntime;
   module: PlatformRuntimeProviderModule;
 }>;
 
+// Why the gateway refuses a request it will not route at all. A refusal the routing decision reaches
+// (an unsupported mode, an owner that is gone) is the runtime contract's own vocabulary: the runtime
+// facts in `@agent-device/contracts/platform-runtime` and the durable outcomes in kernel errors.
+const PLATFORM_RUNTIME_GATEWAY_REASONS = {
+  // The gateway is closed, so the command reached no runtime owner.
+  shutDown: { reason: 'runtime-gateway-shut-down' },
+} as const satisfies ReasonTable<'platform runtime'>;
+
 export function createComposedPlatformRuntimeGateway(options: {
-  modules: ReadonlyMap<Platform, PlatformRuntimeModule>;
+  /** The composed family modules: the one authority on which families this runtime has. */
+  modules: PlatformModuleRegistry<PlatformRuntimeModule>;
   loadHost: () => Promise<PlatformRuntimeHost>;
   providerRuntimes?: readonly ProviderDeviceRuntime[];
   providerModules?: readonly PlatformRuntimeProviderRegistration[];
-  /**
-   * Managed local owners are registered here and nowhere else. The list has no ordinary reader:
-   * `selectOrdinaryProvider`, `inspectFacts` and the ordinary `bind` arm never see it, so exact
-   * selection is the only way to reach one.
-   */
-  managedOwners?: readonly ManagedLocalRuntimeOwnerRef[];
 }): DeviceRuntimeGateway<PlatformRuntimeOperations> {
   const providersByOwner = new Map<string, PlatformRuntimeProviderRegistration>();
   const modulesByRuntime = new Map<ProviderDeviceRuntime, PlatformRuntimeProviderModule>();
@@ -66,18 +77,17 @@ export function createComposedPlatformRuntimeGateway(options: {
     providersByOwner.set(key, registration);
     modulesByRuntime.set(runtime, module);
   }
-  const managedByOwner = new Map<string, ManagedLocalRuntimeOwnerRef>();
-  for (const ref of options.managedOwners ?? []) {
-    const key = runtimeOwnerKey(ref);
-    if (managedByOwner.has(key)) {
-      throw runtimeContractError(`Duplicate platform runtime owner: ${key}`);
-    }
-    managedByOwner.set(key, ref);
-  }
   const localLoads = new Map<Platform, Promise<PlatformRuntimeOwner>>();
   const providerLoads = new Map<PlatformRuntimeProviderModule, Promise<PlatformRuntimeOwner>>();
-  const managedLoads = new Map<string, PlatformRuntimeOwner>();
   const loadedOwners = new Map<string, PlatformRuntimeOwner>();
+  let closing: Promise<void> | undefined;
+  const ensureOpen = () => {
+    if (closing) {
+      throw new AppError('COMMAND_FAILED', 'Platform runtime gateway is shut down', {
+        reason: PLATFORM_RUNTIME_GATEWAY_REASONS.shutDown.reason,
+      });
+    }
+  };
   let hostLoad: Promise<PlatformRuntimeHost> | undefined;
   const loadHost = async () => {
     hostLoad ??= options.loadHost();
@@ -90,8 +100,8 @@ export function createComposedPlatformRuntimeGateway(options: {
   };
   // Which durable resources exist is the host's composition problem; the gateway only owns the
   // once-per-process shape of each phase and keeps the host load lazy.
-  let lifecycleDetach: Promise<void> | undefined;
-  let lifecycleFinalize: Promise<void> | undefined;
+  let lifecycleDetach: Promise<readonly string[]> | undefined;
+  let lifecycleFinalize: Promise<readonly string[]> | undefined;
   const applicationLifecycle = Object.freeze({
     recoverStartupResources: async (input: Readonly<{ stateDir: string }>) => {
       await runStartupRecoveryFence(input.stateDir, async () => {
@@ -102,13 +112,13 @@ export function createComposedPlatformRuntimeGateway(options: {
       lifecycleDetach ??= loadHost().then(
         async (host) => await host.applicationResources.detachForDaemonShutdown(),
       );
-      await lifecycleDetach;
+      return await lifecycleDetach;
     },
     finalizeDaemonShutdown: async () => {
       lifecycleFinalize ??= loadHost().then(
         async (host) => await host.applicationResources.finalizeDaemonShutdown(),
       );
-      await lifecycleFinalize;
+      return await lifecycleFinalize;
     },
   });
   const registerOwner = (owner: PlatformRuntimeOwner) => {
@@ -121,15 +131,13 @@ export function createComposedPlatformRuntimeGateway(options: {
     return owner;
   };
   const loadLocal = async (family: Platform) => {
+    ensureOpen();
     const existing = localLoads.get(family);
     if (existing) return await existing;
+    // The module registry is the one authority on which families this runtime has (ADR 0034): an
+    // absent optional family raises the typed plugin-not-installed outcome here, before any host
+    // load, and a composition cannot be built without a required family at all.
     const module = options.modules.get(family);
-    if (!module) throw runtimeContractError(`Missing platform runtime module for ${family}`);
-    if (module.family !== family) {
-      throw runtimeContractError(
-        `Platform runtime module registered for ${family} declares ${module.family}`,
-      );
-    }
     const pending = loadHost().then(async (host) => {
       const owner = await module.loadRuntime(host);
       if (owner.owner.kind !== 'local-family' || owner.owner.family !== family) {
@@ -148,6 +156,7 @@ export function createComposedPlatformRuntimeGateway(options: {
     }
   };
   const loadProvider = async (module: PlatformRuntimeProviderModule) => {
+    ensureOpen();
     const existing = providerLoads.get(module);
     if (existing) return await existing;
     const pending = loadHost().then(async (host) => {
@@ -167,63 +176,84 @@ export function createComposedPlatformRuntimeGateway(options: {
       throw error;
     }
   };
-  // The wrapper module is loaded dynamically so an ordinary bind, which never reaches this arm,
-  // does not pay for it: `src/platform-runtime.ts`'s eager closure is a no-growth hub, and a
-  // static import here would be a permanent edge every command pays at startup.
-  const loadManaged = async (ref: ManagedLocalRuntimeOwnerRef) => {
-    const key = runtimeOwnerKey(ref);
-    const registered = managedByOwner.get(key);
-    if (!registered) throw ownerUnavailable(ref);
-    const existing = managedLoads.get(key);
-    if (existing) return existing;
-    const { createManagedLocalRuntimeOwner } = await import('./platform-runtime-managed-owner.ts');
-    const owner = registerOwner(createManagedLocalRuntimeOwner({ owner: registered, loadLocal }));
-    managedLoads.set(key, owner);
-    return owner;
-  };
 
   return Object.freeze({
     applicationLifecycle,
-    inspectFacts: async (device) => {
+    inspectFacts: async (device, requested) => {
+      ensureOpen();
       const provider = selectOrdinaryProvider(options.providerRuntimes, device);
+      let owner: PlatformRuntimeOwner;
       if (provider) {
         const module = modulesByRuntime.get(provider);
         if (!module) return unavailableProviderFacts(provider, device);
-        const owner = await loadProvider(module);
-        return await inspectAndValidate(owner, device);
+        owner = await loadProvider(module);
+      } else {
+        owner = await loadLocal(device.platform);
       }
-      return await inspectAndValidate(await loadLocal(device.platform), device);
+      ensureOpen();
+      return await inspectAndValidate(owner, device, requested);
     },
     bind: async (request) => {
+      ensureOpen();
+      let owner: PlatformRuntimeOwner;
       if (request.intent.kind === 'exact-owner') {
-        const selected = await selectExactOwner(
+        owner = await selectExactOwner(
           request.intent.owner,
           providersByOwner,
           loadProvider,
           loadLocal,
-          loadManaged,
         );
-        return await bindAndValidate(selected, request);
-      }
-      const provider = selectOrdinaryProvider(options.providerRuntimes, request.device);
-      if (provider) {
-        const module = modulesByRuntime.get(provider);
-        if (!module) {
-          return unavailableProviderBinding(provider, request.device);
+      } else {
+        const provider = selectOrdinaryProvider(options.providerRuntimes, request.device);
+        if (provider) {
+          const module = modulesByRuntime.get(provider);
+          if (!module) return unavailableProviderBinding(provider, request.device);
+          owner = await loadProvider(module);
+        } else {
+          owner = await loadLocal(request.device.platform);
         }
-        return await bindAndValidate(await loadProvider(module), request);
       }
-      return await bindAndValidate(await loadLocal(request.device.platform), request);
+      ensureOpen();
+      return await bindAndValidate(owner, request);
     },
-    shutdown: async () => {
-      await Promise.allSettled(
-        [...loadedOwners.values()].map(async (owner) => await owner.shutdown()),
-      );
-      loadedOwners.clear();
-      localLoads.clear();
-      providerLoads.clear();
-      managedLoads.clear();
-    },
+    shutdown: () =>
+      (closing ??= Promise.resolve().then(async () => {
+        const outcomes = await Promise.all(
+          [...localLoads.values(), ...providerLoads.values()].map((load) =>
+            load.then(
+              async (owner) => {
+                try {
+                  await owner.shutdown();
+                } catch (error) {
+                  try {
+                    const { emitDiagnostic } = await import('@agent-device/host-kit/diagnostics');
+                    emitDiagnostic({
+                      level: 'error',
+                      phase: 'platform_runtime_owner_shutdown_failed',
+                      data: { owner: owner.owner, error: normalizeError(error) },
+                    });
+                  } catch {
+                    // ADR 0010: diagnostics must not replace the owner shutdown failure.
+                  }
+                  return { owner: owner.owner, error };
+                }
+              },
+              // Load errors belong to the load caller; this phase reports owner shutdown failures.
+              () => undefined,
+            ),
+          ),
+        );
+        loadedOwners.clear();
+        localLoads.clear();
+        providerLoads.clear();
+        const [first, ...rest] = outcomes.filter((outcome) => outcome !== undefined);
+        if (first) {
+          // ADR 0027 keeps the successful gateway's eager closure flat.
+          const { createPlatformRuntimeShutdownError } =
+            await import('./platform-runtime-shutdown-error.ts');
+          throw createPlatformRuntimeShutdownError([first, ...rest]);
+        }
+      })),
   });
 }
 
@@ -238,8 +268,12 @@ function selectOrdinaryProvider(
   return matching[0];
 }
 
-async function inspectAndValidate(owner: PlatformRuntimeOwner, device: DeviceInfo) {
-  const facts = await owner.inspectFacts(device);
+async function inspectAndValidate(
+  owner: PlatformRuntimeOwner,
+  device: DeviceInfo,
+  requested?: readonly RuntimeOperationKey<PlatformRuntimeOperations>[],
+) {
+  const facts = await owner.inspectFacts(device, requested);
   if (!factsMatchDeviceOwner(device, owner.owner, facts)) {
     throw runtimeContractError('Platform runtime facts do not match the selected device and owner');
   }
@@ -308,12 +342,6 @@ function providerModeMatchesOwner(
   switch (owner.kind) {
     case 'local-family':
       return mode === 'local' || mode === 'transport-composed';
-    case 'managed-local':
-      // A managed owner delegates to the device's local family owner (`selectExactOwner`'s
-      // `managed-local` arm loads it through the same `loadLocal`), so it inherits that owner's
-      // provider modes verbatim, transport-composed included. This arm is unreachable until a
-      // managed owner is registered; U3 pins it with a binding regression test.
-      return mode === 'local' || mode === 'transport-composed';
     case 'provider-runtime':
       return mode === 'provider-runtime';
   }
@@ -324,7 +352,6 @@ async function selectExactOwner(
   providersByOwner: ReadonlyMap<string, PlatformRuntimeProviderRegistration>,
   loadProvider: (module: PlatformRuntimeProviderModule) => Promise<PlatformRuntimeOwner>,
   loadLocal: (family: Platform) => Promise<PlatformRuntimeOwner>,
-  loadManaged: (ref: ManagedLocalRuntimeOwnerRef) => Promise<PlatformRuntimeOwner>,
 ): Promise<PlatformRuntimeOwner> {
   switch (ref.kind) {
     case 'local-family': {
@@ -332,8 +359,6 @@ async function selectExactOwner(
       if (sameRuntimeOwner(owner.owner, ref)) return owner;
       throw ownerUnavailable(ref);
     }
-    case 'managed-local':
-      return await loadManaged(ref);
     case 'provider-runtime': {
       const registration = providersByOwner.get(runtimeOwnerKey(ref));
       if (registration) return await loadProvider(registration.module);
@@ -345,7 +370,7 @@ async function selectExactOwner(
 /** Missing provider modules must fail closed per operation, never via a shared lifecycle bucket. */
 const UNSUPPORTED_PROVIDER_MODE = Object.freeze({
   available: false,
-  reason: 'unsupported-provider-mode',
+  reason: PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
 } as const);
 
 function unavailableProviderBinding(
@@ -370,14 +395,14 @@ function unavailableProviderFacts(runtime: ProviderDeviceRuntime, device: Device
 
 function ownerUnavailable(owner: RuntimeOwnerRef): AppError {
   return new AppError('UNSUPPORTED_OPERATION', 'The exact platform runtime owner is unavailable.', {
-    reason: 'owner-unavailable',
+    reason: DURABLE_RESOURCE_REASONS.ownerUnavailable.reason,
     owner: runtimeOwnerKey(owner),
   });
 }
 
 function runtimeContractError(message: string, cleanupError?: string): AppError {
   return new AppError('COMMAND_FAILED', message, {
-    reason: 'runtime-contract-invalid',
+    reason: RUNTIME_CONTRACT_REASONS.invalid.reason,
     ...(cleanupError ? { cleanupError } : {}),
   });
 }

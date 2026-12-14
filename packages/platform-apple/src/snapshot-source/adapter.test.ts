@@ -1,34 +1,30 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import os from 'node:os';
+import { rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import {
   createIosSnapshotRequest,
   deriveIosCaptureHint,
 } from '@agent-device/capture-kit/ios-snapshot-planning';
-import { createSnapshotSourceHost } from './host.ts';
 import { createSimulatorSnapshotSource } from './adapter.ts';
+import { createLocalAppleToolProvider, withAppleToolProvider } from '../core/tool-provider.ts';
+import { readSnapshotTargetProcessStartTime } from '../snapshot-process.ts';
 import { DEPTH_HINT_PROBE_BACK_AFTER_USES } from './depth-hints.ts';
-import {
-  encodeSnapshotBridgeFrame,
-  SNAPSHOT_SOURCE_PROTOCOL_VERSION,
-  SNAPSHOT_SOURCE_VERSION,
-} from './protocol.ts';
-import type { SnapshotSourceHost, SnapshotSourceProcess, SnapshotSourceSocket } from './types.ts';
+import { SNAPSHOT_BRIDGE_SOURCE_FILENAMES } from './cache-identity.ts';
+import { ADAPTER_KEYBOARD_CASES } from './adapter-keyboard.fixtures.ts';
+import type { SnapshotSourceOutcome } from '@agent-device/capture-kit/snapshot-source-channel';
+import { createAdapterHost, targetForTest, type AdapterFixture } from './adapter.fixtures.ts';
+import { mkdtempForTest } from '../__tests__/tmp-dir.ts';
 
 test('the Simulator AX source returns raw acquisition facts and discloses unsupported facets', async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'agent-device-snapshot-adapter-'));
+  const root = await mkdtempForTest('agent-device-snapshot-adapter-');
   const sourceRoot = path.join(root, 'source');
   const cacheRoot = path.join(root, 'cache');
   await (await import('@agent-device/host-kit/host-file')).ensureHostDirectory(sourceRoot);
-  await writeFile(path.join(sourceRoot, 'SnapshotBridge.m'), 'native source');
-  await writeFile(path.join(sourceRoot, 'SnapshotBridgeRuntime.m'), 'native runtime');
-  await writeFile(path.join(sourceRoot, 'SnapshotBridgeRuntime.h'), 'native header');
-  await writeFile(path.join(sourceRoot, 'SnapshotBridgeCapture.h'), 'native header');
-  await writeFile(path.join(sourceRoot, 'SnapshotBridgeCapture.m'), 'native header');
+  for (const name of SNAPSHOT_BRIDGE_SOURCE_FILENAMES) {
+    await writeFile(path.join(sourceRoot, name), 'native source');
+  }
   const fixture = createAdapterHost();
   const source = createSimulatorSnapshotSource({
     host: fixture.host,
@@ -42,11 +38,20 @@ test('the Simulator AX source returns raw acquisition facts and discloses unsupp
 
   try {
     const result = await source.acquire({
-      target: { ...sourceTarget, targetId: 'target-1' },
+      target: {
+        ...targetForTest('/tmp/scoped-set'),
+        generation: 'generation-1',
+        targetId: 'target-1',
+      },
       hint,
     });
+    assert.deepEqual(
+      fixture.startedTargets.map((started) => started.simulatorSetPath),
+      ['/tmp/scoped-set'],
+    );
     assert.equal(fixture.builds, 1);
-    assert.equal(fixture.runs, 6);
+    // One `xcodebuild` probe, one `sw_vers` probe, and one clang build.
+    assert.equal(fixture.runs, 3);
     assert.equal(result.stage, 'acquired');
     assert.equal(result.acquisition.producer, 'simulator-ax-bridge');
     assert.equal(result.acquisition.intent, 'full');
@@ -60,9 +65,27 @@ test('the Simulator AX source returns raw acquisition facts and discloses unsupp
       targetId: 'target-1',
       generation: 'generation-1',
     });
+    // With the viewport reported the reader owns `hittable` and stamps it on every node, so hittability
+    // is not disclosed as unavailable; only the interactive-query facet it cannot honour is.
     assert.deepEqual(result.acquisition.residue, [
+      { kind: 'unavailable-fact', fact: 'interactive-query' },
+    ]);
+    assert.equal(result.acquisition.nodes[0]?.hittable, false, 'the stamped root is not hittable');
+
+    // The complement (#2199: the residue owner is the fact owner): strip the viewport and the reader
+    // publishes no `hittable` claim and discloses hittability as unavailable again.
+    fixture.omitViewport = true;
+    const viewportless = await source.acquire({
+      target: { ...sourceTarget, targetId: 'target-1' },
+      hint,
+    });
+    fixture.omitViewport = false;
+    assert.equal(viewportless.stage, 'acquired');
+    assert.equal(viewportless.acquisition.nodes[0]?.hittable, undefined);
+    assert.deepEqual(viewportless.acquisition.residue, [
       { kind: 'unavailable-fact', fact: 'hittability' },
       { kind: 'unavailable-fact', fact: 'interactive-query' },
+      { kind: 'missing-viewport', reason: 'not-provided' },
     ]);
 
     const regularDepthOne = await source.acquire({
@@ -78,11 +101,7 @@ test('the Simulator AX source returns raw acquisition facts and discloses unsupp
     });
     assert.equal(rawDepthOne.stage, 'acquired');
     assert.equal(fixture.requestedDepths.at(-1), 1);
-    assert.ok(
-      rawDepthOne.acquisition.residue.some(
-        (item) => item.kind === 'truncated' && item.dimension === 'depth',
-      ),
-    );
+    assert.ok(rawDepthOne.acquisition.residue.some((item) => item.kind === 'truncated'));
 
     fixture.responsePid = 999;
     const outcome = await source.acquire({
@@ -91,36 +110,199 @@ test('the Simulator AX source returns raw acquisition facts and discloses unsupp
     });
     assert.equal(outcome.stage, 'failed');
     if (outcome.stage === 'failed') assert.equal(outcome.failure.kind, 'stale-target');
-    assert.equal(fixture.runs, 6);
+    assert.equal(fixture.runs, 3);
   } finally {
     await source.close();
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test('preparation consumes the same acquisition deadline as bridge I/O', async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'agent-device-snapshot-adapter-deadline-'));
+test('the Simulator AX source refuses a tree that ends at content another process owns', async () => {
+  const root = await mkdtempForTest('agent-device-snapshot-adapter-remote-');
+  const sourceRoot = path.join(root, 'source');
+  await (await import('@agent-device/host-kit/host-file')).ensureHostDirectory(sourceRoot);
+  for (const name of SNAPSHOT_BRIDGE_SOURCE_FILENAMES) {
+    await writeFile(path.join(sourceRoot, name), 'native source');
+  }
+  const fixture = createAdapterHost();
+  fixture.remoteContent = true;
+  const source = createSimulatorSnapshotSource({
+    host: fixture.host,
+    sourceRoot,
+    cacheRoot: path.join(root, 'cache'),
+  });
+  const target = { ...targetForTest(), generation: 'generation-1', targetId: 'target-1' };
+
+  try {
+    for (const request of [
+      createIosSnapshotRequest(),
+      createIosSnapshotRequest({ acquisitionIntent: 'surface-observation' }),
+    ]) {
+      const outcome = await source.acquire({ target, hint: deriveIosCaptureHint(request) });
+      assert.equal(outcome.stage, 'failed');
+      if (outcome.stage === 'failed') {
+        assert.equal(outcome.failure.kind, 'unsupported');
+        assert.equal(outcome.failure.code, 'remote-content-boundary');
+        assert.equal(outcome.failure.details?.remoteElements, 1);
+      }
+    }
+    // A refused tree teaches no depth hint: nothing about it validated.
+    assert.deepEqual(fixture.diagnostics, []);
+
+    fixture.remoteContent = false;
+    const recovered = await source.acquire({
+      target,
+      hint: deriveIosCaptureHint(createIosSnapshotRequest()),
+    });
+    assert.equal(recovered.stage, 'acquired');
+  } finally {
+    await source.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// #2751: the check rides on the bridge request, so an acquisition spawns no surface probe. For a
+// target whose start time the guest has not reported, it still spawns the two `ps` identity reads
+// around the request, which guard pid reuse.
+test('the Simulator AX source asks the guest for running surface hosts only when told to', async () => {
+  const root = await mkdtempForTest('agent-device-snapshot-adapter-surface-');
+  const sourceRoot = path.join(root, 'source');
+  await (await import('@agent-device/host-kit/host-file')).ensureHostDirectory(sourceRoot);
+  for (const name of SNAPSHOT_BRIDGE_SOURCE_FILENAMES) {
+    await writeFile(path.join(sourceRoot, name), 'native source');
+  }
+  const fixture = createAdapterHost();
+  fixture.runningSurfaceHost = true;
+  const source = createSimulatorSnapshotSource({
+    // The production identity read, so its host processes reach the tool provider below.
+    host: { ...fixture.host, readTargetProcessStartTime: readSnapshotTargetProcessStartTime },
+    sourceRoot,
+    cacheRoot: path.join(root, 'cache'),
+  });
+  const target = { ...targetForTest(), generation: 'generation-1', targetId: 'target-1' };
+  const hint = deriveIosCaptureHint(createIosSnapshotRequest());
+  const surfaceHostExecutables = ['SafariViewService.app/SafariViewService'];
+  const runCommand = vi.fn(async () => ({ stdout: 'target-start', stderr: '', exitCode: 0 }));
+
+  try {
+    const identityRead = ['ps', ['-p', String(target.pid), '-o', 'lstart='], expect.anything()];
+    const [unchecked, refused] = await withAppleToolProvider(
+      createLocalAppleToolProvider({ runCommand }),
+      async () => {
+        const acquired = await source.acquire({ target, hint });
+        // One read before the request and one after the tree, and no other host process.
+        expect(runCommand.mock.calls).toEqual([identityRead, identityRead]);
+        runCommand.mockClear();
+        const refusal = await source.acquire({ target, hint, surfaceHostExecutables });
+        // A refusal returns no tree, so the read after it never runs.
+        expect(runCommand.mock.calls).toEqual([identityRead]);
+        return [acquired, refusal];
+      },
+    );
+
+    assert.equal(unchecked.stage, 'acquired');
+    assert.equal(refused.stage, 'failed');
+    if (refused.stage === 'failed') {
+      assert.equal(refused.failure.kind, 'unsupported');
+      assert.equal(refused.failure.code, 'system-surface-host-present');
+      assert.equal(refused.failure.details?.surfaceHostExecutable, surfaceHostExecutables[0]);
+    }
+    assert.deepEqual(fixture.surfaceHostChecks, [
+      undefined,
+      { executables: surfaceHostExecutables, simulatorUdid: target.simulator.udid },
+    ]);
+  } finally {
+    await source.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('concurrent source close callers await the same detached preparation cleanup', async () => {
+  const root = await mkdtempForTest('agent-device-snapshot-adapter-close-');
+  const sourceRoot = path.join(root, 'source');
+  await (await import('@agent-device/host-kit/host-file')).ensureHostDirectory(sourceRoot);
+  for (const file of SNAPSHOT_BRIDGE_SOURCE_FILENAMES)
+    await writeFile(path.join(sourceRoot, file), 'fixture source');
+  let entered!: () => void;
+  const enteredPromise = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let release!: () => void;
+  const releasePromise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const fixture = createAdapterHost();
+  const source = createSimulatorSnapshotSource({
+    sourceRoot,
+    cacheRoot: path.join(root, 'cache'),
+    host: {
+      ...fixture.host,
+      run: async (command, args, options) => {
+        if (command === 'xcrun' && args.includes('clang')) {
+          entered();
+          await releasePromise;
+        }
+        return await fixture.host.run(command, args, options);
+      },
+    },
+  });
+  const acquiring = source.acquire({
+    target: { ...targetForTest(), generation: 'generation-1' },
+    hint: deriveIosCaptureHint(createIosSnapshotRequest()),
+  });
+  await enteredPromise;
+  const first = source.close();
+  let secondFinished = false;
+  const second = source.close().then(() => {
+    secondFinished = true;
+  });
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(secondFinished, false, 'close resolved before the owned build settled');
+  } finally {
+    release();
+    await Promise.all([first, second, acquiring]);
+    await rm(root, { recursive: true, force: true });
+  }
+  assert.equal(secondFinished, true);
+  assert.equal(fixture.startedTargets.length, 0);
+});
+
+test('a capture reports a cold preparation instead of spending its deadline on it', async () => {
+  const root = await mkdtempForTest('agent-device-snapshot-adapter-preparing-');
   const sourceRoot = path.join(root, 'source');
   const cacheRoot = path.join(root, 'cache');
   await (await import('@agent-device/host-kit/host-file')).ensureHostDirectory(sourceRoot);
-  await writeFile(path.join(sourceRoot, 'SnapshotBridge.m'), 'native source');
-  await writeFile(path.join(sourceRoot, 'SnapshotBridgeRuntime.m'), 'native runtime');
-  await writeFile(path.join(sourceRoot, 'SnapshotBridgeRuntime.h'), 'native header');
-  await writeFile(path.join(sourceRoot, 'SnapshotBridgeCapture.h'), 'native header');
-  await writeFile(path.join(sourceRoot, 'SnapshotBridgeCapture.m'), 'native header');
-  const fixture = createAdapterHost(150);
+  for (const name of SNAPSHOT_BRIDGE_SOURCE_FILENAMES) {
+    await writeFile(path.join(sourceRoot, name), 'native source');
+  }
+  const fixture = createAdapterHost(300);
   const source = createSimulatorSnapshotSource({ host: fixture.host, sourceRoot, cacheRoot });
-  const request = createIosSnapshotRequest();
-  const hint = deriveIosCaptureHint(request);
+  const hint = deriveIosCaptureHint(createIosSnapshotRequest());
+  const target = { ...targetForTest(), generation: 'generation-1' };
 
   try {
-    const outcome = await source.acquire({
-      target: { ...targetForTest(), generation: 'generation-1' },
+    const startedAt = performance.now();
+    let outcome: SnapshotSourceOutcome = await source.acquire({
+      target,
       hint,
       limits: { maxDurationMs: 100 },
     });
+    const waitedMs = performance.now() - startedAt;
     assert.equal(outcome.stage, 'failed');
-    if (outcome.stage === 'failed') assert.equal(outcome.failure.kind, 'timeout');
+    if (outcome.stage === 'failed') {
+      assert.equal(outcome.failure.kind, 'preparing');
+      assert.equal(outcome.failure.code, 'bridge-preparation-pending');
+    }
+    // The capture ends on its own budget while the attempt it started keeps compiling detached;
+    // waiting for that build is what let a cold host cancel captures that had a working runner.
+    assert.ok(waitedMs < 300, `capture waited ${waitedMs}ms for a 300ms build`);
+
+    for (let attempt = 0; attempt < 20 && outcome.stage !== 'acquired'; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      outcome = await source.acquire({ target, hint });
+    }
+    assert.equal(outcome.stage, 'acquired');
     assert.equal(fixture.builds, 1);
   } finally {
     await source.close();
@@ -128,17 +310,89 @@ test('preparation consumes the same acquisition deadline as bridge I/O', async (
   }
 });
 
-test('the Simulator AX source learns a hint only from a validated acquisition', async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'agent-device-snapshot-adapter-hints-'));
+test('binary preparation and helper connection share the source readiness allowance', async () => {
+  const root = await mkdtempForTest('agent-device-snapshot-adapter-readiness-');
   const sourceRoot = path.join(root, 'source');
   await (await import('@agent-device/host-kit/host-file')).ensureHostDirectory(sourceRoot);
-  for (const name of [
-    'SnapshotBridge.m',
-    'SnapshotBridgeRuntime.m',
-    'SnapshotBridgeRuntime.h',
-    'SnapshotBridgeCapture.h',
-    'SnapshotBridgeCapture.m',
-  ]) {
+  for (const name of SNAPSHOT_BRIDGE_SOURCE_FILENAMES) {
+    await writeFile(path.join(sourceRoot, name), 'native source');
+  }
+  const fixture = createAdapterHost(1500);
+  let buildEntered!: () => void;
+  const building = new Promise<void>((resolve) => {
+    buildEntered = resolve;
+  });
+  let connectEntered!: () => void;
+  const connecting = new Promise<void>((resolve) => {
+    connectEntered = resolve;
+  });
+  let connections = 0;
+  const source = createSimulatorSnapshotSource({
+    sourceRoot,
+    cacheRoot: path.join(root, 'cache'),
+    host: {
+      ...fixture.host,
+      run: async (command, args, options) => {
+        const work = fixture.host.run(command, args, options);
+        if (command === 'xcrun' && args.includes('clang')) buildEntered();
+        return await work;
+      },
+      connect: async (...args) => {
+        connections += 1;
+        const delay = new Promise((resolve) => setTimeout(resolve, 1000));
+        connectEntered();
+        await delay;
+        return await fixture.host.connect(...args);
+      },
+    },
+  });
+  const request = {
+    target: { ...targetForTest(), generation: 'generation-1' },
+    hint: deriveIosCaptureHint(createIosSnapshotRequest()),
+  };
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  try {
+    const startedAt = Date.now();
+    let finished = false;
+    const acquiring = source.acquire(request).then((outcome) => {
+      finished = true;
+      return outcome;
+    });
+    await building;
+    await vi.advanceTimersByTimeAsync(1500);
+    await connecting;
+    await vi.advanceTimersByTimeAsync(499);
+    assert.equal(finished, false);
+    await vi.advanceTimersByTimeAsync(1);
+    assert.equal(finished, true, 'helper startup received a second readiness allowance');
+    const pending = await acquiring;
+    assert.equal(pending.stage, 'failed');
+    assert.equal(pending.failure.kind, 'preparing');
+    assert.equal(pending.failure.code, 'bridge-readiness-pending');
+    assert.equal(Date.now() - startedAt, 2000);
+    assert.equal(fixture.requestedDepths.length, 0, 'pending startup dispatched no capture');
+
+    await vi.advanceTimersByTimeAsync(500);
+    assert.equal((await source.acquire(request)).stage, 'acquired');
+    assert.equal((await source.acquire(request)).stage, 'acquired');
+    assert.equal(fixture.builds, 1);
+    assert.equal(fixture.startedTargets.length, 1);
+    assert.equal(connections, 1);
+    assert.equal(fixture.requestedDepths.length, 2);
+  } finally {
+    const closing = source.close();
+    await vi.advanceTimersByTimeAsync(1000);
+    await closing;
+    vi.useRealTimers();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('the Simulator AX source learns a hint only from a validated acquisition', async () => {
+  const root = await mkdtempForTest('agent-device-snapshot-adapter-hints-');
+  const sourceRoot = path.join(root, 'source');
+  await (await import('@agent-device/host-kit/host-file')).ensureHostDirectory(sourceRoot);
+  for (const name of SNAPSHOT_BRIDGE_SOURCE_FILENAMES) {
     await writeFile(path.join(sourceRoot, name), 'native source');
   }
   const fixture = createAdapterHost();
@@ -184,6 +438,46 @@ test('the Simulator AX source learns a hint only from a validated acquisition', 
         ['malformed-tree', 'recovery-invalid'],
       );
     }
+  } finally {
+    await source.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('the Simulator AX source forgets a hint once a default-depth probe-back is accepted', async () => {
+  const root = await mkdtempForTest('agent-device-snapshot-adapter-forget-');
+  const sourceRoot = path.join(root, 'source');
+  await (await import('@agent-device/host-kit/host-file')).ensureHostDirectory(sourceRoot);
+  for (const name of SNAPSHOT_BRIDGE_SOURCE_FILENAMES) {
+    await writeFile(path.join(sourceRoot, name), 'native source');
+  }
+  const fixture = createAdapterHost();
+  // Default limits: the traversal bound is deeper than one native request.
+  const source = createSimulatorSnapshotSource({
+    host: fixture.host,
+    sourceRoot,
+    cacheRoot: path.join(root, 'cache'),
+  });
+  const hint = deriveIosCaptureHint(createIosSnapshotRequest());
+  const target = { ...targetForTest(), targetId: 'target-1', generation: 'generation-1' };
+
+  try {
+    fixture.rejectLevelsAbove = 32;
+    assert.equal((await source.acquire({ target, hint })).stage, 'acquired');
+    fixture.rejectLevelsAbove = undefined;
+    for (let use = 0; use <= DEPTH_HINT_PROBE_BACK_AFTER_USES; use++) {
+      assert.equal((await source.acquire({ target, hint })).stage, 'acquired');
+    }
+    assert.equal((await source.acquire({ target, hint })).stage, 'acquired');
+    assert.deepEqual(
+      fixture.diagnostics
+        .slice(-2)
+        .map((event) => [event.requestedLevels, event.hint, event.learning]),
+      [
+        [129, 'probe-back', 'forgotten'],
+        [129, 'no-hint', 'ignored'],
+      ],
+    );
   } finally {
     await source.close();
     await rm(root, { recursive: true, force: true });
@@ -330,16 +624,10 @@ function expectedHint(hints: Readonly<Record<string, number | null>> | undefined
 }
 
 test('the Simulator AX source follows the shared hint contract', async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'agent-device-snapshot-adapter-contract-'));
+  const root = await mkdtempForTest('agent-device-snapshot-adapter-contract-');
   const sourceRoot = path.join(root, 'source');
   await (await import('@agent-device/host-kit/host-file')).ensureHostDirectory(sourceRoot);
-  for (const name of [
-    'SnapshotBridge.m',
-    'SnapshotBridgeRuntime.m',
-    'SnapshotBridgeRuntime.h',
-    'SnapshotBridgeCapture.h',
-    'SnapshotBridgeCapture.m',
-  ]) {
+  for (const name of SNAPSHOT_BRIDGE_SOURCE_FILENAMES) {
     await writeFile(path.join(sourceRoot, name), 'native source');
   }
   assert.equal(recoveryFixture.version, 1);
@@ -360,203 +648,98 @@ test('the Simulator AX source follows the shared hint contract', async () => {
   }
 });
 
-type AdapterFixture = {
-  host: SnapshotSourceHost;
-  builds: number;
-  runs: number;
-  responsePid: number;
-  requestedDepths: number[];
-  requestedHints: (number | undefined)[];
-  /** Native levels above which the fake guest reports a rejection-then-recovery. */
-  rejectLevelsAbove: number | undefined;
-  /** Whether the fake guest reports a depth- or node-bounded tree. */
-  truncated: boolean;
-  /** Whether the fake guest answers with sound counters but an unusable tree. */
-  malformedTree: boolean;
-  omitRecovery: boolean;
-  diagnostics: Record<string, unknown>[];
-};
+test('the Simulator AX source refuses a window whose coordinate space it cannot resolve', async () => {
+  const root = await mkdtempForTest('agent-device-snapshot-adapter-');
+  const sourceRoot = path.join(root, 'source');
+  await (await import('@agent-device/host-kit/host-file')).ensureHostDirectory(sourceRoot);
+  for (const name of SNAPSHOT_BRIDGE_SOURCE_FILENAMES) {
+    await writeFile(path.join(sourceRoot, name), 'native source');
+  }
+  const fixture = createAdapterHost();
+  fixture.turnedWindow = true;
+  const source = createSimulatorSnapshotSource({
+    host: fixture.host,
+    sourceRoot,
+    cacheRoot: path.join(root, 'cache'),
+  });
+  const target = { ...targetForTest(), generation: 'generation-1', targetId: 'target-1' };
 
-function targetForTest() {
-  return {
-    udid: 'simulator-1',
-    runtime: 'iOS 26.2',
-    pid: 321,
-  };
-}
-
-function createAdapterHost(buildDelayMs = 0): AdapterFixture {
-  const realHost = createSnapshotSourceHost();
-  const fixture: AdapterFixture = {
-    host: undefined as never,
-    builds: 0,
-    runs: 0,
-    responsePid: 321,
-    requestedDepths: [],
-    requestedHints: [],
-    rejectLevelsAbove: undefined,
-    truncated: false,
-    malformedTree: false,
-    omitRecovery: false,
-    diagnostics: [],
-  };
-  const host: SnapshotSourceHost = {
-    ...realHost,
-    emitDiagnostic: (event) => {
-      if (event.phase === 'ios_snapshot_source_recovery')
-        fixture.diagnostics.push(event.data ?? {});
-    },
-    run: async (command, args) => {
-      fixture.runs += 1;
-      if (command === 'xcrun' && args.includes('clang')) {
-        fixture.builds += 1;
-        if (buildDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, buildDelayMs));
-        await writeFile(args.at(-1)!, 'bridge-binary');
-        return { stdout: '', stderr: '', exitCode: 0 };
-      }
-      return {
-        stdout:
-          command === 'xcodebuild'
-            ? 'Xcode 16.4\nBuild version 16F6'
-            : command === 'sw_vers'
-              ? '15.6'
-              : command === 'uname'
-                ? 'arm64'
-                : '26.2',
-        stderr: '',
-        exitCode: 0,
-      };
-    },
-    start: () => new AdapterProcess(),
-    connect: async () => new AdapterSocket(fixture),
-    readTargetProcessStartTime: async () => 'target-start',
-  };
-  fixture.host = host;
-  return fixture;
-}
-
-class AdapterProcess implements SnapshotSourceProcess {
-  readonly pid = 801;
-  readonly wait: Promise<{ stdout: string; stderr: string; exitCode: number }>;
-  private resolveWait!: (result: { stdout: string; stderr: string; exitCode: number }) => void;
-  private alive = true;
-
-  constructor() {
-    this.wait = new Promise((resolve) => {
-      this.resolveWait = resolve;
+  try {
+    const outcome = await source.acquire({
+      target,
+      hint: deriveIosCaptureHint(createIosSnapshotRequest()),
     });
-  }
-
-  isAlive(): boolean {
-    return this.alive;
-  }
-
-  signal(): void {
-    this.alive = false;
-    this.resolveWait({ stdout: '', stderr: '', exitCode: 0 });
-  }
-
-  readLog(): string {
-    return '';
-  }
-}
-
-class AdapterSocket extends EventEmitter implements SnapshotSourceSocket {
-  destroyed = false;
-  private readonly fixture: AdapterFixture;
-
-  constructor(fixture: AdapterFixture) {
-    super();
-    this.fixture = fixture;
-  }
-
-  write(frame: Buffer): boolean {
-    const bodyLength = frame.readUInt32BE(0);
-    const request = JSON.parse(frame.subarray(4, bodyLength + 4).toString('utf8')) as {
-      requestId: string;
-      pid: number;
-      generation: string;
-      maxDepth: number;
-      nativeLevelsHint?: number;
-    };
-    this.fixture.requestedDepths.push(request.maxDepth);
-    this.fixture.requestedHints.push(request.nativeLevelsHint);
-    // The guest's own recovery: halve a rejected depth at most twice, like SnapshotBridgeCapture.
-    const requestedLevels = request.nativeLevelsHint ?? request.maxDepth + 1;
-    const rejectAbove = this.fixture.rejectLevelsAbove;
-    let acceptedLevels = requestedLevels;
-    let rejected = 0;
-    while (rejectAbove !== undefined && acceptedLevels > rejectAbove && rejected < 3) {
-      rejected += 1;
-      acceptedLevels = Math.max(1, Math.floor(acceptedLevels / 2));
+    assert.equal(outcome.stage, 'failed');
+    if (outcome.stage === 'failed') {
+      assert.equal(outcome.failure.kind, 'unsupported');
+      assert.equal(outcome.failure.code, 'window-coordinate-space-unresolved');
+      assert.equal(outcome.failure.details?.windows, 1);
     }
-    const rejectedEverywhere = rejectAbove !== undefined && acceptedLevels > rejectAbove;
-    queueMicrotask(() => {
-      if (this.destroyed) return;
-      if (rejectedEverywhere) {
-        this.emit(
-          'data',
-          encodeSnapshotBridgeFrame(
-            {
-              protocolVersion: SNAPSHOT_SOURCE_PROTOCOL_VERSION,
-              sourceVersion: SNAPSHOT_SOURCE_VERSION,
-              requestId: request.requestId,
-              ok: false,
-              pid: this.fixture.responsePid,
-              generation: request.generation,
-              error_kind: 'application_unavailable',
-              error_code: 'application-server-unavailable',
-            },
-            { maxRequestBytes: 64 * 1024 },
-          ),
-        );
-        return;
-      }
-      this.emit(
-        'data',
-        encodeSnapshotBridgeFrame(
-          {
-            protocolVersion: SNAPSHOT_SOURCE_PROTOCOL_VERSION,
-            sourceVersion: SNAPSHOT_SOURCE_VERSION,
-            requestId: request.requestId,
-            ok: true,
-            pid: this.fixture.responsePid,
-            generation: request.generation,
-            truncated: request.maxDepth === 1 || this.fixture.truncated,
-            automationEnabled: true,
-            ...(this.fixture.omitRecovery
-              ? {}
-              : {
-                  recovery: {
-                    requests: 1 + rejected,
-                    rejected,
-                    continuations: 0,
-                    acceptedLevels,
-                  },
-                }),
-            tree: this.fixture.malformedTree
-              ? null
-              : {
-                  XC_kAXXCAttributeElementType: 'Application',
-                  XC_kAXXCAttributeFrame: { X: 0, Y: 0, Width: 390, Height: 844 },
-                  XC_kAXXCAttributeChildren:
-                    request.maxDepth === 1
-                      ? [{ XC_kAXXCAttributeElementType: 'Button', XC_kAXXCAttributeChildren: [] }]
-                      : [],
-                },
-          },
-          {
-            maxRequestBytes: 64 * 1024,
-          },
-        ),
-      );
-    });
-    return true;
-  }
 
-  destroy(): void {
-    if (this.destroyed) return;
-    this.destroyed = true;
-    queueMicrotask(() => this.emit('close'));
+    // The screen, not the app generation, is what the refusal is about: the same generation is served
+    // by the bridge again once no surface reports in another space.
+    fixture.turnedWindow = false;
+    const recovered = await source.acquire({
+      target,
+      hint: deriveIosCaptureHint(createIosSnapshotRequest()),
+    });
+    assert.equal(recovered.stage, 'acquired');
+  } finally {
+    await source.close();
+    await rm(root, { recursive: true, force: true });
   }
-}
+});
+
+test('the Simulator AX source publishes absence only from a complete tree with no keyboard trace', async () => {
+  const root = await mkdtempForTest('agent-device-snapshot-adapter-keyboard-');
+  const sourceRoot = path.join(root, 'source');
+  await (await import('@agent-device/host-kit/host-file')).ensureHostDirectory(sourceRoot);
+  for (const name of SNAPSHOT_BRIDGE_SOURCE_FILENAMES) {
+    await writeFile(path.join(sourceRoot, name), 'native source');
+  }
+  const fixture = createAdapterHost();
+  const source = createSimulatorSnapshotSource({
+    host: fixture.host,
+    sourceRoot,
+    cacheRoot: path.join(root, 'cache'),
+  });
+  const target = { ...targetForTest(), generation: 'generation-1', targetId: 'target-1' };
+
+  try {
+    for (const entry of ADAPTER_KEYBOARD_CASES) {
+      fixture.windows = entry.windows;
+      fixture.truncated = entry.truncated;
+      for (const acquisitionIntent of ['full', 'surface-observation'] as const) {
+        const outcome = await source.acquire({
+          target,
+          hint: deriveIosCaptureHint(createIosSnapshotRequest({ acquisitionIntent })),
+        });
+        assert.equal(outcome.stage, 'acquired', `${entry.name} (${acquisitionIntent})`);
+        if (outcome.stage !== 'acquired') continue;
+        assert.equal(outcome.acquisition.truncated, entry.truncated);
+        assert.deepEqual(
+          outcome.acquisition.keyboard,
+          entry.keyboard,
+          `${entry.name} (${acquisitionIntent})`,
+        );
+      }
+    }
+  } finally {
+    await source.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('a closed source refuses a foreground-owner read without starting a bridge build', async () => {
+  const fixture = createAdapterHost();
+  const source = createSimulatorSnapshotSource({ host: fixture.host });
+  await source.close();
+
+  await expect(
+    source.readForegroundOwner({
+      simulator: targetForTest().simulator,
+      runtime: targetForTest().runtime,
+    }),
+  ).rejects.toMatchObject({ failureCode: 'source-closed' });
+  expect(fixture.builds).toBe(0);
+});

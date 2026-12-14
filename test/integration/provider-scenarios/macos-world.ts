@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import type { AppleRunnerProvider } from '@agent-device/platform-apple/runner';
+import type { AppleRunnerProvider } from '@agent-device/apple-runner';
 import type { AppleRunnerScreenRecordingTransport } from '../../../src/platform-runtime-screen-recording-apple-runner-transport.ts';
 import { PROVIDER_SCENARIO_MACOS } from './fixtures.ts';
 import { createProviderScenarioHarness, type ProviderScenarioHarness } from './harness.ts';
@@ -49,7 +49,6 @@ export async function createMacOsDesktopWorld(
     },
   });
   const daemon = await createProviderScenarioHarness({
-    platformRuntime: true,
     appleRunnerProvider: options.appleRunnerProvider
       ? () => options.appleRunnerProvider
       : undefined,
@@ -66,7 +65,7 @@ export async function createMacOsDesktopWorld(
   };
 }
 
-function runScriptedMacOsHelper(args: string[]): {
+function runScriptedMacOsHelper(args: readonly string[]): {
   stdout: string;
   stderr: string;
   exitCode: number;
@@ -181,7 +180,6 @@ function runScriptedMacOsHelper(args: string[]): {
     return helperOk({
       path: outPath,
       surface: args.includes('--surface') ? args[args.indexOf('--surface') + 1] : 'frontmost-app',
-      fullscreen: args.includes('--fullscreen'),
     });
   }
   if (args[0] === 'press') {

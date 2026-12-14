@@ -3,10 +3,9 @@ import type { RecordingExportQuality } from './recording-export-quality.ts';
 import type { BackMode } from './back-mode.ts';
 import type { ClickButton } from './click-button.ts';
 import type { SwipePattern } from './scroll-gesture.ts';
-import type { DeviceTarget, PlatformSelector } from '@agent-device/kernel/device';
+import type { BootPickPolicy, DeviceTarget, PlatformSelector } from '@agent-device/kernel/device';
 import type { SnapshotPreferredBackend } from '@agent-device/kernel/snapshot';
 import type {
-  DaemonInstallSource,
   DaemonServerMode,
   DaemonTransportPreference,
   LeaseBackend,
@@ -17,12 +16,19 @@ import type {
 } from '@agent-device/kernel/contracts';
 import type {
   CloudProviderProfileFields,
+  DaemonRpcMode,
   RemoteConfigMetroOptions,
 } from './remote-config-fields.ts';
 import type { ScreenshotRequestFlags } from './screenshot.ts';
 import type { RecordingScope } from './recording-scope.ts';
 import type { ReplayRequestFields } from './replay-request-fields.ts';
 
+// This is the flag KEY vocabulary, not where an option is described: an
+// option's prose belongs to its one declaration (its `FlagDefinition`, which
+// carries both the `--help` and the tool/SDK audience), so a doc comment
+// repeated here would be a second copy that drifts. Comments below state only
+// facts this type alone knows — that a key has no CLI token, or how two keys
+// interact.
 export type CliFlags = CloudProviderProfileFields &
   RemoteConfigMetroOptions &
   ScreenshotRequestFlags &
@@ -35,18 +41,35 @@ export type CliFlags = CloudProviderProfileFields &
     daemonAuthToken?: string;
     daemonTransport?: DaemonTransportPreference;
     daemonServerMode?: DaemonServerMode;
+    /** No CLI token: the connection `connect` recorded sets it. */
+    daemonRpc?: DaemonRpcMode;
+    /** No CLI token: the fingerprint of the checked target `connect` approved. */
+    daemonRpcTarget?: string;
     proxyHost?: string;
     proxyPort?: number;
+    publicOrigin?: string;
+    mcpStructured?: boolean;
     tenant?: string;
     sessionIsolation?: SessionIsolationMode;
     runId?: string;
     leaseId?: string;
     leaseBackend?: LeaseBackend;
+    reason?: string;
+    ttlMs?: number;
     provider?: string;
     providerSessionId?: string;
     force?: boolean;
+    forget?: boolean;
     clean?: boolean;
     noLogin?: boolean;
+    vendor?: string;
+    maxMinutes?: number;
+    maxUsd?: string;
+    appUrl?: string;
+    needs?: string;
+    showViewer?: boolean;
+    live?: boolean;
+    form?: string;
     kind?: string;
     perfTemplate?: string;
     sessionLock?: 'reject' | 'strip';
@@ -55,12 +78,19 @@ export type CliFlags = CloudProviderProfileFields &
     device?: string;
     udid?: string;
     serial?: string;
+    // The device spec only a backend in front of the daemon honours; a daemon refuses a request
+    // that names any of them, as `readLeaseDeviceSpec` decides.
+    osVersion?: string;
+    imageTag?: string;
+    deviceMode?: string;
+    deviceBaseline?: string;
+    deviceNeeds?: string[];
+    physical?: boolean;
     stale?: boolean;
     iosSimulatorDeviceSet?: string;
     iosXctestrunFile?: string;
     iosXctestDerivedDataPath?: string;
     iosXctestEnvDir?: string;
-    deviceHub?: boolean;
     testIme?: boolean;
     androidDeviceAllowlist?: string;
     remote?: boolean;
@@ -81,6 +111,7 @@ export type CliFlags = CloudProviderProfileFields &
     snapshotScope?: string;
     snapshotRaw?: boolean;
     snapshotCustomActions?: boolean;
+    snapshotObserveOnly?: boolean;
     snapshotForceFull?: boolean;
     artifact?: string;
     dsym?: string;
@@ -99,14 +130,22 @@ export type CliFlags = CloudProviderProfileFields &
     delayMs?: number;
     /** Fill: publish the live text as a late-bound ${VAR} in a recorded .ad script. */
     recordAs?: string;
+    /** Fill: the text came from the CLI's stdin rather than argv; keep it out of logs and scripts. */
+    textStdin?: boolean;
     durationMs?: number;
+    keyframes?: string;
+    modifiers?: string;
     holdMs?: number;
     jitterPx?: number;
     pixels?: number;
+    /** Scroll: repeat passes until this selector is visible on screen. */
+    until?: string;
+    maxPasses?: number;
     doubleTap?: boolean;
     verify?: boolean;
     settle?: boolean;
     settleQuietMs?: number;
+    postGestureStabilization?: boolean;
     clickButton?: ClickButton;
     backMode?: BackMode;
     pauseMs?: number;
@@ -115,19 +154,13 @@ export type CliFlags = CloudProviderProfileFields &
     launchConsole?: string;
     launchArgs?: string[];
     header?: string[];
-    githubActionsArtifact?: string;
-    installSource?: DaemonInstallSource;
     saveScript?: boolean | string;
     shutdown?: boolean;
     relaunch?: boolean;
-    /**
-     * Include the initial interactive snapshot in a fresh open response. With
-     * no app argument, iOS can discover the sole running app on the sole booted
-     * simulator and fails closed when that environment is ambiguous.
-     */
-    foreground?: boolean;
+    snapshot?: boolean;
     surface?: SessionSurface;
     headless?: boolean;
+    pick?: BootPickPolicy;
     restart?: boolean;
     noRecord?: boolean;
     /**
@@ -142,6 +175,13 @@ export type CliFlags = CloudProviderProfileFields &
     record?: boolean;
     retainPaths?: boolean;
     retentionMs?: number;
+    /**
+     * Prepare: build or reuse the iOS simulator runner cache and stop, instead of preparing a
+     * device's runner. Refuses when a session is active, a device is named, or `--platform` names
+     * another platform: this leg has no device (#5510).
+     */
+    prepareBuildOnly?: boolean;
+    waitMs?: number;
     replayMaestro?: boolean;
     reporter?: string[];
     reportJunit?: string;

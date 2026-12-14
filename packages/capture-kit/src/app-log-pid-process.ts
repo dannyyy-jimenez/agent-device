@@ -1,3 +1,4 @@
+import { DURABLE_RESOURCE_REASONS } from '@agent-device/kernel/errors';
 import type { LogBackend } from '@agent-device/contracts/observability';
 import type {
   AppLogBackgroundProcess,
@@ -7,7 +8,10 @@ import type {
   AppLogProcessCommand,
   AppLogRuntimeHost,
 } from '@agent-device/contracts/app-log-runtime';
-import { createAppLogLiveHandleFromFinish } from './app-log-live-handle.ts';
+import {
+  createAppLogLiveHandleFromFinish,
+  settleAppLogCleanupSteps,
+} from './app-log-live-handle.ts';
 import { monitorPidScopedProcess } from './app-log-pid-monitor.ts';
 
 export type PidScopedAppLogProcessOptions = Readonly<{
@@ -18,7 +22,7 @@ export type PidScopedAppLogProcessOptions = Readonly<{
   processStart: AppLogProcessStart;
   setupSignal: AbortSignal;
   resolvePid(signal?: AbortSignal): Promise<string>;
-  command(pid: string): AppLogProcessCommand;
+  command(pid: string): AppLogProcessCommand | Promise<AppLogProcessCommand>;
   cleanupFailureMessage: string;
 }>;
 
@@ -42,7 +46,7 @@ export async function createPidScopedAppLogProcess(
       try {
         active = await options.processStart(
           {
-            command: options.command(initialPid),
+            command: await options.command(initialPid),
             output,
             markerPath: options.pidPath,
           },
@@ -55,14 +59,16 @@ export async function createPidScopedAppLogProcess(
       state = 'active';
     }
   } catch (error) {
-    await settleCleanupSteps([
-      async () => await active?.terminate(),
-      async () => {
-        await active?.wait;
-      },
-      async () => await active?.[Symbol.asyncDispose](),
-      async () => await output[Symbol.asyncDispose](),
-    ]);
+    await settleAppLogCleanupSteps(
+      new Set([
+        async () => await active?.terminate(),
+        async () => {
+          await active?.wait;
+        },
+        async () => await active?.[Symbol.asyncDispose](),
+        async () => await output[Symbol.asyncDispose](),
+      ]),
+    );
     throw error;
   }
   const monitor = monitorPidScopedProcess({
@@ -77,7 +83,7 @@ export async function createPidScopedAppLogProcess(
     resolvePid: async () => await options.resolvePid(),
     startProcess: async (pid) =>
       await options.processStart({
-        command: options.command(pid),
+        command: await options.command(pid),
         output,
         markerPath: options.pidPath,
       }),
@@ -85,19 +91,25 @@ export async function createPidScopedAppLogProcess(
   }).catch(() => {
     state = 'failed';
   });
+  const cleanupSteps = new Set([
+    async () => {
+      stopped = true;
+      await active?.terminate();
+    },
+    async () => await monitor,
+    async () => await output[Symbol.asyncDispose](),
+  ]);
   let finishPromise: ReturnType<typeof finishPidScopedProcess> | undefined;
   const finish = async () =>
     (finishPromise ??= finishPidScopedProcess({
       options,
-      monitor,
-      active: () => active,
-      stop: () => {
-        stopped = true;
-      },
+      cleanupSteps,
       setState: (next) => {
         state = next;
       },
-      output,
+    }).then((outcome) => {
+      if (outcome.status === 'cleanup-pending') finishPromise = undefined;
+      return outcome;
     }));
   const startedAt = options.host.clock.now();
   return createAppLogLiveHandleFromFinish({
@@ -109,24 +121,16 @@ export async function createPidScopedAppLogProcess(
 async function finishPidScopedProcess(
   input: Readonly<{
     options: PidScopedAppLogProcessOptions;
-    monitor: Promise<void>;
-    active(): AppLogBackgroundProcess | undefined;
-    stop(): void;
+    cleanupSteps: Set<() => Promise<void>>;
     setState(state: AppLogLiveSnapshot['state']): void;
-    output: Awaited<ReturnType<AppLogRuntimeHost['outputs']['openAppend']>>;
   }>,
 ) {
-  input.stop();
-  const failures = await settleCleanupSteps([
-    async () => await input.active()?.terminate(),
-    async () => await input.monitor,
-    async () => await input.output[Symbol.asyncDispose](),
-  ]);
+  const failures = await settleAppLogCleanupSteps(input.cleanupSteps);
   if (failures.length > 0) {
     input.setState('failed');
     return {
       status: 'cleanup-pending',
-      reason: 'transport-failed',
+      reason: DURABLE_RESOURCE_REASONS.transportFailed.reason,
       message: input.options.cleanupFailureMessage,
     } as const;
   }
@@ -139,16 +143,4 @@ async function finishPidScopedProcess(
       completedAt: input.options.host.clock.now(),
     },
   } as const;
-}
-
-async function settleCleanupSteps(steps: readonly (() => Promise<void>)[]): Promise<unknown[]> {
-  const failures: unknown[] = [];
-  for (const step of steps) {
-    try {
-      await step();
-    } catch (error) {
-      failures.push(error);
-    }
-  }
-  return failures;
 }

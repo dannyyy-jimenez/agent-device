@@ -1,29 +1,124 @@
 import { isIosFamily, type DeviceInfo } from '@agent-device/kernel/device';
-import { type ExecOptions, type ExecResult } from '@agent-device/host-kit/command';
 import { resolveIosSimulatorDeviceSetPath } from '@agent-device/kernel/device-isolation';
-import { runXcrun } from './tool-provider.ts';
+import type {
+  ScopedSimctlArgs,
+  ScopedSimctlCommand,
+} from '@agent-device/contracts/platform-runtime-host';
 
-type SimctlArgsOptions = {
-  simulatorSetPath?: string;
+declare const simulatorAddress: unique symbol;
+/**
+ * A simulator udid with the resolved set that holds it (undefined for the default set); minted only
+ * from a DeviceInfo. Two devices name the same simulator only when both fields match.
+ */
+export type SimulatorAddress = Readonly<{ udid: string; simulatorSetPath: string | undefined }> & {
+  readonly [simulatorAddress]: true;
 };
 
-export function buildSimctlArgs(args: string[], options: SimctlArgsOptions = {}): string[] {
-  const simulatorSetPath = resolveIosSimulatorDeviceSetPath(options.simulatorSetPath);
-  if (!simulatorSetPath) return ['simctl', ...args];
-  return ['simctl', '--set', simulatorSetPath, ...args];
+export function simulatorAddressFor(device: DeviceInfo): SimulatorAddress {
+  const simulatorSetPath =
+    isIosFamily(device) && device.kind === 'simulator'
+      ? resolveIosSimulatorDeviceSetPath(device.simulatorSetPath)
+      : undefined;
+  return Object.freeze({ udid: device.id, simulatorSetPath }) as SimulatorAddress;
 }
 
-export function buildSimctlArgsForDevice(device: DeviceInfo, args: string[]): string[] {
-  if (!isIosFamily(device) || device.kind !== 'simulator') {
-    return ['simctl', ...args];
-  }
-  return buildSimctlArgs(args, { simulatorSetPath: device.simulatorSetPath });
+function scopeSimctlArgs(
+  simulatorSetPath: string | undefined,
+  args: readonly string[],
+): ScopedSimctlArgs {
+  const resolvedSetPath = resolveIosSimulatorDeviceSetPath(simulatorSetPath);
+  const scoped = resolvedSetPath ? ['--set', resolvedSetPath, ...args] : [...args];
+  return Object.freeze(scoped) as ScopedSimctlArgs;
 }
 
-export function runSimctlForDevice(
+/** `simctl help`: probes that simctl runs at all, so it names no set. */
+export function simctlAvailabilityProbeArgs(): ScopedSimctlArgs {
+  return scopeSimctlArgs(undefined, ['help']);
+}
+
+/**
+ * `simctl list -j` over one simulator set; `undefined` lists the default set. The unfiltered
+ * listing carries devices together with the device types and runtimes that describe them.
+ */
+export function simctlListInventoryArgs(simulatorSetPath: string | undefined): ScopedSimctlArgs {
+  return scopeSimctlArgs(simulatorSetPath, ['list', '-j']);
+}
+
+/** Arguments that follow the `simctl` tool name, scoped to the simulator set holding the device. */
+export function scopeSimctlArgsForDevice(
   device: DeviceInfo,
-  args: string[],
-  options?: ExecOptions,
-): Promise<ExecResult> {
-  return runXcrun(buildSimctlArgsForDevice(device, args), options);
+  args: readonly string[],
+): ScopedSimctlArgs {
+  return scopeSimctlArgs(simulatorAddressFor(device).simulatorSetPath, args);
+}
+
+/**
+ * Whether a `simctl boot` was refused because the Simulator was already up. CoreSimulator answers
+ * this with text and a non-zero exit rather than a distinguishable code, so this is the one read of
+ * it in the package: a boot refused this way was NOT performed by the call that asked for it. The
+ * wording is CoreSimulator's own — `Unable to boot device in current state: Booted`.
+ */
+export function simctlBootRefusedAlreadyBooted(output: string): boolean {
+  const lowered = output.toLowerCase();
+  return lowered.includes('already booted') || lowered.includes('current state: booted');
+}
+
+export function buildSimctlArgsForAddress(
+  address: SimulatorAddress,
+  args: readonly string[],
+): ScopedSimctlCommand {
+  return Object.freeze([
+    'simctl',
+    ...scopeSimctlArgs(address.simulatorSetPath, args),
+  ]) as ScopedSimctlCommand;
+}
+
+export function buildSimctlArgsForDevice(
+  device: DeviceInfo,
+  args: readonly string[],
+): ScopedSimctlCommand {
+  return buildSimctlArgsForAddress(simulatorAddressFor(device), args);
+}
+
+type SimctlListedDevice = { udid?: string; state?: string };
+
+/** The `state` value `simctl list devices -j` reports for a simulator that is turned off. */
+export const SIMCTL_SHUTDOWN_STATE = 'Shutdown';
+
+/** Parses runtime-keyed device lists from `simctl list devices -j` output. */
+export function readSimctlDevicesByRuntime(stdout: string): Record<string, SimctlListedDevice[]> {
+  const payload = JSON.parse(stdout) as { devices?: Record<string, SimctlListedDevice[]> };
+  return payload.devices ?? {};
+}
+
+/** The listed state of one simulator; null when the listing is unreadable or omits the device. */
+export function readSimctlDeviceState(stdout: string, udid: string): string | null {
+  try {
+    for (const devices of Object.values(readSimctlDevicesByRuntime(stdout))) {
+      const match = devices.find((entry) => entry.udid === udid);
+      if (match) return match.state ?? null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The literal `simctl get_app_container` prints on stdout when the app is installed but owns no
+ * container in the requested domain — a system app has no `data` container — while still exiting 0.
+ * It is the tool's own "no container" answer, not a path, so callers must never treat it as one.
+ */
+const SIMCTL_NULL_CONTAINER_PATH = '(null)';
+
+/**
+ * The container path `simctl get_app_container` printed, or `undefined` when it answered that no
+ * container exists: an empty stdout or the `(null)` sentinel on an otherwise-successful exit. One
+ * reader for every caller that turns that stdout into a host path, so the sentinel cannot be
+ * mistaken for a directory at one site and handled at another.
+ */
+export function readSimctlContainerPath(stdout: string): string | undefined {
+  const trimmed = stdout.trim();
+  if (!trimmed || trimmed === SIMCTL_NULL_CONTAINER_PATH) return undefined;
+  return trimmed;
 }

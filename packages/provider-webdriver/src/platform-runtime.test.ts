@@ -1,8 +1,13 @@
 import { expect, test, vi } from 'vitest';
+import type {
+  MaterializeAppSourceInput,
+  MaterializedAppSource,
+} from '@agent-device/contracts/app-deployment-runtime';
 import type { PlatformRuntimeHost } from '@agent-device/contracts/platform-runtime-operations';
 import { providerRuntimeOwner } from '@agent-device/contracts/platform-runtime';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import type { Interactor } from '@agent-device/contracts/interactor-types';
+import { HARDWARE_BUTTON_NAME_LABELS, type HardwareButton } from '@agent-device/contracts/device';
 import { createWebDriverPlatformRuntimeOwner } from './platform-runtime.ts';
 import {
   createCloudWebDriverCapabilities,
@@ -14,9 +19,10 @@ import type { CloudWebDriverPlatform } from './runtime.ts';
 function capabilities(
   platform: CloudWebDriverPlatform = 'android',
   overrides?: CloudWebDriverCapabilityOverrides,
+  provider: string = 'aws-device-farm',
 ) {
   return createCloudWebDriverCapabilities({
-    provider: 'browserstack',
+    provider,
     platform,
     ...(overrides ? { overrides } : {}),
   });
@@ -31,7 +37,7 @@ const device: DeviceInfo = {
   booted: true,
 };
 
-test('direct WebDriver network uses only the canonical session log and preserves empty success', async () => {
+test('direct WebDriver refuses a live network dump instead of answering from another source', async () => {
   const run = vi.fn(async () => ({ stdout: 'must not execute', stderr: '', exitCode: 0 }));
   const owner = createWebDriverPlatformRuntimeOwner({
     host: host(run),
@@ -49,20 +55,12 @@ test('direct WebDriver network uses only the canonical session log and preserves
     },
   });
 
-  await expect(
-    binding.operations.networkDump?.({
-      sessionId: 'one',
-      maxEntries: 25,
-      include: 'summary',
-      maxPayloadChars: 2048,
-      maxScanLines: 4000,
-    }),
-  ).resolves.toMatchObject({
-    source: 'app-log',
-    backend: 'android',
-    dump: { exists: false, entries: [] },
+  expect(binding.operations.networkDump).toBeUndefined();
+  expect(binding.facts.operations.networkDump).toMatchObject({
+    available: false,
+    reason: 'network-capture-post-session',
+    hint: 'The provider publishes any network capture only after its session ends, on the provider dashboard.',
   });
-  expect(binding.facts.operations.networkDump).toEqual({ available: true });
   expect(binding.facts.operations.appLogInspect).toMatchObject({ available: false });
   for (const operation of [
     'deployApp',
@@ -79,8 +77,53 @@ test('direct WebDriver network uses only the canonical session log and preserves
   expect(run).not.toHaveBeenCalled();
 });
 
+test('a provider with no capture of its own states the same refusal for a live dump', async () => {
+  const owner = createWebDriverPlatformRuntimeOwner({
+    host: host(async () => ({ stdout: '', stderr: '', exitCode: 0 })),
+    owner: providerRuntimeOwner('aws-device-farm', 'android'),
+    ownsDevice: () => true,
+    capabilities: capabilities('android', undefined, 'aws-device-farm'),
+  });
+
+  expect(await owner.inspectFacts({ ...device, id: 'aws-device-farm:lease-one' })).toMatchObject({
+    operations: {
+      networkDump: {
+        available: false,
+        reason: 'network-capture-post-session',
+        hint: 'The provider publishes any network capture only after its session ends, on the provider dashboard.',
+      },
+    },
+  });
+});
+
+/**
+ * The `network` cell is also the fallback the shared hub gives every optional cell this owner leaves
+ * unclassified, `snapshot` among them, and `findText`/`querySelector` start from the snapshot cell.
+ * So the post-session reason must be stated on `networkDump` alone, or an unrelated read reports it.
+ */
+test('the post-session refusal stays on networkDump and does not leak into the text reads', async () => {
+  const owner = createWebDriverPlatformRuntimeOwner({
+    host: host(async () => ({ stdout: '', stderr: '', exitCode: 0 })),
+    owner: providerRuntimeOwner('browserstack', 'android'),
+    ownsDevice: () => true,
+    capabilities: capabilities(),
+  });
+
+  const facts = await owner.inspectFacts(device);
+
+  expect(facts.operations.networkDump).toMatchObject({
+    available: false,
+    reason: 'network-capture-post-session',
+  });
+  for (const operation of ['findText', 'querySelector'] as const) {
+    expect(facts.operations[operation].available).toBe(false);
+    if (facts.operations[operation].available) throw new Error(`${operation} admitted a live read`);
+    expect(facts.operations[operation].reason).toBe('unsupported-provider-mode');
+  }
+});
+
 test.each([
-  ['Android', device, 'android'],
+  ['Android', device],
   [
     'iOS',
     {
@@ -90,9 +133,8 @@ test.each([
       id: 'browserstack:ios:lease-one',
       name: 'Remote iPhone',
     },
-    'ios-device',
   ],
-])('classifies the direct WebDriver %s network cell', async (_name, runtimeDevice, backend) => {
+])('classifies the direct WebDriver %s device binding', async (_name, runtimeDevice) => {
   const owner = createWebDriverPlatformRuntimeOwner({
     host: host(async () => ({ stdout: '', stderr: '', exitCode: 0 })),
     owner: providerRuntimeOwner('browserstack', String(_name).toLowerCase()),
@@ -113,7 +155,10 @@ test.each([
     available: false,
     reason: 'unsupported-provider-mode',
   });
-  expect(binding.facts.operations.networkDump).toEqual({ available: true });
+  expect(binding.facts.operations.networkDump).toMatchObject({
+    available: false,
+    reason: 'network-capture-post-session',
+  });
   expect(binding.facts.operations.ensureReady).toEqual({ available: true });
   expect(binding.facts.operations.bootTarget).toEqual({ available: true });
   expect(binding.facts.operations.bootTargetHeadless).toMatchObject({ available: false });
@@ -129,15 +174,6 @@ test.each([
     id: runtimeDevice.id,
     booted: true,
   });
-  await expect(
-    binding.operations.networkDump?.({
-      sessionId: 'one',
-      maxEntries: 25,
-      include: 'summary',
-      maxPayloadChars: 2048,
-      maxScanLines: 4000,
-    }),
-  ).resolves.toMatchObject({ source: 'app-log', backend });
 });
 
 test.each([
@@ -232,6 +268,60 @@ test.each([
   },
 );
 
+test('materialization passes the input with its daemon-derived deadline to the executor', async () => {
+  // #4726: the cutoff travels as data (materializationDeadlineMs) on the input, which the binding
+  // forwards untouched to the host executor that arms its own timer. The binding keeps only the
+  // request scope signal for cancellation; a dropped input or deadline data starves the deploy
+  // ledger exactly as the old per-binding signal merge did.
+  const prepareArtifact = vi.fn(
+    async (
+      _input: MaterializeAppSourceInput,
+      _options: Readonly<{ signal: AbortSignal }>,
+    ): Promise<MaterializedAppSource> => ({
+      installablePath: '/tmp/app.apk',
+      cleanup: async () => {},
+    }),
+  );
+  const owner = createWebDriverPlatformRuntimeOwner({
+    host: {
+      ...host(async () => ({ stdout: '', stderr: '', exitCode: 0 })),
+      androidDeployment: {
+        prepareArtifact,
+      } as unknown as PlatformRuntimeHost['androidDeployment'],
+    },
+    owner: providerRuntimeOwner('browserstack', 'android'),
+    ownsDevice: () => true,
+    capabilities: capabilities(),
+    deployment: {
+      fact: () => ({ available: true }),
+      deployApp: async () => ({ launchTarget: 'provider-installed' }),
+      deployMaterializedApp: async () => ({ launchTarget: 'provider-materialized' }),
+    },
+  });
+  const controller = new AbortController();
+  const binding = await owner.bind({
+    device,
+    intent: { kind: 'ordinary' },
+    scope: {
+      signal: controller.signal,
+      diagnostics: { emit: () => {} },
+      progress: { report: () => {} },
+    },
+  });
+
+  const materializationDeadlineMs = Date.now() + 120_000;
+  const input: MaterializeAppSourceInput = {
+    source: { kind: 'url', url: 'https://apps.test/app.apk' },
+    materializationDeadlineMs,
+  };
+  await binding.operations.materializeAppSource?.(input);
+  expect(prepareArtifact.mock.lastCall?.[0]).toBe(input);
+  expect(prepareArtifact.mock.lastCall?.[0]?.materializationDeadlineMs).toBe(
+    materializationDeadlineMs,
+  );
+  expect(prepareArtifact.mock.lastCall?.[1]?.signal).toBe(controller.signal);
+});
+
 test('captures through only the active exact WebDriver interactor', async () => {
   const snapshot = vi.fn(async () => ({ backend: 'android' as const, nodes: [] }));
   const getInteractor = vi.fn(() => ({ snapshot }) as unknown as Interactor);
@@ -260,6 +350,15 @@ test('captures through only the active exact WebDriver interactor', async () => 
   expect(binding.operations.setViewport).toBeUndefined();
   expect(binding.facts.operations.captureScreenshot).toEqual({ available: true });
   expect(binding.operations.captureScreenshot).toBeTypeOf('function');
+  await expect(
+    binding.operations.captureScreenshot!({
+      outPath: '/tmp/runner.png',
+      options: { captureBackend: 'runner' },
+    }),
+  ).rejects.toMatchObject({
+    code: 'UNSUPPORTED_OPERATION',
+    details: { reason: 'screenshot-capture-backend-unsupported' },
+  });
   // R40/R41: interaction cells share the captures' reachability gate and interactor.
   expect(binding.facts.operations.focusPoint).toEqual({ available: true });
   expect(binding.facts.operations.typeText).toEqual({ available: true });
@@ -282,11 +381,14 @@ test('captures through only the active exact WebDriver interactor', async () => 
     'writeClipboard',
     'appSwitcher',
     'triggerAppEvent',
+    'keyboardEnter',
+    'keyboardDismiss',
+    'keyboardStatus',
   ] as const) {
     expect(binding.facts.operations[operation]).toEqual({ available: true });
     expect(binding.operations[operation]).toBeTypeOf('function');
   }
-  // tv-remote, settings, and every keyboard action always throw unsupported in this interactor
+  // tv-remote, settings, and the alert legs always throw unsupported in this interactor
   // regardless of reachability: no capability ever declared them.
   for (const operation of [
     'tvRemote',
@@ -295,9 +397,6 @@ test('captures through only the active exact WebDriver interactor', async () => 
     'awaitAlert',
     'acceptAlert',
     'dismissAlert',
-    'keyboardStatus',
-    'keyboardDismiss',
-    'keyboardEnter',
   ] as const) {
     expect(binding.facts.operations[operation]).toMatchObject({
       available: false,
@@ -346,11 +445,17 @@ test.each([
   expect(facts.operations.focusPoint.available).toBe(state.isSessionActive());
   expect(facts.operations.typeText.available).toBe(state.isSessionActive());
   expect(facts.operations.readTextAtPoint.available).toBe(false);
-  // back/home/orientation share focus/type's reachability gate; tv-remote and every keyboard
-  // action stay unavailable even for an active session with no reachable interactor.
+  // back/home/orientation and the keyboard legs share focus/type's reachability gate; tv-remote
+  // stays unavailable even for an active session with no reachable interactor.
   expect(facts.operations.back.available).toBe(state.isSessionActive());
+  for (const operation of ['keyboardStatus', 'keyboardDismiss', 'keyboardEnter'] as const) {
+    expect(facts.operations[operation].available).toBe(state.isSessionActive());
+  }
   expect(facts.operations.home.available).toBe(state.isSessionActive());
   expect(facts.operations.setOrientation.available).toBe(state.isSessionActive());
+  // `orientation auto` is ADB-only: even a fully reachable WebDriver session keeps the default
+  // unlock refusal the orientation facts state for an owner that declares no unlock cell.
+  expect(facts.operations.unlockOrientation.available).toBe(false);
   expect(facts.operations.readClipboard.available).toBe(state.isSessionActive());
   expect(facts.operations.writeClipboard.available).toBe(state.isSessionActive());
   expect(facts.operations.appSwitcher.available).toBe(state.isSessionActive());
@@ -362,11 +467,14 @@ test.each([
     'awaitAlert',
     'acceptAlert',
     'dismissAlert',
-    'keyboardStatus',
-    'keyboardDismiss',
-    'keyboardEnter',
   ] as const) {
     expect(facts.operations[operation].available).toBe(false);
+  }
+  // A dead session closes the keyboard family with the session gap, not the provider's own refusal.
+  if (!state.isSessionActive()) {
+    for (const operation of ['keyboardStatus', 'keyboardDismiss', 'keyboardEnter'] as const) {
+      expect(facts.operations[operation]).toMatchObject({ reason: 'owner-capability-missing' });
+    }
   }
   if (state.isSessionActive()) {
     const binding = await owner.bind({
@@ -405,7 +513,11 @@ function host(run: PlatformRuntimeHost['commands']['run']): PlatformRuntimeHost 
         markBooted: () => {},
         wasRecentlyObservedBooted: async () => false,
       },
-      androidEmulator: { discover: async () => [], launch: () => 1, terminate: async () => {} },
+      androidEmulator: {
+        discover: async () => [],
+        launch: async () => 1,
+        terminate: async () => {},
+      },
     },
     deviceShutdown: {
       apple: {
@@ -503,8 +615,8 @@ function host(run: PlatformRuntimeHost['commands']['run']): PlatformRuntimeHost 
 }
 
 // R52/R53: gestures and scrolling ride the same reachability gate the captures do. The one extra
-// gate is the retired multi-touch policy — this provider owns physical devices only, and
-// two-finger synthesis on a physical iOS device was refused before this migration too.
+// gate is multi-touch: this provider reaches iOS through its own WebDriver interactor, which has no
+// two-finger synthesis.
 test.each([
   ['Android physical', device, true],
   ['iOS physical', { ...device, platform: 'apple' as const, appleOs: 'ios' as const }, false],
@@ -524,8 +636,10 @@ test.each([
   expect(facts.operations.scrollDirection).toEqual({ available: true });
   expect(facts.operations.performMultiTouchGesturePlan.available).toBe(multiTouch);
   if (!multiTouch) {
-    expect(facts.operations.performMultiTouchGesturePlan).toMatchObject({
-      hint: 'Two-finger gesture synthesis is iOS-simulator only — not available on physical iOS devices.',
+    expect(facts.operations.performMultiTouchGesturePlan).toEqual({
+      available: false,
+      reason: 'unsupported-provider-mode',
+      hint: 'Two-finger gesture synthesis is not available on iOS devices reached through a WebDriver provider.',
     });
   }
 });
@@ -602,5 +716,129 @@ test('a reachable provider with no overrides still admits its declared operation
   // `partial` counts as supported, matching `capabilitySupported` in the interactor.
   for (const key of ['readClipboard', 'writeClipboard', 'appSwitcher', 'back', 'home'] as const) {
     expect(facts.operations[key].available).toBe(true);
+  }
+});
+
+test('hardware-button facts follow the platform capability map', async () => {
+  const owner = (platform: CloudWebDriverPlatform) =>
+    createWebDriverPlatformRuntimeOwner({
+      host: host(async () => ({ stdout: '', stderr: '', exitCode: 0 })),
+      owner: providerRuntimeOwner('browserstack', platform),
+      ownsDevice: () => true,
+      capabilities: capabilities(platform),
+      getInteractor: () => ({}) as unknown as Interactor,
+    });
+
+  const android = await owner('android').inspectFacts(device);
+  for (const key of [
+    'volumeUp',
+    'volumeDown',
+    'power',
+    'mute',
+    'sleep',
+    'wake',
+    'mediaPlayPause',
+    'mediaNext',
+    'mediaPrevious',
+    'mediaRewind',
+    'mediaFastForward',
+  ] as const) {
+    expect(android.operations[key].available, key).toBe(true);
+  }
+
+  const iosDevice: DeviceInfo = { ...device, platform: 'apple', appleOs: 'ios' };
+  const ios = await owner('ios').inspectFacts(iosDevice);
+  expect(ios.operations.volumeUp.available).toBe(true);
+  expect(ios.operations.volumeDown.available).toBe(true);
+  for (const key of [
+    'power',
+    'mute',
+    'sleep',
+    'wake',
+    'mediaPlayPause',
+    'mediaNext',
+    'mediaPrevious',
+    'mediaRewind',
+    'mediaFastForward',
+  ] as const) {
+    expect(ios.operations[key], key).toMatchObject({
+      available: false,
+      reason: 'owner-capability-missing',
+    });
+  }
+});
+
+test('Android TV hardware buttons are refused before a WebDriver interactor is acquired', async () => {
+  const getInteractor = vi.fn(() => {
+    throw new Error('a TV hardware button must not acquire an interactor');
+  });
+  const owner = createWebDriverPlatformRuntimeOwner({
+    host: host(async () => ({ stdout: '', stderr: '', exitCode: 0 })),
+    owner: providerRuntimeOwner('browserstack', 'android'),
+    ownsDevice: () => true,
+    capabilities: capabilities('android'),
+    getInteractor,
+  });
+  const tv: DeviceInfo = { ...device, target: 'tv' };
+  const facts = await owner.inspectFacts(tv);
+  const binding = await owner.bind({
+    device: tv,
+    intent: { kind: 'ordinary' },
+    scope: {
+      signal: new AbortController().signal,
+      diagnostics: { emit: () => {} },
+      progress: { report: () => {} },
+    },
+  });
+
+  for (const button of Object.keys(HARDWARE_BUTTON_NAME_LABELS) as HardwareButton[]) {
+    expect(facts.operations[button], button).toMatchObject({
+      available: false,
+      reason: 'unsupported-provider-mode',
+    });
+    expect(binding.operations[button], button).toBeUndefined();
+  }
+  expect(getInteractor).not.toHaveBeenCalled();
+});
+
+test('an iOS WebDriver device serves keyboard dismiss, and neither the unproven enter nor the Android IME probe', async () => {
+  const iosDevice: DeviceInfo = {
+    ...device,
+    platform: 'apple',
+    appleOs: 'ios',
+    id: 'browserstack:lease-ios',
+    name: 'Remote iPhone',
+  };
+  const owner = createWebDriverPlatformRuntimeOwner({
+    host: host(async () => ({ stdout: '', stderr: '', exitCode: 0 })),
+    owner: providerRuntimeOwner('browserstack', 'ios'),
+    ownsDevice: () => true,
+    capabilities: capabilities('ios'),
+    getInteractor: vi.fn(() => ({}) as unknown as Interactor),
+  });
+  const facts = await owner.inspectFacts(iosDevice);
+  expect(facts.operations.keyboardDismiss).toEqual({ available: true });
+  for (const operation of ['keyboardEnter', 'keyboardStatus'] as const) {
+    expect(facts.operations[operation]).toMatchObject({
+      available: false,
+      reason: 'unsupported-provider-mode',
+    });
+  }
+});
+
+test('a provider that declares no keyboard capability closes the keyboard family', async () => {
+  const owner = createWebDriverPlatformRuntimeOwner({
+    host: host(async () => ({ stdout: '', stderr: '', exitCode: 0 })),
+    owner: providerRuntimeOwner('browserstack', 'android'),
+    ownsDevice: () => true,
+    capabilities: capabilities('android', { keyboard: 'unsupported' }),
+    getInteractor: vi.fn(() => ({}) as unknown as Interactor),
+  });
+  const facts = await owner.inspectFacts(device);
+  for (const operation of ['keyboardStatus', 'keyboardDismiss', 'keyboardEnter'] as const) {
+    expect(facts.operations[operation]).toMatchObject({
+      available: false,
+      reason: 'owner-capability-missing',
+    });
   }
 });

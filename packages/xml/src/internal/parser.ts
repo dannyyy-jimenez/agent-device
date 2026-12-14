@@ -22,17 +22,20 @@ export function parseXmlDocumentSync(xml: string, options: XmlParseOptions = {})
       `XML document exceeds maximum supported size of ${maxDocumentChars} characters.`,
     );
   }
-  return new LimitedXmlParser(xml).parse();
+  return new LimitedXmlParser(xml, options.trimText ?? true).parse();
 }
 
 class LimitedXmlParser {
   private readonly roots: XmlNode[] = [];
   private readonly stack: XmlNode[] = [];
+  private readonly missingMarkupClosers = new Set<string>();
   private index = 0;
   private readonly xml: string;
+  private readonly trimText: boolean;
 
-  constructor(xml: string) {
+  constructor(xml: string, trimText: boolean) {
     this.xml = xml;
+    this.trimText = trimText;
   }
 
   parse(): XmlNode[] {
@@ -55,9 +58,8 @@ class LimitedXmlParser {
   }
 
   private resolveMarkupReader(): () => void {
-    if (this.startsWith('<!--')) return () => this.skipUntil('-->', 'Comment is not closed.');
-    if (this.startsWith('<?'))
-      return () => this.skipUntil('?>', 'Processing instruction is not closed.');
+    if (this.startsWith('<!--')) return () => this.skipComment();
+    if (this.startsWith('<?')) return () => this.skipProcessingInstruction();
     if (this.startsWith('<![CDATA[')) return () => this.readCdata();
     if (this.startsWith('<!')) return () => this.skipDeclaration();
     if (this.startsWith('</')) return () => this.readClosingTag();
@@ -168,14 +170,15 @@ class LimitedXmlParser {
   }
 
   private appendText(text: string, decodeEntities: boolean): void {
-    const trimmed = text.trim();
-    if (!trimmed) return;
+    // Without `trimText`, spacing that is all a node holds is kept: Apple reads the text of
+    // `<string>   </string>` as three spaces, and spacing between two tags is dropped by
+    // `readText`, which never hands an all-spacing segment to a node that holds a value.
+    const kept = this.trimText ? text.trim() : text;
+    if (!kept) return;
     const node = this.stack.at(-1);
     if (!node) return;
-    // Preserve fast-xml-parser's trimValues behavior for each text segment we keep.
-    node.text = `${node.text ?? ''}${
-      decodeEntities ? decodeXmlCharacterReferences(trimmed) : trimmed
-    }`;
+    // With `trimText`, this keeps fast-xml-parser's trimValues behavior for each kept segment.
+    node.text = `${node.text ?? ''}${decodeEntities ? decodeXmlCharacterReferences(kept) : kept}`;
   }
 
   private addNode(node: XmlNode): void {
@@ -218,21 +221,37 @@ class LimitedXmlParser {
 
   private skipDeclaration(): void {
     const state: DeclarationScanState = { quote: null, bracketDepth: 0 };
-    for (let cursor = this.index + 2; cursor < this.xml.length; cursor += 1) {
-      if (updateDeclarationScan(state, this.xml[cursor])) {
-        this.index = cursor + 1;
+    this.index += 2;
+    while (this.index < this.xml.length) {
+      const inSubset = state.bracketDepth > 0 && !state.quote;
+      if (inSubset && this.startsWith('<!--') && this.trySkipDelimitedMarkup('-->')) continue;
+      if (inSubset && this.startsWith('<?') && this.trySkipDelimitedMarkup('?>')) continue;
+      if (updateDeclarationScan(state, this.xml[this.index++])) {
         return;
       }
     }
     throw new Error('XML declaration is not closed.');
   }
 
-  private skipUntil(token: string, errorMessage: string): void {
-    // Opening markup tokens are longer than or equal to their closing tokens here, so
-    // this skips past the opening token without missing a valid overlapping close.
+  private skipComment(): void {
+    if (!this.trySkipDelimitedMarkup('-->')) throw new Error('Comment is not closed.');
+  }
+
+  private skipProcessingInstruction(): void {
+    if (!this.trySkipDelimitedMarkup('?>')) {
+      throw new Error('Processing instruction is not closed.');
+    }
+  }
+
+  private trySkipDelimitedMarkup(token: string): boolean {
+    if (this.missingMarkupClosers.has(token)) return false;
     const endIndex = this.xml.indexOf(token, this.index + token.length);
-    if (endIndex === -1) throw new Error(errorMessage);
+    if (endIndex === -1) {
+      this.missingMarkupClosers.add(token);
+      return false;
+    }
     this.index = endIndex + token.length;
+    return true;
   }
 
   private skipWhitespace(): void {
@@ -295,5 +314,24 @@ function isDeclarationEnd(state: DeclarationScanState, char: string): boolean {
 function assertSafeXmlAttributeName(name: string): void {
   if (UNSAFE_XML_ATTRIBUTE_NAMES.has(name)) {
     throw new Error(`Unsupported XML attribute name "${name}".`);
+  }
+}
+
+/** Calls `visitor` with each `<key>` text and the value node after it, at any depth of a plist tree. */
+export function visitXmlPlistEntries(
+  nodes: XmlNode[],
+  visitor: (key: string, valueNode: XmlNode) => void,
+): void {
+  for (const node of nodes) {
+    if (node.name === 'dict') {
+      for (let index = 0; index < node.children.length - 1; index += 1) {
+        const entry = node.children[index];
+        const nextEntry = node.children[index + 1];
+        if (entry?.name === 'key' && entry.text && nextEntry) {
+          visitor(entry.text, nextEntry);
+        }
+      }
+    }
+    visitXmlPlistEntries(node.children, visitor);
   }
 }

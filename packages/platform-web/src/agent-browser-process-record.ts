@@ -1,22 +1,26 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import type { OwnedProcessRecord } from '@agent-device/contracts/platform-runtime-host';
+import type {
+  OwnedProcessRecord,
+  RecordedProcessLiveness,
+} from '@agent-device/contracts/platform-runtime-host';
+import type { PlatformHost } from 'agent-device/plugins';
 import { uniqueStrings } from '@agent-device/kernel/collections';
-import { withoutCommandExecutorOverride } from '@agent-device/host-kit/command';
-import {
-  expandProcessTree,
-  hostProcessId,
-  listHostProcesses,
-  readProcessCommand,
-  readProcessStartTime,
-  type HostProcessInfo,
-  type OwnedProcessRecordStore,
-} from '@agent-device/host-kit/process';
+import { hostFileStatSync, realHostPathSync } from '@agent-device/host-kit/host-file';
+import type { HostProcessInfo, OwnedProcessRecordStore } from '@agent-device/host-kit/process';
 
+import {
+  listManagedInstallPaths,
+  type ManagedInstallPaths,
+} from './agent-browser-install-paths.ts';
 import type { AgentBrowserToolStatus } from './agent-browser-tool.ts';
+import type { WebMachine, WebToolbox } from './toolbox.ts';
 
 const HOST_PROCESS_LIST_TIMEOUT_MS = 1_500;
 const AGENT_DEVICE_BROWSER_MARKER_PREFIX = '--agent-device-managed-web=';
+
+/** The `purpose` every owned-process record for the managed web fleet carries. */
+export const MANAGED_WEB_BROWSER_PROCESS_PURPOSE = 'verified-managed-web-browser';
 
 export type AgentBrowserProcessMatch = {
   process: HostProcessInfo;
@@ -29,7 +33,9 @@ export type AgentBrowserProcessSummary = {
   processes: AgentBrowserProcessMatch[];
 };
 
-export function agentBrowserChromeLaunchMarker(status: AgentBrowserToolStatus): string {
+export function agentBrowserChromeLaunchMarker(
+  status: Pick<ManagedInstallPaths, 'stateDir' | 'installDir'>,
+): string {
   const hash = crypto.createHash('sha256');
   hash.update(path.resolve(status.stateDir));
   hash.update('\0');
@@ -48,85 +54,216 @@ export function appendAgentDeviceChromeArgs(
   return `${existing},${marker}`;
 }
 
-export function matchAgentBrowserChromeProcess(
-  processInfo: HostProcessInfo,
-  status: AgentBrowserToolStatus,
-): AgentBrowserProcessMatch | undefined {
-  if (processInfo.pid === hostProcessId() || !isChromeLikeCommand(processInfo.command))
-    return undefined;
-  if (processInfo.command.includes(agentBrowserChromeLaunchMarker(status))) {
-    return { process: processInfo, reason: 'launch-marker' };
-  }
-  if (managedBrowserHomeMarkers(status).some((marker) => isCommandUnderPath(processInfo, marker))) {
-    return { process: processInfo, reason: 'managed-browser-home' };
-  }
-  return undefined;
-}
-
 export function summarizeAgentBrowserProcesses(
   processes: HostProcessInfo[],
   status: AgentBrowserToolStatus,
+  machine: WebMachine,
 ): AgentBrowserProcessSummary {
+  const ownership = managedFleetOwnership(status, machine);
   return summarizeMatches(processes, (processInfo) =>
-    matchAgentBrowserChromeProcess(processInfo, status),
+    matchChromeProcess(processInfo, ownership, machine),
   );
 }
 
 function matchManagedAgentBrowserProcess(
   processInfo: HostProcessInfo,
-  status: AgentBrowserToolStatus,
+  ownership: ManagedFleetOwnership,
+  executablePath: string | undefined,
+  machine: WebMachine,
 ): AgentBrowserProcessMatch | undefined {
-  return (
-    matchAgentBrowserChromeProcess(processInfo, status) ??
-    matchAgentBrowserDaemonProcess(processInfo, status)
-  );
+  if (!executablePath || processInfo.pid === machine.processId) return undefined;
+  const executable = normalizePathSeparators(executablePath);
+  if (
+    isChromeExecutable(executable) &&
+    ownership.launchMarkers.some((marker) => processInfo.command.includes(marker))
+  ) {
+    return { process: processInfo, reason: 'launch-marker' };
+  }
+  if (isManagedBrowserExecutable(executable, ownership.browserExecutableRoots)) {
+    return { process: processInfo, reason: 'managed-browser-home' };
+  }
+  if (matchesManagedDaemonExecutable(executable, ownership.daemonEntries, machine)) {
+    return { process: processInfo, reason: 'agent-browser-daemon' };
+  }
+  return undefined;
 }
 
-export function summarizeManagedAgentBrowserProcesses(
-  processes: HostProcessInfo[],
-  status: AgentBrowserToolStatus,
-): AgentBrowserProcessSummary {
-  return summarizeMatches(processes, (processInfo) =>
-    matchManagedAgentBrowserProcess(processInfo, status),
+function isManagedBrowserExecutable(executable: string, roots: readonly string[]): boolean {
+  let resolvedExecutable: string;
+  try {
+    resolvedExecutable = normalizePathSeparators(realHostPathSync(executable));
+  } catch {
+    return false;
+  }
+  return roots.some((root) => resolvedExecutable.startsWith(`${root}/`));
+}
+
+function matchesManagedDaemonExecutable(
+  executable: string,
+  entries: readonly string[],
+  machine: WebMachine,
+): boolean {
+  if (entries.includes(executable)) return true;
+  if (machine.hostOs !== 'win32') return false;
+  const entry = entries.find((candidate) => candidate.toLowerCase() === executable.toLowerCase());
+  if (!entry) return false;
+  try {
+    const expected = hostFileStatSync(entry);
+    const observed = hostFileStatSync(executable);
+    return (
+      Number.isSafeInteger(expected.ino) &&
+      expected.ino > 0 &&
+      Number.isSafeInteger(expected.dev) &&
+      expected.ino === observed.ino &&
+      expected.dev === observed.dev
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isChromeExecutable(executable: string): boolean {
+  const name = executable.slice(executable.lastIndexOf('/') + 1);
+  return /^(?:Google Chrome(?: for Testing)?|Chrome for Testing|Chromium|chrome(?:\.exe)?|chromium|chromium-browser|headless_shell)$/i.test(
+    name,
   );
 }
 
 export async function inspectManagedAgentBrowserProcesses(
   status: AgentBrowserToolStatus,
+  toolbox: WebToolbox,
 ): Promise<AgentBrowserProcessSummary> {
-  return summarizeAgentBrowserProcesses(await listRealHostProcesses(), status);
+  return summarizeAgentBrowserProcesses(await listRealHostProcesses(toolbox), status, toolbox.host);
 }
 
 export async function recordManagedAgentBrowserProcesses(
   status: AgentBrowserToolStatus,
   store: OwnedProcessRecordStore,
+  toolbox: WebToolbox,
 ): Promise<AgentBrowserProcessSummary> {
-  const processes = await listRealHostProcesses();
-  const roots = summarizeManagedAgentBrowserProcesses(processes, status);
-  const ownedProcesses = expandProcessTree(roots.pids, processes);
+  const { host } = toolbox;
+  const initial = await listRealHostProcesses(toolbox);
+  const pids = initial.map(({ pid }) => pid);
+  const before = await toolbox.host.processes.readIdentities(pids);
+  const scanned = await listRealHostProcesses(toolbox);
+  const executablePaths = await toolbox.host.processes.readExecutablePaths(pids);
+  const after = await toolbox.host.processes.readIdentities(pids);
+  const initialPids = new Set(pids);
+  const processes = scanned.filter(({ pid, command }) => {
+    const first = before.get(pid);
+    const last = after.get(pid);
+    return (
+      initialPids.has(pid) &&
+      !!first?.startTime &&
+      !!first.command &&
+      first.zombie === false &&
+      last?.zombie === false &&
+      first.startTime === last.startTime &&
+      first.command === last.command &&
+      command === first.command
+    );
+  });
+  const ownership = managedFleetOwnership(status, host);
+  const roots = summarizeMatches(processes, (processInfo) =>
+    matchManagedAgentBrowserProcess(
+      processInfo,
+      ownership,
+      executablePaths.get(processInfo.pid),
+      host,
+    ),
+  );
+  const ownedProcesses = host.processes.expandTree(roots.pids, processes);
   const summary: AgentBrowserProcessSummary = {
     count: ownedProcesses.length,
     pids: ownedProcesses.map(({ pid }) => pid),
-    processes: ownedProcesses.map((process) => ({
-      process,
-      reason: matchManagedAgentBrowserProcess(process, status)?.reason ?? 'descendant',
+    processes: ownedProcesses.map((processInfo) => ({
+      process: processInfo,
+      reason:
+        matchManagedAgentBrowserProcess(
+          processInfo,
+          ownership,
+          executablePaths.get(processInfo.pid),
+          host,
+        )?.reason ?? 'descendant',
     })),
   };
-  const records: OwnedProcessRecord[] = summary.processes.flatMap(({ process: processInfo }) => {
-    const startTime = readProcessStartTime(processInfo.pid);
-    const command = readProcessCommand(processInfo.pid);
-    return startTime && command
-      ? [{ pid: processInfo.pid, startTime, command, purpose: 'managed-web-browser' }]
-      : [];
-  });
+  const records: OwnedProcessRecord[] = ownedProcesses.map(({ pid, command }) => ({
+    pid,
+    startTime: before.get(pid)!.startTime!,
+    command,
+    purpose: MANAGED_WEB_BROWSER_PROCESS_PURPOSE,
+  }));
   if (records.length > 0) store.replace({ kind: 'daemon' }, records);
   return summary;
 }
 
-async function listRealHostProcesses(): Promise<HostProcessInfo[]> {
-  return await withoutCommandExecutorOverride(
-    async () => await listHostProcesses({ timeoutMs: HOST_PROCESS_LIST_TIMEOUT_MS }),
-  );
+/**
+ * Whether the daemon-scoped record still describes a live managed fleet.
+ *
+ * `true` only when every process the record names is alive under the identity the record carries:
+ * named by one same-pid snapshot, not a zombie, started at the recorded time. Unknown evidence —
+ * an unanswered probe, an undecodable or empty record — reads as not-live, so the caller rescans
+ * and re-owns. This vouches for the recorded pids, not for fleet membership: a browser child the
+ * fleet minted after the last scan stays unrecorded, and dies with the recorded browser process
+ * that parents it. Liveness-and-lifetime is the whole question here; the reaper that signals
+ * proves identity per pid with its own facts.
+ */
+export async function managedWebBrowserProcessRecordIsLive(
+  store: OwnedProcessRecordStore,
+  processes: PlatformHost['processes'],
+): Promise<boolean> {
+  const liveness = await readRecordedProcessLiveness(store, processes);
+  return liveness.length > 0 && liveness.every((state) => state === 'alive');
+}
+
+/**
+ * Whether the daemon-scoped record names processes and every one of them was observed not alive:
+ * gone, a zombie, or under a comparable different start time. An empty, undecodable, or unanswered
+ * record, an incomparable start time, or a process the probe could not observe is unknown evidence,
+ * not dead.
+ */
+export async function managedWebBrowserProcessRecordIsDead(
+  store: OwnedProcessRecordStore,
+  processes: PlatformHost['processes'],
+): Promise<boolean> {
+  const liveness = await readRecordedProcessLiveness(store, processes);
+  return liveness.length > 0 && liveness.every((state) => state === 'not-alive');
+}
+
+/**
+ * The host's judgement of this plugin's own fleet records: it takes the fail-closed reading, the
+ * process-tool snapshot, and the liveness probe apart from the start-time format, which is the host's
+ * rather than something a caller compares itself.
+ */
+async function readRecordedProcessLiveness(
+  store: OwnedProcessRecordStore,
+  processes: PlatformHost['processes'],
+): Promise<readonly RecordedProcessLiveness[]> {
+  const records = readDaemonManagedWebBrowserRecords(store);
+  if (records.length === 0) return [];
+  return await processes.judgeRecordedLiveness(records);
+}
+
+/**
+ * The daemon-scoped managed browser records. A store that cannot answer has none, which is
+ * unknown evidence: the probe reports not-live and the caller re-derives by scanning.
+ */
+function readDaemonManagedWebBrowserRecords(store: OwnedProcessRecordStore): OwnedProcessRecord[] {
+  let entries: ReturnType<OwnedProcessRecordStore['read']>;
+  try {
+    entries = store.read();
+  } catch {
+    return [];
+  }
+  return entries
+    .filter((entry) => entry.scope.kind === 'daemon' && entry.status === 'decoded')
+    .flatMap((entry) => entry.records)
+    .filter((record) => record.purpose === MANAGED_WEB_BROWSER_PROCESS_PURPOSE);
+}
+
+async function listRealHostProcesses(toolbox: WebToolbox): Promise<HostProcessInfo[]> {
+  // The host reports the table; the fleet matchers below work on their own copies.
+  return [...(await toolbox.host.processes.list({ timeoutMs: HOST_PROCESS_LIST_TIMEOUT_MS }))];
 }
 
 function summarizeMatches(
@@ -157,24 +294,91 @@ function isChromeLikeCommand(command: string): boolean {
   );
 }
 
-function matchAgentBrowserDaemonProcess(
-  processInfo: HostProcessInfo,
+/**
+ * What marks a process as part of the managed fleet: the current install plus every sibling
+ * version directory under the same state dir, so a fleet left running by a previous pin still
+ * matches after an upgrade moves the current install.
+ */
+type ManagedFleetOwnership = {
+  launchMarkers: string[];
+  browserHomeRoots: string[];
+  browserExecutableRoots: string[];
+  daemonEntries: string[];
+};
+
+function managedFleetOwnership(
   status: AgentBrowserToolStatus,
-): AgentBrowserProcessMatch | undefined {
-  if (processInfo.pid === hostProcessId() || isChromeLikeCommand(processInfo.command))
-    return undefined;
-  const command = normalizePathSeparators(processInfo.command);
-  const installDir = normalizePathSeparators(path.resolve(status.installDir));
-  return command.includes(`${installDir}/`)
-    ? { process: processInfo, reason: 'agent-browser-daemon' }
-    : undefined;
+  machine: WebMachine,
+): ManagedFleetOwnership {
+  const siblings = listManagedInstallPaths(status.stateDir, machine).filter(
+    (install) => path.resolve(install.installDir) !== path.resolve(status.installDir),
+  );
+  const installs: ManagedInstallPaths[] = [status, ...siblings];
+  const browserHomeRoots = uniqueStrings(installs.flatMap(managedBrowserHomeMarkers));
+  return {
+    launchMarkers: installs.map(agentBrowserChromeLaunchMarker),
+    browserHomeRoots,
+    browserExecutableRoots: uniqueStrings(
+      browserHomeRoots.flatMap((root) => {
+        try {
+          return [normalizePathSeparators(realHostPathSync(root)).replace(/\/+$/, '')];
+        } catch {
+          return [];
+        }
+      }),
+    ),
+    daemonEntries: installs.flatMap((install) => {
+      let installRoot: string;
+      try {
+        installRoot = normalizePathSeparators(realHostPathSync(install.installDir));
+      } catch {
+        return [];
+      }
+      const bin = path.join(install.installDir, 'package', 'node_modules', 'agent-browser', 'bin');
+      return [
+        'agent-browser-darwin-arm64',
+        'agent-browser-darwin-x64',
+        'agent-browser-linux-arm64',
+        'agent-browser-linux-x64',
+        'agent-browser-linux-musl-arm64',
+        'agent-browser-linux-musl-x64',
+        'agent-browser-win32-arm64.exe',
+        'agent-browser-win32-x64.exe',
+      ].flatMap((name) => {
+        try {
+          const executable = normalizePathSeparators(realHostPathSync(path.join(bin, name)));
+          return executable.startsWith(`${installRoot}/`) ? [executable] : [];
+        } catch {
+          return [];
+        }
+      });
+    }),
+  };
 }
 
-function managedBrowserHomeMarkers(status: AgentBrowserToolStatus): string[] {
-  return uniqueStrings([
+function matchChromeProcess(
+  processInfo: HostProcessInfo,
+  ownership: ManagedFleetOwnership,
+  machine: WebMachine,
+): AgentBrowserProcessMatch | undefined {
+  if (processInfo.pid === machine.processId || !isChromeLikeCommand(processInfo.command))
+    return undefined;
+  if (ownership.launchMarkers.some((marker) => processInfo.command.includes(marker))) {
+    return { process: processInfo, reason: 'launch-marker' };
+  }
+  if (ownership.browserHomeRoots.some((root) => isCommandUnderPath(processInfo, root))) {
+    return { process: processInfo, reason: 'managed-browser-home' };
+  }
+  return undefined;
+}
+
+function managedBrowserHomeMarkers(
+  status: Pick<ManagedInstallPaths, 'homeDir' | 'runtimeHomeDir'>,
+): string[] {
+  return [
     path.join(status.homeDir, '.agent-browser', 'browsers'),
     path.join(status.runtimeHomeDir, '.agent-browser', 'browsers'),
-  ]);
+  ];
 }
 
 function isCommandUnderPath(processInfo: HostProcessInfo, rootPath: string): boolean {

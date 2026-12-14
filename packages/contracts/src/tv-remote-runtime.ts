@@ -1,6 +1,7 @@
+import type { InteractorOperationDefinition } from './interactor-operation-binding.ts';
 import type { Interactor, RunnerContext } from './interactor-types.ts';
 import type { TvRemoteButton } from './tv-remote.ts';
-import type { RuntimeOperationFact } from './platform-runtime.ts';
+import type { RuntimeOperationFact, RuntimeOperationUnavailability } from './platform-runtime.ts';
 import type { SnapshotRuntimeExecution } from './snapshot-runtime.ts';
 
 /**
@@ -30,10 +31,33 @@ export type TvRemoteRuntimeOperationFacts = Readonly<{
 }>;
 
 export function tvRemoteRuntimeOperationFacts(
-  input: Readonly<{ tvRemote: RuntimeOperationFact }>,
+  input: Readonly<{
+    tvRemote: RuntimeOperationFact;
+    buttonSupport?: Readonly<{
+      supported: readonly TvRemoteButton[];
+      unsupported: RuntimeOperationUnavailability;
+    }>;
+  }>,
 ): TvRemoteRuntimeOperationFacts {
-  return Object.freeze({ tvRemote: input.tvRemote });
+  const { tvRemote, buttonSupport } = input;
+  return Object.freeze({
+    tvRemote:
+      tvRemote.available && buttonSupport
+        ? Object.freeze({
+            available: true as const,
+            subjects: Object.freeze(
+              Object.fromEntries(
+                buttonSupport.supported.map((button) => [button, { available: true as const }]),
+              ),
+            ),
+            unlisted: buttonSupport.unsupported,
+          })
+        : tvRemote,
+  });
 }
+
+/** How a fail-closed refusal names the TV remote to the caller, matching the command. */
+const TV_REMOTE_LABEL = 'tv-remote';
 
 /**
  * Captures one selected owner's interactor authority for the lifetime of a request binding. The
@@ -52,7 +76,16 @@ export function bindTvRemote(
         appBundleId: input.options?.appBundleId,
         signal,
       });
-      await interactor.tvRemote(input.button, input.durationMs);
+      // Loaded on the call rather than at module evaluation because this facade's eager closure
+      // is held at its merge-base size (`eager-closure-budgets`); a static edge would grow it.
+      const { requireInteractorMethod } = await import('./interactor-operation-binding.ts');
+      const tvRemote = requireInteractorMethod(interactor.tvRemote, TV_REMOTE_LABEL);
+      await tvRemote.call(interactor, input.button, input.durationMs);
     },
   });
 }
+
+/** The family's rows for the interactor-operation adapters: one fact, one bind call. */
+export const TV_REMOTE_INTERACTOR_OPERATIONS = [
+  { operation: 'tvRemote', label: TV_REMOTE_LABEL, bind: bindTvRemote },
+] as const satisfies readonly InteractorOperationDefinition<TvRemoteRuntimeOperations>[];

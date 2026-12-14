@@ -3,20 +3,32 @@ import type {
   ManagedProcessIdentity,
   ManagedProcessOwnership,
 } from '@agent-device/contracts/platform-runtime-host';
+import { emitDiagnostic } from '@agent-device/host-kit/diagnostics';
+import { settleWithin } from '@agent-device/host-kit/settle-within';
+import { errorMessage } from '@agent-device/kernel/errors';
 import {
   expandProcessTree,
+  type HostProcessIdentityFacts,
+  type HostProcessInfo,
   isProcessAlive,
-  isProcessZombie,
+  judgeProcessIdentity,
   listHostProcesses,
-  readProcessCommand,
-  readProcessStartTime,
+  readProcessIdentities,
+  readProcessIdentityFacts,
   signalPidsBestEffort,
   waitForProcessExit,
 } from '@agent-device/host-kit/process';
 
 const STOP_TIMEOUT_MS = 5_000;
 const FORCE_STOP_TIMEOUT_MS = 2_000;
-const PROCESS_LIST_TIMEOUT_MS = 1_000;
+const PROCESS_TREE_TIMEOUT_MS = 5_000;
+/**
+ * Budget for every identity read here, including the ones that decide whether a process may be
+ * signaled. They run off the event loop and concurrently across the set, so a loaded host costs
+ * this much wall time per stop instead of blocking every other session on it, and a refused stop
+ * is recoverable while a signal to the wrong process is not.
+ */
+const OWNERSHIP_PROBE_TIMEOUT_MS = 5_000;
 
 type ManagedScreenRecordingProcess = Readonly<{
   child: Readonly<{
@@ -38,33 +50,94 @@ export async function resolveManagedProcessIdentity(
   pid: number | undefined,
 ): Promise<ManagedProcessIdentity | undefined> {
   if (pid === undefined) return undefined;
-  const [startTime, command] = await Promise.all([
-    Promise.resolve(readProcessStartTime(pid)),
-    Promise.resolve(readProcessCommand(pid)),
-  ]);
+  return markerOf(pid, await readProcessIdentityFacts(pid, OWNERSHIP_PROBE_TIMEOUT_MS));
+}
+
+function markerOf(
+  pid: number,
+  facts: HostProcessIdentityFacts | undefined,
+): ManagedProcessIdentity | undefined {
+  const startTime = facts?.startTime;
+  const command = facts?.command;
   return startTime && command ? Object.freeze({ pid, startTime, command }) : undefined;
 }
 
 export async function resolveManagedProcessTree(
   root: ManagedProcessIdentity,
 ): Promise<readonly ManagedProcessIdentity[]> {
-  const processes = await listHostProcesses({ timeoutMs: PROCESS_LIST_TIMEOUT_MS });
-  const tree = expandProcessTree([root.pid], processes);
-  const markers = await Promise.all(
-    tree.map(async (processInfo) => await resolveManagedProcessIdentity(processInfo.pid)),
-  );
-  const complete = markers.filter(
-    (marker): marker is ManagedProcessIdentity => marker !== undefined,
-  );
-  return Object.freeze([root, ...complete.filter((marker) => marker.pid !== root.pid)]);
+  const processes = await readHostProcessTree(root.pid);
+  const descendants = expandProcessTree([root.pid], processes)
+    .map(({ pid }) => pid)
+    .filter((pid) => pid !== root.pid);
+  // One identity read answers the whole tree.
+  const facts = await readProcessIdentities(descendants, OWNERSHIP_PROBE_TIMEOUT_MS);
+  const complete = descendants.flatMap((pid) => {
+    const marker = markerOf(pid, facts.get(pid));
+    return marker ? [marker] : [];
+  });
+  return Object.freeze([root, ...complete]);
 }
 
-export function inspectManagedProcess(
+/**
+ * The host process table, or nothing when it could not be read. Descendants are an
+ * addition to the markers already persisted at start, so a host that cannot answer `ps`
+ * costs a child process here rather than the whole recording.
+ */
+async function readHostProcessTree(rootPid: number): Promise<readonly HostProcessInfo[]> {
+  try {
+    return await listHostProcesses({ timeoutMs: PROCESS_TREE_TIMEOUT_MS });
+  } catch (error) {
+    emitDiagnostic({
+      level: 'warn',
+      phase: 'screen_recording_process_tree_unreadable',
+      data: { rootPid, reason: errorMessage(error) },
+    });
+    return [];
+  }
+}
+
+export async function inspectManagedProcess(
   marker: ManagedProcessIdentity,
   commandMatches: ManagedProcessCommandMatcher = exactCommandMatch,
-): ManagedProcessOwnership {
-  if (!isProcessAlive(marker.pid) || isProcessZombie(marker.pid)) return 'missing';
-  return markerMatches(marker, commandMatches) ? 'owned-alive' : 'ownership-lost';
+): Promise<ManagedProcessOwnership> {
+  const evidence = await readOwnershipEvidence(marker, commandMatches);
+  if (evidence === 'gone') return 'missing';
+  return evidence === 'ours' ? 'owned-alive' : 'ownership-lost';
+}
+
+/**
+ * What the host says about one persisted marker. `unprovable` is kept apart from `not-ours`
+ * because they license opposite actions: a `ps` the host was too loaded to answer says
+ * nothing about who owns a live pid, while a `ps` that names a different process proves
+ * this owner may signal it no more.
+ */
+type OwnershipEvidence = 'ours' | 'gone' | 'not-ours' | 'unprovable';
+
+type MarkerInspection = Readonly<{
+  marker: ManagedProcessIdentity;
+  evidence: OwnershipEvidence;
+}>;
+
+async function readOwnershipEvidence(
+  marker: ManagedProcessIdentity,
+  commandMatches: ManagedProcessCommandMatcher,
+): Promise<OwnershipEvidence> {
+  if (!isProcessAlive(marker.pid)) return 'gone';
+  const facts = await readProcessIdentityFacts(marker.pid, OWNERSHIP_PROBE_TIMEOUT_MS);
+  const verdict = judgeProcessIdentity(
+    {
+      startTime: marker.startTime,
+      matches: (observed) => commandMatches(marker.command, observed),
+    },
+    facts,
+  );
+  if (verdict === 'exited') return 'gone';
+  if (marker.startTime.length === 0 || marker.command.length === 0) return 'not-ours';
+  if (verdict === 'reassigned') return 'not-ours';
+  if (verdict === 'ours') return 'ours';
+  // The host answered both facts and they do not name the marker: a refusal that also holds the
+  // spawned child's handle back, unlike a host that did not answer at all.
+  return facts.startTime !== null && facts.command !== null ? 'not-ours' : 'unprovable';
 }
 
 export async function terminateManagedProcessSet(
@@ -72,39 +145,59 @@ export async function terminateManagedProcessSet(
   background?: ManagedScreenRecordingProcess,
   commandMatches: ManagedProcessCommandMatcher = exactCommandMatch,
 ): Promise<'terminated' | 'already-missing' | 'ownership-lost'> {
-  const inspected = persisted.map((marker) => ({
+  // `child.kill` is Node's own handle, which stops reaching the pid once the child has
+  // exited, so the process this owner spawned is the one pid it may signal while the host is
+  // not answering. Every other marker needs the host to name it: `unprovable` is not
+  // permission, and `not-ours` is a refusal that survives whatever the rest of the set says.
+  const spawnedPid = background?.child.pid;
+  const inspect = async (marker: ManagedProcessIdentity): Promise<MarkerInspection> => ({
     marker,
-    ownership: inspectManagedProcess(marker, commandMatches),
-  }));
-  if (inspected.some(({ ownership }) => ownership === 'ownership-lost')) {
-    return 'ownership-lost';
+    evidence: await readOwnershipEvidence(marker, commandMatches),
+  });
+  const endable = ({ marker, evidence }: MarkerInspection): boolean =>
+    evidence === 'ours' || (evidence === 'unprovable' && marker.pid === spawnedPid);
+
+  const persistedEvidence = await Promise.all(persisted.map(inspect));
+  const root = persistedEvidence[0];
+  const persistedPids = new Set(persisted.map(({ pid }) => pid));
+  const descendants =
+    root !== undefined && endable(root) ? await resolveManagedProcessTree(root.marker) : [];
+  const found = await Promise.all(
+    descendants
+      .filter(({ pid }) => !persistedPids.has(pid))
+      .map(async (marker) => await inspect(marker)),
+  );
+  const set = [...persistedEvidence, ...found];
+  const signalTargets = set.filter(endable).map(({ marker }) => marker);
+  if (signalTargets.length === 0) {
+    return outcomeWithoutSignalTargets(set.map(({ evidence }) => evidence));
   }
-  const live = inspected
-    .filter(({ ownership }) => ownership === 'owned-alive')
-    .map(({ marker }) => marker);
-  if (live.length === 0) return 'already-missing';
-  const root = persisted[0];
-  const expanded =
-    root && inspectManagedProcess(root, commandMatches) === 'owned-alive'
-      ? await resolveManagedProcessTree(root)
-      : [];
-  const markers = uniqueMarkers([...live, ...expanded]);
-  if (
-    markers.some((marker) => inspectManagedProcess(marker, commandMatches) === 'ownership-lost')
-  ) {
-    return 'ownership-lost';
-  }
+  // A live marker this owner may not end is evidence the set is not finished, even though
+  // signaling it is not on the table; it is reported rather than waited out.
+  const signaledPids = new Set(signalTargets.map(({ pid }) => pid));
+  const leftBehind = set.filter(
+    ({ marker, evidence }) => !signaledPids.has(marker.pid) && evidence !== 'gone',
+  );
+  let targets: readonly ManagedProcessIdentity[] = signalTargets;
+  let lost = leftBehind.length > 0;
   for (const [signal, timeoutMs] of [
     ['SIGINT', STOP_TIMEOUT_MS],
     ['SIGTERM', FORCE_STOP_TIMEOUT_MS],
     ['SIGKILL', FORCE_STOP_TIMEOUT_MS],
   ] as const) {
-    signalMarkerSet(markers, signal, background);
-    if (await markerSetExits(markers, timeoutMs, background?.wait, commandMatches)) {
-      return 'terminated';
-    }
+    signalMarkerSet(targets, signal, background);
+    const settled = await settleMarkerSet(targets, timeoutMs, background, commandMatches);
+    lost ||= settled.lost;
+    targets = settled.running;
+    if (targets.length === 0) return lost ? 'ownership-lost' : 'terminated';
   }
   return 'ownership-lost';
+}
+
+function outcomeWithoutSignalTargets(
+  evidence: readonly OwnershipEvidence[],
+): 'already-missing' | 'ownership-lost' {
+  return evidence.every((value) => value === 'gone') ? 'already-missing' : 'ownership-lost';
 }
 
 function signalMarkerSet(
@@ -122,52 +215,41 @@ function signalMarkerSet(
   }
 }
 
-async function markerSetExits(
+/**
+ * Waits one rung's grace period, then re-proves every signaled marker before the next rung may
+ * signal it again. A marker that left is done; one the host now shows as another process, or
+ * cannot describe, is dropped from the set and reported as lost rather than signaled blind. The
+ * spawned child stays a target until Node reports it settled, since its handle reaches only it.
+ */
+async function settleMarkerSet(
   markers: readonly ManagedProcessIdentity[],
   timeoutMs: number,
-  directWait?: Promise<HostCommandResult>,
-  commandMatches: ManagedProcessCommandMatcher = exactCommandMatch,
-): Promise<boolean> {
-  const directPid = markers[0]?.pid;
-  const directSettled = directWait ? await settlesWithin(directWait, timeoutMs) : false;
-  await Promise.all(
-    markers
-      .filter(({ pid }) => !directSettled || pid !== directPid)
-      .map(async ({ pid }) => await waitForProcessExit(pid, timeoutMs)),
-  );
-  return markers.every(
-    (marker) =>
-      (directSettled && marker.pid === directPid) ||
-      inspectManagedProcess(marker, commandMatches) === 'missing',
-  );
-}
-
-function uniqueMarkers(
-  markers: readonly ManagedProcessIdentity[],
-): readonly ManagedProcessIdentity[] {
-  return [...new Map(markers.map((marker) => [marker.pid, marker])).values()];
-}
-
-function markerMatches(
-  marker: ManagedProcessIdentity,
+  background: ManagedScreenRecordingProcess | undefined,
   commandMatches: ManagedProcessCommandMatcher,
-): boolean {
-  const observedCommand = readProcessCommand(marker.pid);
-  return (
-    marker.startTime.length > 0 &&
-    marker.command.length > 0 &&
-    readProcessStartTime(marker.pid) === marker.startTime &&
-    observedCommand !== null &&
-    commandMatches(marker.command, observedCommand)
+): Promise<{ running: ManagedProcessIdentity[]; lost: boolean }> {
+  const directPid = background?.child.pid;
+  const directSettled = background ? await settlesWithin(background.wait, timeoutMs) : false;
+  const pending = markers.filter(({ pid }) => !directSettled || pid !== directPid);
+  const evidence = await Promise.all(
+    pending.map(async (marker) => {
+      await waitForProcessExit(marker.pid, timeoutMs);
+      return { marker, evidence: await readOwnershipEvidence(marker, commandMatches) };
+    }),
   );
+  const running: ManagedProcessIdentity[] = [];
+  let lost = false;
+  for (const inspected of evidence) {
+    if (inspected.evidence === 'gone') continue;
+    if (inspected.evidence === 'ours' || inspected.marker.pid === directPid) {
+      running.push(inspected.marker);
+    } else {
+      lost = true;
+    }
+  }
+  return { running, lost };
 }
 
 async function settlesWithin(wait: Promise<unknown>, timeoutMs: number): Promise<boolean> {
-  return await Promise.race([
-    wait.then(
-      () => true,
-      () => true,
-    ),
-    new Promise<false>((resolve) => setTimeout(() => resolve(false), timeoutMs)),
-  ]);
+  const outcome = await settleWithin(() => wait.catch(() => undefined), timeoutMs);
+  return outcome.kind === 'settled';
 }

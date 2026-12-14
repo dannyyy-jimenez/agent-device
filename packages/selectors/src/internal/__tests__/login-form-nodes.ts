@@ -1,11 +1,12 @@
-import type { SnapshotState } from '@agent-device/kernel/snapshot';
+import { resolveSnapshotRole } from '@agent-device/kernel/snapshot';
+import type { SnapshotState } from '@agent-device/contracts/snapshot-model';
 
 /**
  * A login form whose two "Continue" buttons make `label="Continue"` ambiguous
  * and `id=` unique — the smallest tree that exercises alternative fallback,
  * strict-uniqueness refusal, and first-match existence in one shape.
  */
-export const loginFormNodes: SnapshotState['nodes'] = [
+const rawLoginFormNodes = [
   {
     ref: 'e1',
     index: 0,
@@ -37,4 +38,9 @@ export const loginFormNodes: SnapshotState['nodes'] = [
     enabled: true,
     hittable: true,
   },
-];
+] as const;
+
+export const loginFormNodes: SnapshotState['nodes'] = rawLoginFormNodes.map((node) => ({
+  ...node,
+  kind: resolveSnapshotRole({ type: node.type }),
+}));

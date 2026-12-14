@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { DeviceInfo } from '@agent-device/kernel/device';
+import { deviceShellArgv, shellFragment, type ShellWord } from '@agent-device/kernel/device-shell';
 import { AppError, asAppError } from '@agent-device/kernel/errors';
 import type {
   DeviceInventoryHostFor,
@@ -16,23 +17,37 @@ import {
   normalizeAndroidDeviceName,
   parseAndroidAvdList,
   parseAndroidDeviceEntries,
+  parseAndroidDeviceProps,
   parseAndroidEmulatorAvdNameOutput,
-  parseAndroidFeatureListForTv,
+  androidFeatureListDeclares,
   parseAndroidTargetFromCharacteristics,
+  ANDROID_INVENTORY_PROPS,
   type AndroidDeviceEntry,
+  type AndroidDeviceProps,
 } from './inventory-parsers.ts';
 
 const PROBE_TIMEOUT_MS = 10_000;
+// Every property discovery reads, one `getprop` per line in ANDROID_INVENTORY_PROPS order, in one
+// adb shell: getprop reads the property area without a binder call, so a busy device answers it.
+const DEVICE_PROPS_PROBE = shellFragment(
+  ANDROID_INVENTORY_PROPS.map((prop) => `getprop ${prop}`).join('; '),
+);
+// Fire OS devices declare amazon.hardware.fire_tv and may not declare the AOSP leanback
+// features, so TV detection must read it as a TV signal too (Amazon: "Identify Fire TV
+// Devices", adb shell pm list features).
 const TV_FEATURES = [
   'android.software.leanback',
   'android.software.leanback_only',
   'android.hardware.type.television',
+  'amazon.hardware.fire_tv',
 ] as const;
 
 type AndroidInventoryContext = Readonly<{
   host: DeviceInventoryHostFor<'android'>;
   adb: string;
   emulator?: string;
+  /** The serial the request names; its probe failures fail discovery. */
+  selectedSerial?: string;
   scope: PlatformRequestScope;
 }>;
 
@@ -52,7 +67,12 @@ async function discoverAndroidDevices(
   scope: PlatformRequestScope,
 ): Promise<readonly DeviceInfo[]> {
   await host.toolchains.prepare('android');
-  const sdkRoots = [...config.sdkRoots, path.join(host.homeDirectory, 'Android', 'Sdk')];
+  // The ~/Android/Sdk default root exists only when the host names a home; a host with no home
+  // discovers from the configured roots and PATH instead of failing the whole inventory.
+  const sdkRoots = [
+    ...config.sdkRoots,
+    ...(host.homeDirectory === undefined ? [] : [path.join(host.homeDirectory, 'Android', 'Sdk')]),
+  ];
   const adb = await resolveTool(host, 'adb', sdkRoots, ['platform-tools', 'adb']);
   if (!adb) throw new AppError('TOOL_MISSING', 'adb not found in PATH');
   const emulator = await resolveTool(host, 'emulator', sdkRoots, ['emulator', 'emulator']);
@@ -60,6 +80,7 @@ async function discoverAndroidDevices(
     host,
     adb,
     emulator,
+    selectedSerial: request.serial?.trim() || undefined,
     scope,
   };
   const allowlist = resolveSerialAllowlist(request);
@@ -114,98 +135,122 @@ async function listDeviceEntries(context: AndroidInventoryContext): Promise<Andr
   return parseAndroidDeviceEntries(result.stdout);
 }
 
+/**
+ * Two adb shells per running device, run together: the getprop batch and `pm list features`. The
+ * feature list stays its own call because a busy device can stall it (#4765), and a stalled
+ * feature list must not take the boot state, name, or description with it.
+ */
 async function probeRunningDevice(
   context: AndroidInventoryContext,
   entry: AndroidDeviceEntry,
 ): Promise<DeviceInfo> {
-  const [name, booted, target] = await Promise.all([
-    resolveDeviceName(context, entry),
-    isBooted(context, entry.serial),
-    resolveTarget(context, entry.serial),
+  const [propsProbe, featuresProbe] = await Promise.allSettled([
+    runAdbShell(context, entry.serial, [DEVICE_PROPS_PROBE]),
+    runAdbShell(context, entry.serial, ['pm', 'list', 'features']),
   ]);
+  const props = readDeviceProps(propsProbe);
+  // The target goes first: it fails discovery on a props probe failure other than a timeout.
+  const target = resolveTargetOrUnknown(context, entry.serial, () =>
+    resolveTarget(propsProbe, props, featuresProbe),
+  );
+  const name = await resolveDeviceName(context, entry, props);
   return {
     platform: 'android',
     id: entry.serial,
     name,
     kind: isAndroidEmulatorSerial(entry.serial) ? 'emulator' : 'device',
     target,
-    booted,
+    ...(props?.['ro.product.model'] ? { model: props['ro.product.model'] } : {}),
+    ...(props?.['ro.build.version.release']
+      ? { osVersion: props['ro.build.version.release'] }
+      : {}),
+    booted: props?.['sys.boot_completed'] === '1',
   };
+}
+
+/** The properties a device answered, `{}` when adb exited non-zero, `undefined` when it failed. */
+function readDeviceProps(
+  probe: PromiseSettledResult<HostCommandResult>,
+): AndroidDeviceProps | undefined {
+  if (probe.status === 'rejected') return undefined;
+  return probe.value.exitCode === 0 ? parseAndroidDeviceProps(probe.value.stdout) : {};
 }
 
 async function resolveDeviceName(
   context: AndroidInventoryContext,
   entry: AndroidDeviceEntry,
+  props: AndroidDeviceProps | undefined,
 ): Promise<string> {
   const model = entry.rawModel.replaceAll('_', ' ').trim();
   if (!isAndroidEmulatorSerial(entry.serial)) return model || entry.serial;
-  const avdName = await resolveEmulatorAvdName(context, entry.serial);
+  const avdName =
+    props?.['ro.boot.qemu.avd_name'] ||
+    props?.['persist.sys.avd_name'] ||
+    (await readEmulatorConsoleAvdName(context, entry.serial));
   return avdName?.replaceAll('_', ' ') || model || entry.serial;
 }
 
-async function resolveEmulatorAvdName(
+/** Asks the emulator console, for an emulator whose properties name no AVD. */
+async function readEmulatorConsoleAvdName(
   context: AndroidInventoryContext,
   serial: string,
 ): Promise<string | undefined> {
-  for (const prop of ['ro.boot.qemu.avd_name', 'persist.sys.avd_name']) {
-    const result = await runBestEffortNameProbe(context, serial, ['shell', 'getprop', prop]);
-    const value = result?.stdout.trim();
-    if (result?.exitCode === 0 && value) return value;
-  }
-  const result = await runBestEffortNameProbe(context, serial, ['emu', 'avd', 'name']);
-  const value = result && parseAndroidEmulatorAvdNameOutput(result.stdout);
-  return result?.exitCode === 0 ? value : undefined;
-}
-
-async function runBestEffortNameProbe(
-  context: AndroidInventoryContext,
-  serial: string,
-  args: string[],
-): Promise<HostCommandResult | undefined> {
+  let result: HostCommandResult;
   try {
-    return await runAdb(context, serial, args);
+    result = await run(context, context.adb, ['-s', serial, 'emu', 'avd', 'name']);
   } catch (error) {
-    const appError = asAppError(error);
-    if (appError.code === 'COMMAND_FAILED' && typeof appError.details?.timeoutMs === 'number') {
-      return undefined;
-    }
+    if (isAdbTimeout(error)) return undefined;
     throw error;
   }
+  return result.exitCode === 0 ? parseAndroidEmulatorAvdNameOutput(result.stdout) : undefined;
 }
 
-async function isBooted(context: AndroidInventoryContext, serial: string): Promise<boolean> {
-  try {
-    return (
-      (await runAdb(context, serial, ['shell', 'getprop', 'sys.boot_completed'])).stdout.trim() ===
-      '1'
-    );
-  } catch (error) {
-    if (context.scope.signal.aborted) throw error;
-    return false;
-  }
+function isAdbTimeout(error: unknown): boolean {
+  return asAppError(error).details?.adbFailure === 'timeout';
 }
 
-async function resolveTarget(
+/**
+ * A busy device that times out a target probe stays listed with an unknown target, so it cannot
+ * fail a request that selects another device. The selected serial and every other failure still
+ * fail discovery, so a selected device never runs with a demoted target.
+ */
+function resolveTargetOrUnknown(
   context: AndroidInventoryContext,
   serial: string,
-): Promise<'mobile' | 'tv'> {
-  const characteristics = await runAdb(context, serial, [
-    'shell',
-    'getprop',
-    'ro.build.characteristics',
-  ]);
-  if (parseAndroidTargetFromCharacteristics(commandOutput(characteristics)) === 'tv') return 'tv';
-  const featureResults = await mapWithConcurrency(
-    TV_FEATURES,
-    2,
-    async (feature) =>
-      await runAdb(context, serial, ['shell', 'cmd', 'package', 'has-feature', feature]),
-  );
-  if (featureResults.some((result) => commandOutput(result).toLowerCase().includes('true'))) {
-    return 'tv';
+  resolve: () => 'mobile' | 'tv',
+): 'mobile' | 'tv' | undefined {
+  try {
+    return resolve();
+  } catch (error) {
+    if (context.scope.signal.aborted || serial === context.selectedSerial || !isAdbTimeout(error)) {
+      throw error;
+    }
+    context.scope.diagnostics.emit({
+      level: 'warn',
+      phase: 'android_inventory_target_probe_failed',
+      data: { serial, adbFailure: 'timeout' },
+    });
+    return undefined;
   }
-  const featureList = await runAdb(context, serial, ['shell', 'pm', 'list', 'features']);
-  return parseAndroidFeatureListForTv(commandOutput(featureList)) ? 'tv' : 'mobile';
+}
+
+/**
+ * `ro.build.characteristics`, then the feature list. `cmd package has-feature` is not asked: it
+ * reads the same PackageManager feature table that `pm list features` prints.
+ */
+function resolveTarget(
+  propsProbe: PromiseSettledResult<HostCommandResult>,
+  props: AndroidDeviceProps | undefined,
+  featuresProbe: PromiseSettledResult<HostCommandResult>,
+): 'mobile' | 'tv' {
+  if (propsProbe.status === 'rejected') throw propsProbe.reason;
+  const characteristics = props?.['ro.build.characteristics'] ?? '';
+  if (parseAndroidTargetFromCharacteristics(characteristics) === 'tv') return 'tv';
+  if (featuresProbe.status === 'rejected') throw featuresProbe.reason;
+  const features = commandOutput(featuresProbe.value);
+  return TV_FEATURES.some((feature) => androidFeatureListDeclares(features, feature))
+    ? 'tv'
+    : 'mobile';
 }
 
 async function listStoppedAvds(
@@ -238,18 +283,24 @@ async function listStoppedAvds(
     }));
 }
 
-async function runAdb(
+function adbShellArgv(serial: string, words: readonly ShellWord[]): readonly string[] {
+  return deviceShellArgv('adb', 'shell', words, ['-s', serial]);
+}
+
+async function runAdbShell(
   context: AndroidInventoryContext,
   serial: string,
-  args: string[],
+  words: readonly ShellWord[],
+  timeoutMs = PROBE_TIMEOUT_MS,
 ): Promise<HostCommandResult> {
-  return await run(context, context.adb, ['-s', serial, ...args]);
+  return await run(context, context.adb, adbShellArgv(serial, words), timeoutMs);
 }
 
 async function run(
   context: AndroidInventoryContext,
   executable: string,
   args: readonly string[],
+  timeoutMs = PROBE_TIMEOUT_MS,
 ): Promise<HostCommandResult> {
   try {
     return await context.host.commands.run(
@@ -257,7 +308,7 @@ async function run(
         executable,
         args,
         allowFailure: true,
-        timeoutMs: PROBE_TIMEOUT_MS,
+        timeoutMs,
       },
       context.scope.signal,
     );

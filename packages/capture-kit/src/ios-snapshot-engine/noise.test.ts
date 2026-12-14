@@ -2,8 +2,8 @@ import { describe, expect, test } from 'vitest';
 
 import type { RawSnapshotNode } from '@agent-device/kernel/snapshot';
 
-import { collectIosStructuralIdentifierSuppression } from '@agent-device/capture-kit/ios-snapshot-engine';
 import type { SnapshotTreeRuleContext } from '@agent-device/capture-kit/ios-snapshot-engine';
+import { collectIosStructuralIdentifierSuppression } from './noise-structural.ts';
 
 type ReadCounter = { reads: number };
 
@@ -75,6 +75,39 @@ describe('collectIosStructuralIdentifierSuppression', () => {
     collectIosStructuralIdentifierSuppression(nodes, context);
 
     expect(suppressed.sort((a, b) => a - b)).toEqual([1, 4, 7]);
+  });
+
+  test('keeps a childless identifier wrapper whose capture reported no hittability', () => {
+    const nodes: RawSnapshotNode[] = [
+      { index: 0, type: 'Application', label: 'App' },
+      { index: 1, parentIndex: 0, type: 'Other', identifier: 'members.count' },
+    ];
+
+    const unreported: number[] = [];
+    collectIosStructuralIdentifierSuppression(nodes, {
+      ...makeRuleContext(nodes),
+      suppressNode: (source) => unreported.push(source.index),
+    });
+    expect(unreported).toEqual([]);
+
+    const declared: number[] = [];
+    collectIosStructuralIdentifierSuppression(
+      [{ ...nodes[0]! }, { ...nodes[1]!, hittable: false }],
+      { ...makeRuleContext(nodes), suppressNode: (source) => declared.push(source.index) },
+    );
+    expect(declared).toEqual([1]);
+  });
+
+  test('delegates an identifier wrapper to its content even without a hittability verdict', () => {
+    const { nodes } = makeStructuralTree(1, 2);
+    const suppressed: number[] = [];
+
+    collectIosStructuralIdentifierSuppression(nodes, {
+      ...makeRuleContext(nodes),
+      suppressNode: (source) => suppressed.push(source.index),
+    });
+
+    expect(suppressed).toEqual([1]);
   });
 
   test('builds the child index once instead of per structural candidate', () => {

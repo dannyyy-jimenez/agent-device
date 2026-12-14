@@ -1,7 +1,4 @@
 import { PUBLIC_COMMANDS } from '@agent-device/command-registry/catalog';
-import { ANDROID_AUDIO_CONTRACT_EVIDENCE } from '../../../src/daemon/session-observability/__tests__/session-audio.coverage.ts';
-import { ANDROID_INSTALL_SOURCE_CONTRACT_EVIDENCE } from '../../../src/__tests__/install-source.coverage.ts';
-import { ANDROID_LIFECYCLE_CONTRACT_EVIDENCE } from '../provider-scenarios/android-lifecycle.coverage.ts';
 import {
   androidEmulator,
   iosSimulator,
@@ -14,16 +11,33 @@ import {
   type PublicCommand,
 } from './entries.ts';
 import {
+  ANDROID_ACTION_BUTTON_RUNTIME_CONTRACT_EVIDENCE,
+  ANDROID_AUDIO_CONTRACT_EVIDENCE,
+  ANDROID_AUDIT_CONTRACT_EVIDENCE,
   ANDROID_APPLICATION_LIFECYCLE_CONTRACT_EVIDENCE,
+  ANDROID_FOLD_RUNTIME_CONTRACT_EVIDENCE,
+  ANDROID_HARDWARE_BUTTON_RUNTIME_CONTRACT_EVIDENCE,
   ANDROID_HOVER_RUNTIME_CONTRACT_EVIDENCE,
+  ANDROID_INSTALL_SOURCE_CONTRACT_EVIDENCE,
+  ANDROID_LIFECYCLE_CONTRACT_EVIDENCE,
+  ANDROID_LOCK_SCREEN_CONTRACT_EVIDENCE,
+  ANDROID_SHAKE_RUNTIME_CONTRACT_EVIDENCE,
+  ANDROID_TELEPHONY_RUNTIME_CONTRACT_EVIDENCE,
   ANDROID_TV_REMOTE_RUNTIME_CONTRACT_EVIDENCE,
+  ANDROID_UNINSTALL_CONTRACT_EVIDENCE,
   ANDROID_VIEWPORT_RUNTIME_CONTRACT_EVIDENCE,
+  APPLE_ACTION_BUTTON_FACT_EVIDENCE,
+  APPLE_HARDWARE_BUTTON_FACT_EVIDENCE,
   APPLE_HOVER_DENIAL_EVIDENCE,
+  APPLE_LOCK_SCREEN_FACT_EVIDENCE,
+  APPLE_NAVIGATION_FACTS_EVIDENCE,
+  APPLE_SHAKE_FACT_EVIDENCE,
   LINUX_HOVER_DENIAL_EVIDENCE,
   LINUX_PROVIDER_EVIDENCE,
   LINUX_RUNTIME_EVIDENCE,
   TVOS_AUDIO_EVIDENCE,
   TVOS_REMOTE_EVIDENCE,
+  WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE,
 } from './evidence.ts';
 
 const C = PUBLIC_COMMANDS;
@@ -37,6 +51,10 @@ const C = PUBLIC_COMMANDS;
  * load time (`projectCoverage`), so adding a public command is one edit here rather than six
  * parallel edits in six manifests.
  *
+ * A gap row is exactly one of two kinds: a `known-gap` row is owed work and its builder pins the
+ * platform's open tracking issue; an `accepted-gap` row states a `reason` for why no evidence lane
+ * will cover it and has no tracking issue. `assertCoverageGapRowsAreOwned` enforces both.
+ *
  * `satisfies Record<PublicCommand, CommandCoverageDeclaration>` is the exhaustiveness check:
  * a command added to the catalog without a row here fails type-checking, and each platform's
  * coverage smoke test fails the same omission at runtime.
@@ -48,23 +66,24 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'inventory exposes generated recording and trace artifacts and one download consumes its entry',
     ),
     iosSimulator: iosSimulator.contract(
-      'src/daemon/__tests__/http-server-artifacts.test.ts',
+      'packages/daemon/src/server/__tests__/http-server-artifacts.test.ts',
       'daemon artifact inventory lists artifacts and downloads consume them',
       'daemon inventory exposes a typed non-empty artifact and its downloadable bytes',
     ),
     macos: macos.contract(
-      'src/daemon/__tests__/http-server-artifacts.test.ts',
+      'packages/daemon/src/server/__tests__/http-server-artifacts.test.ts',
       'daemon artifact inventory lists artifacts and downloads consume them',
       'daemon artifact inventory exposes downloadable files for the macOS session tooling',
     ),
     tvos: tvos.gap('No tvOS-specific artifact inventory command evidence exists yet'),
     web: web.contract(
-      'src/daemon/__tests__/request-router-artifacts-web.test.ts',
+      'packages/daemon/src/server/__tests__/request-router-artifacts-web.test.ts',
       'artifacts lists a daemon-tracked artifact produced during a web session',
       'daemon artifact listing round-trips a tracked artifact for a web-backed session',
     ),
-    linux: linux.gap(
-      'No Linux live command creates a downloadable daemon artifact for inventory yet',
+    linux: linux.accepted(
+      'No Linux live command creates a downloadable daemon artifact for inventory',
+      'The Linux lanes run the local CLI, where command outputs are caller-owned local paths; request finalization inventories a response artifact only when the request carries a client artifact path (remote transport) or it is the sparse-snapshot fallback screenshot, which no Linux lane observes, so a Linux lane cannot produce a downloadable inventory entry without a local-transport product decision.',
     ),
   },
   [C.devices]: {
@@ -107,13 +126,13 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'typed capability response includes fixture-driving commands',
     ),
     macos: macos.contract(
-      'src/daemon/session-lifecycle/internal/__tests__/session-capabilities.test.ts',
+      'packages/daemon/src/sessions/session-lifecycle/internal/__tests__/session-capabilities.test.ts',
       'capabilities preserves session-owned appstate for an active %s session',
       'the capabilities response projects exact runtime facts plus active macOS session state',
     ),
     tvos: tvos.gap('No tvOS-specific capabilities command evidence exists yet'),
     web: web.contract(
-      'src/daemon/session-lifecycle/internal/__tests__/session-capabilities.test.ts',
+      'packages/daemon/src/sessions/session-lifecycle/internal/__tests__/session-capabilities.test.ts',
       'capabilities omits apps when $label runtime facts deny the operation',
       'web capability projection reflects runtime-owned unsupported operations',
     ),
@@ -130,7 +149,10 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'smoke:inventory-install',
       'doctor discovers the installed fixture app',
     ),
-    macos: macos.gap('No command-specific macOS doctor evidence exists yet'),
+    macos: macos.accepted(
+      'No command-specific macOS doctor evidence exists',
+      'The doctor checks are daemon-owned host diagnostics — version, state dir, inventory probes, Metro — pinned platform-neutrally by the daemon doctor tests, and no macOS lane invokes the command: neither the System Settings replay nor the desktop and recording provider scenarios carry a doctor step.',
+    ),
     tvos: tvos.gap('No tvOS-specific doctor command evidence exists yet'),
     web: web.contract(
       'packages/platform-web/src/__tests__/doctor.test.ts',
@@ -154,7 +176,7 @@ const COMMAND_COVERAGE_DECLARATIONS = {
     ),
     tvos: tvos.gap('No tvOS-specific app inventory command evidence exists yet'),
     web: web.contract(
-      'src/daemon/session-lifecycle/internal/__tests__/session-capabilities.test.ts',
+      'packages/daemon/src/sessions/session-lifecycle/internal/__tests__/session-capabilities.test.ts',
       'capabilities omits apps when $label runtime facts deny the operation',
       'web runtime facts keep native app inventory unavailable',
     ),
@@ -174,7 +196,7 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'shutdown simulator boots again and inventory confirms it',
     ),
     macos: macos.contract(
-      'src/daemon/handlers/__tests__/session-boot-shutdown.test.ts',
+      'packages/daemon/src/sessions/handlers/__tests__/session-boot.test.ts',
       'boot rejects the macOS host boot cell after one facts inspection and before binding',
       'macOS boot is refused by the runtime fact before dispatch',
     ),
@@ -199,14 +221,20 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'full:device-lifecycle',
       'shutdown succeeds and inventory reports the selected simulator stopped',
     ),
-    macos: macos.gap('No command-specific macOS shutdown evidence exists yet'),
+    macos: macos.accepted(
+      'No command-specific macOS shutdown evidence exists',
+      'The Apple owner declares shutdownTarget unavailable on the macOS leaf (unsupported-platform-leaf): agent-device never powers off the host Mac it runs on, so the command refuses at admission and no lane will observe a successful macOS shutdown.',
+    ),
     tvos: tvos.gap('No tvOS-specific shutdown command evidence exists yet'),
     web: web.contract(
       'packages/platform-web/src/runtime.test.ts',
       'boot and shutdown report the runtime-owned unavailable readiness fact',
       'the web runtime fact rejects device shutdown',
     ),
-    linux: linux.gap('No Linux-specific shutdown command evidence exists yet'),
+    linux: linux.accepted(
+      'No Linux-specific shutdown command evidence exists',
+      'The Linux owner declares shutdownTarget unavailable (unsupported-platform-leaf): the Linux desktop is the host machine itself and agent-device never powers off the machine it runs on, so the command refuses at admission and no lane will observe a successful shutdown.',
+    ),
   },
   [C.appState]: {
     androidEmulator: androidEmulator.live(
@@ -275,7 +303,10 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'logs reports the runtime-owned unavailable app-log facts',
       'the web runtime fact rejects native app-log commands',
     ),
-    linux: linux.gap('No Linux-specific app-log command evidence exists yet'),
+    linux: linux.accepted(
+      'No Linux-specific app-log command evidence exists',
+      'The Linux runtime declares the whole app-log family unavailable (unsupported-platform-leaf) by owner decision: a Linux desktop session has no runtime-owned app log stream, so the command refuses at admission and no lane will observe a Linux app-log stream.',
+    ),
   },
   [C.events]: {
     androidEmulator: androidEmulator.live(
@@ -286,10 +317,13 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'full:observability-artifacts',
       'timeline contains commands from this session',
     ),
-    macos: macos.gap('No command-specific macOS event timeline evidence exists yet'),
+    macos: macos.accepted(
+      'No command-specific macOS event timeline evidence exists',
+      'The events timeline is daemon-owned session bookkeeping, pinned by request-router-events.test.ts for a daemon-backed web session, and no macOS lane invokes the command: neither the System Settings replay nor the desktop and recording provider scenarios carry an events step.',
+    ),
     tvos: tvos.gap('No tvOS-specific session-event command evidence exists yet'),
     web: web.contract(
-      'src/daemon/__tests__/request-router-events.test.ts',
+      'packages/daemon/src/server/__tests__/request-router-events.test.ts',
       'events reads the daemon-owned session timeline for a web-backed session',
       'the session-owned event timeline works the same for a web-backed session as any other platform',
     ),
@@ -326,12 +360,12 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'host audio probing has an Android-emulator session contract',
     ),
     iosSimulator: iosSimulator.contract(
-      'src/daemon/session-observability/internal/__tests__/session-audio.test.ts',
+      'packages/daemon/src/sessions/session-observability/internal/__tests__/session-audio.test.ts',
       'audio probe starts host helper for iOS simulator audio',
       'host audio permission and probe lifecycle; ScreenCaptureKit is not available on hosted CI',
     ),
     macos: macos.contract(
-      'src/daemon/session-observability/internal/__tests__/session-audio.test.ts',
+      'packages/daemon/src/sessions/session-observability/internal/__tests__/session-audio.test.ts',
       'audio probe start binds once, adopts the durable handle, and answers from it',
       'macOS audio probe starts the ScreenCaptureKit helper and reports its backend',
     ),
@@ -342,7 +376,7 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'host-dependent',
     ),
     web: web.contract(
-      'src/daemon/session-observability/internal/__tests__/session-audio.test.ts',
+      'packages/daemon/src/sessions/session-observability/internal/__tests__/session-audio.test.ts',
       'audio probe forwards daemon millisecond timing to the web query operation',
       'web audio probe forwards typed duration and bucket values',
     ),
@@ -364,7 +398,7 @@ const COMMAND_COVERAGE_DECLARATIONS = {
     macos: macos.gap('No command-specific macOS replay evidence exists beyond the suite runner'),
     tvos: tvos.gap('No tvOS-specific replay command evidence exists yet'),
     web: web.contract(
-      'src/daemon/handlers/__tests__/session-command-replay.test.ts',
+      'packages/daemon/src/sessions/handlers/__tests__/session-command-replay.test.ts',
       'replay inherits the parent web platform selector for each invoked step',
       'replay re-invokes each recorded step with no platform branch, so a web selector threads through unchanged',
     ),
@@ -383,8 +417,9 @@ const COMMAND_COVERAGE_DECLARATIONS = {
     ),
     macos: macos.gap('No command-specific macOS test-suite evidence exists yet'),
     tvos: tvos.gap('No tvOS-specific test-suite command evidence exists yet'),
-    web: web.gap(
-      "Web test-suite execution has no executable web evidence: ReplayTestPlatform = Exclude<PlatformSelector, 'web'> structurally excludes web from the declared-platform filter, so `test --platform web` can never select a script (proven by a regression test in session-command-replay.test.ts) — that is evidence of what the command cannot do, not that it works on web",
+    web: web.accepted(
+      'No command-specific web test-suite evidence exists',
+      "ReplayTestPlatform = Exclude<PlatformSelector, 'web'> structurally excludes web from the declared-platform filter, so `test --platform web` can never select a script (proven by a regression test in session-command-replay.test.ts); there is no successful web test-suite execution for any lane to observe, and adding web replay-test support is a product decision, not scheduled work.",
     ),
     linux: linux.commandEvidenceLive(
       'the command-evidence lane runs a dedicated Linux script as a test suite',
@@ -405,13 +440,13 @@ const COMMAND_COVERAGE_DECLARATIONS = {
     ),
     tvos: tvos.gap('No tvOS-specific clipboard command evidence exists yet'),
     web: web.contract(
-      'packages/platform-web/src/runtime.test.ts',
-      'clipboard, the app switcher, app events, settings and alerts carry no web bucket',
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.path,
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.test,
       'the exact-owner runtime fact rejects native clipboard operations on the web target',
     ),
     linux: linux.contract(
       'packages/platform-linux/src/__tests__/clipboard.test.ts',
-      'writeLinuxClipboard uses xclip with stdin on X11',
+      'writeLinuxClipboard pipes the text to xclip on X11',
       'Linux clipboard writes through the supported X11 host-tool seam',
     ),
   },
@@ -422,16 +457,16 @@ const COMMAND_COVERAGE_DECLARATIONS = {
     ),
     iosSimulator: iosSimulator.live(
       'smoke:form-input',
-      'real keyboard dismissal reports dismissed=true and visible=false',
+      'a Done return key is refused by dismiss untapped and hidden by enter',
     ),
     macos: macos.contract(
-      'packages/platform-apple/src/runtime.test.ts',
-      'classifies back/home/app-switcher/orientation/tv-remote/keyboard facts for the %s leaf',
+      APPLE_NAVIGATION_FACTS_EVIDENCE.path,
+      APPLE_NAVIGATION_FACTS_EVIDENCE.test,
       'the exact-owner runtime fact rejects keyboard actions on the macOS AppKit desktop leaf',
     ),
     tvos: tvos.contract(
-      'packages/platform-apple/src/runtime.test.ts',
-      'classifies back/home/app-switcher/orientation/tv-remote/keyboard facts for the %s leaf',
+      APPLE_NAVIGATION_FACTS_EVIDENCE.path,
+      APPLE_NAVIGATION_FACTS_EVIDENCE.test,
       'the exact-owner runtime fact rejects keyboard input on the tvOS focus-only leaf',
     ),
     web: web.contract(
@@ -469,7 +504,10 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'install and reinstall share the runtime-owned unavailable deploy fact',
       'the web runtime fact rejects native app installation',
     ),
-    linux: linux.gap('No Linux-specific application installation command evidence exists yet'),
+    linux: linux.accepted(
+      'No Linux-specific application installation command evidence exists',
+      'The Linux owner declares the app-deployment family unavailable (unsupported-platform-leaf): a Linux desktop app is launched by name through the desktop interactor and there is no installable package model, so the command refuses at admission and no lane will observe a Linux install.',
+    ),
   },
   [C.reinstall]: {
     androidEmulator: androidEmulator.contract(
@@ -495,7 +533,40 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'install and reinstall share the runtime-owned unavailable deploy fact',
       'the web runtime fact rejects native app reinstallation',
     ),
-    linux: linux.gap('No Linux-specific application reinstallation command evidence exists yet'),
+    linux: linux.accepted(
+      'No Linux-specific application reinstallation command evidence exists',
+      'Reinstall reuses the app-deployment family the Linux runtime declares unavailable (unsupported-platform-leaf): there is no installable package model for the desktop interactor to reinstall, so the command refuses at admission and no lane will observe a Linux reinstall.',
+    ),
+  },
+  [C.uninstall]: {
+    androidEmulator: androidEmulator.contract(
+      ANDROID_UNINSTALL_CONTRACT_EVIDENCE,
+      'scripted ADB scenario removes an installed package and skips adb for a missing one',
+    ),
+    iosSimulator: iosSimulator.contract(
+      'packages/platform-apple/src/deployment/runtime.test.ts',
+      'uninstall on the %s removes an installed bundle and skips a missing one',
+      'simctl uninstall dispatch through the shared Apple deployment operations',
+    ),
+    macos: macos.contract(
+      'packages/platform-apple/src/deployment/runtime.test.ts',
+      'classifies deployment facts for the %s denominator cell',
+      'Apple deployment facts close application uninstall on the macOS host',
+    ),
+    tvos: tvos.contract(
+      'packages/platform-apple/src/deployment/runtime.test.ts',
+      'classifies deployment facts for the %s denominator cell',
+      'shared Apple deployment facts admit app uninstall on tvOS simulators',
+    ),
+    web: web.contract(
+      'packages/platform-web/src/runtime.test.ts',
+      'uninstall reports the runtime-owned unavailable uninstall fact',
+      'the web runtime fact rejects native app uninstall',
+    ),
+    linux: linux.accepted(
+      'No Linux-specific application uninstall command evidence exists',
+      'Uninstall belongs to the app-deployment family the Linux runtime declares unavailable (unsupported-platform-leaf): a Linux desktop app is launched by name and there is no installed package model to remove, so the command refuses at admission and no lane will observe a Linux uninstall.',
+    ),
   },
   [C.push]: {
     androidEmulator: androidEmulator.live(
@@ -503,9 +574,9 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'typed broadcast extras are persisted by the fixture receiver and rendered after refresh',
     ),
     iosSimulator: iosSimulator.contract(
-      'packages/platform-apple/src/core/__tests__/apps.test.ts',
-      'pushIosNotification uses simctl push with temporary payload file',
-      'simctl push dispatch; fixture has no notification entitlement or UI oracle',
+      'packages/platform-apple/src/deployment/runtime.test.ts',
+      'exposes only fact-admitted Apple deployment operations',
+      'simctl push dispatch through the shared Apple deployment operations; fixture has no notification entitlement or UI oracle',
     ),
     macos: macos.contract(
       'packages/platform-apple/src/deployment/runtime.test.ts',
@@ -522,7 +593,10 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'push reports the runtime-owned unavailable readiness and push facts',
       'the web runtime fact rejects native push notification delivery',
     ),
-    linux: linux.gap('No Linux-specific push delivery command evidence exists yet'),
+    linux: linux.accepted(
+      'No Linux-specific push delivery command evidence exists',
+      'The Linux runtime declares push delivery unavailable (unsupported-platform-leaf): the desktop interactor has no OS push channel to deliver through, so the command refuses at admission and no lane will observe a Linux push delivery.',
+    ),
   },
   [C.triggerAppEvent]: {
     androidEmulator: androidEmulator.contract(
@@ -534,14 +608,14 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'custom-scheme event name and JSON payload render in the fixture',
     ),
     macos: macos.contract(
-      'src/daemon/app-event-delivery.test.ts',
+      'packages/daemon/src/execution/app-events.test.ts',
       'trigger-app-event supports macOS and prefers macOS template',
       'macOS app-event dispatch selects the macOS URL template',
     ),
     tvos: tvos.gap('No tvOS-specific app-event command evidence exists yet'),
     web: web.contract(
-      'packages/platform-web/src/runtime.test.ts',
-      'clipboard, the app switcher, app events, settings and alerts carry no web bucket',
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.path,
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.test,
       'the exact-owner runtime fact rejects native app-event delivery on the web target',
     ),
     linux: linux.contract(
@@ -577,7 +651,7 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'Android prepare fails closed through its unavailable prepareAppleRunner fact',
     ),
     iosSimulator: iosSimulator.workflowLive(
-      '.github/workflows/ios.yml',
+      '.github/actions/smoke-ios-run/action.yml',
       'Preflight iOS runner through public CLI',
       'cached XCTest runner is prepared once before Settings and fixture suites',
     ),
@@ -609,7 +683,7 @@ const COMMAND_COVERAGE_DECLARATIONS = {
     macos: macos.gap('No command-specific macOS batch evidence exists yet'),
     tvos: tvos.gap('No tvOS-specific batch command evidence exists yet'),
     web: web.contract(
-      'src/daemon/session-lifecycle/internal/__tests__/session-devices-batch-runtime.test.ts',
+      'packages/daemon/src/sessions/session-lifecycle/internal/__tests__/session-devices-batch-runtime.test.ts',
       'batch step forwards the parent web platform selector to each invoked step',
       'batch re-invokes each step through the normal dispatcher with no platform branch, so a web selector threads through unchanged',
     ),
@@ -627,9 +701,9 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'session inventory proves the app lease is removed',
     ),
     macos: macos.contract(
-      'src/daemon/handlers/__tests__/session-relaunch-close.test.ts',
-      'close on macOS session stops runner and dismisses automation alert before delete',
-      'macOS close stops the runner, dismisses automation state, and deletes the session',
+      'packages/platform-apple/src/lifecycle-relaunch-close.test.ts',
+      'close finalization releases the runner before it dismisses close alerts',
+      'macOS close stops the runner and then dismisses automation state; the daemon close tests own the session deletion',
     ),
     tvos: tvos.contract(
       TVOS_REMOTE_EVIDENCE.path,
@@ -680,6 +754,28 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'the command-evidence lane observes a non-empty calculator snapshot mutation',
     ),
   },
+  [C.audit]: {
+    androidEmulator: androidEmulator.contract(
+      ANDROID_AUDIT_CONTRACT_EVIDENCE,
+      'audit converts captured pixels to dp with the captured display density',
+    ),
+    iosSimulator: iosSimulator.contract(
+      'test/integration/provider-scenarios/ios-audit.test.ts',
+      'Provider-backed integration audit publishes pinned finding refs and keeps stale plain refs refused',
+      'audit publishes pinned finding refs the next press accepts and keeps stale plain refs refused',
+    ),
+    macos: macos.gap('No macOS audit evidence exists yet'),
+    tvos: tvos.gap('No tvOS audit evidence exists yet'),
+    web: web.contract(
+      'packages/capture-kit/src/snapshot/__tests__/snapshot-audit.test.ts',
+      'audits web ARIA roles for names and coverage but not size',
+      'audit reads web ARIA roles for names and coverage and reports a size limitation',
+    ),
+    linux: linux.accepted(
+      'No Linux-specific audit evidence exists',
+      'Linux rects carry no point or dp unit, so audit would check only names and coverage there, and no lane observes Linux audit findings.',
+    ),
+  },
   [C.wait]: {
     androidEmulator: androidEmulator.live(
       'smoke:automation-system',
@@ -714,8 +810,8 @@ const COMMAND_COVERAGE_DECLARATIONS = {
     ),
     tvos: tvos.gap('No tvOS-specific alert command evidence exists yet'),
     web: web.contract(
-      'packages/platform-web/src/runtime.test.ts',
-      'clipboard, the app switcher, app events, settings and alerts carry no web bucket',
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.path,
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.test,
       'the exact-owner runtime fact rejects native alert handling on the web target',
     ),
     linux: linux.contract(
@@ -739,8 +835,8 @@ const COMMAND_COVERAGE_DECLARATIONS = {
     ),
     tvos: tvos.gap('No tvOS-specific settings command evidence exists yet'),
     web: web.contract(
-      'packages/platform-web/src/runtime.test.ts',
-      'clipboard, the app switcher, app events, settings and alerts carry no web bucket',
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.path,
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.test,
       'the exact-owner runtime fact rejects native device settings on the web target',
     ),
     linux: linux.contract(
@@ -758,7 +854,10 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'full:observability-artifacts',
       'Release fixture returns typed detected=false and dismissed=false overlay state',
     ),
-    macos: macos.gap('No command-specific macOS React Native inspection evidence exists yet'),
+    macos: macos.accepted(
+      'No command-specific macOS React Native inspection evidence exists',
+      "react-native dismiss-overlay only answers meaningfully on a surface that carries a React Native overlay, the repository's React Native overlay evidence runs on iOS simulators and Android emulators, and no macOS lane invokes the command: neither the System Settings replay nor the desktop and recording provider scenarios carry a react-native step.",
+    ),
     tvos: tvos.gap('No tvOS-specific React Native inspection command evidence exists yet'),
     // R61: no owner fact refuses this command on a browser — its whole device work is one bound
     // `tapPoint` the web target admits — so it now runs and reports that no overlay is present.
@@ -782,8 +881,8 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'short visible fixture mutation produces a non-empty playable Android MP4',
     ),
     iosSimulator: iosSimulator.live(
-      'full:observability-artifacts',
-      'visible mutation produces a playable MP4',
+      'smoke:capture-close',
+      'active-session recording captures a visible mutation into a playable MP4',
     ),
     macos: macos.live(
       'provider:macos-recording',
@@ -795,7 +894,10 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'start web recording',
       'web recording starts and stops through the scoped provider',
     ),
-    linux: linux.gap('No Linux-specific recording command evidence exists yet'),
+    linux: linux.accepted(
+      'No Linux-specific recording command evidence exists',
+      'The Linux runtime declares the screen-recording family unavailable (unsupported-platform-leaf): there is no Linux capture pipeline, so the command refuses at admission and no lane will produce a playable Linux recording.',
+    ),
   },
   [C.trace]: {
     androidEmulator: androidEmulator.live(
@@ -806,14 +908,20 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'full:observability-artifacts',
       'typed start/stop lifecycle retains the requested path and captures non-empty diagnostics',
     ),
-    macos: macos.gap('No command-specific macOS trace evidence exists yet'),
+    macos: macos.accepted(
+      'No command-specific macOS trace evidence exists',
+      'trace never binds a device runtime: handleTraceCommand carries no bindDevice or inspectFacts call, its start/stop bookkeeping is pinned by the daemon trace-runtime tests, and no macOS lane invokes the command: neither the System Settings replay nor the desktop and recording provider scenarios carry a trace step.',
+    ),
     tvos: tvos.gap('No tvOS-specific trace command evidence exists yet'),
     web: web.contract(
-      'src/daemon/handlers/__tests__/trace-runtime.test.ts',
+      'packages/daemon/src/sessions/handlers/__tests__/trace-runtime.test.ts',
       'starts and stops one trace through the session-owned trace slot on a web session',
       'session-scoped trace start/stop bookkeeping works the same for a web session as any other platform',
     ),
-    linux: linux.gap('No Linux-specific trace command evidence exists yet'),
+    linux: linux.accepted(
+      'No Linux-specific trace command evidence exists',
+      'trace never binds a device runtime: handleTraceCommand carries no bindDevice or inspectFacts call and its start/stop bookkeeping is pinned by the daemon trace-runtime tests, and no Linux lane invokes the command: neither the replay script nor the command-evidence lane carries a trace step.',
+    ),
   },
   [C.find]: {
     androidEmulator: androidEmulator.live(
@@ -847,7 +955,7 @@ const COMMAND_COVERAGE_DECLARATIONS = {
     // Promoted from command-contract to live: the desktop replay now clicks a resolved digit
     // button on real Linux hardware and the downstream wait only passes if the click landed
     // (formerly missed — AT-SPI extents were computed screen-absolute-wrong under GTK4; see
-    // linux/atspi-dump.py).
+    // packages/platform-linux/linux/atspi-dump.py).
     linux: linux.replayLive('the Linux desktop replay clicks a resolved calculator digit button'),
   },
   [C.fill]: {
@@ -881,8 +989,8 @@ const COMMAND_COVERAGE_DECLARATIONS = {
     tvos: tvos.gap('No tvOS-specific long-press command evidence exists yet'),
     web: web.contract(
       'packages/platform-web/src/runtime.ts',
-      'longPress: readinessUnavailable',
-      'the web runtime fact rejects touch long-press input',
+      'longPress: holdUnavailable',
+      'the web runtime fact declines the timed hold as a platform leaf',
     ),
     linux: linux.contract(
       LINUX_PROVIDER_EVIDENCE.path,
@@ -964,7 +1072,8 @@ const COMMAND_COVERAGE_DECLARATIONS = {
     ),
     // Promoted from command-contract to live: GTK4 gnome-calculator's entry previously exposed no
     // Text-interface content to selectors (a PyGObject binding call-pattern bug — see
-    // linux/atspi-dump.py), so no tree-level assertion could hold. Fixed, so the desktop replay's
+    // packages/platform-linux/linux/atspi-dump.py), so no tree-level assertion could hold. Fixed,
+    // so the desktop replay's
     // typed calculation now has a real wait assertion on the computed result.
     linux: linux.replayLive(
       'the Linux desktop replay types a calculation and its result is selectable',
@@ -1047,12 +1156,12 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'fixture gesture counters prove pan/fling/pinch/rotate',
     ),
     macos: macos.contract(
-      'packages/platform-apple/src/core/__tests__/interactions.test.ts',
+      'packages/platform-apple/src/interactions.test.ts',
       'performGestureApple composes macOS one-contact plans with the drag executor',
       'macOS gesture dispatch preserves the one-contact drag plan',
     ),
     tvos: tvos.contract(
-      'src/daemon/__tests__/gesture-admission-parity.test.ts',
+      'src/platform-runtime-gateway-gesture-admission.test.ts',
       'TV, spatial, watch, desktop, Linux, and web gesture policy stays explicit',
       'the typed Apple gesture policy refuses tvOS multi-touch while preserving the narrower gesture contract',
     ),
@@ -1079,8 +1188,8 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'fixture AppState becomes non-active and system pixels replace foreground pixels',
     ),
     macos: macos.contract(
-      'packages/platform-apple/src/runtime.test.ts',
-      'classifies back/home/app-switcher/orientation/tv-remote/keyboard facts for the %s leaf',
+      APPLE_NAVIGATION_FACTS_EVIDENCE.path,
+      APPLE_NAVIGATION_FACTS_EVIDENCE.test,
       'the exact-owner runtime fact rejects mobile Home navigation on the macOS leaf, which drives an already-running app with no springboard',
     ),
     tvos: tvos.contract(
@@ -1105,18 +1214,18 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'Android tv-remote admission is owned by its exact-owner runtime fact: available only for a real Android TV target, not the mobile emulator',
     ),
     iosSimulator: iosSimulator.contract(
-      'packages/platform-apple/src/runtime.test.ts',
-      'classifies back/home/app-switcher/orientation/tv-remote/keyboard facts for the %s leaf',
+      APPLE_NAVIGATION_FACTS_EVIDENCE.path,
+      APPLE_NAVIGATION_FACTS_EVIDENCE.test,
       'tv-remote admission is owned by its exact-owner runtime fact: available only for the tvOS leaf, not the iOS mobile simulator',
     ),
     macos: macos.contract(
-      'packages/platform-apple/src/runtime.test.ts',
-      'classifies back/home/app-switcher/orientation/tv-remote/keyboard facts for the %s leaf',
+      APPLE_NAVIGATION_FACTS_EVIDENCE.path,
+      APPLE_NAVIGATION_FACTS_EVIDENCE.test,
       'the exact-owner runtime fact admits TV remote input only for the tvOS leaf, not macOS',
     ),
     tvos: tvos.contract(
-      'packages/platform-apple/src/runtime.test.ts',
-      'classifies back/home/app-switcher/orientation/tv-remote/keyboard facts for the %s leaf',
+      APPLE_NAVIGATION_FACTS_EVIDENCE.path,
+      APPLE_NAVIGATION_FACTS_EVIDENCE.test,
       'the exact-owner runtime fact admits tv-remote for the tvOS leaf, which drives navigation through XCUIRemote presses',
     ),
     web: web.contract(
@@ -1140,13 +1249,13 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'native runner reads back exact landscape-left and portrait device states',
     ),
     macos: macos.contract(
-      'packages/platform-apple/src/runtime.test.ts',
-      'classifies back/home/app-switcher/orientation/tv-remote/keyboard facts for the %s leaf',
+      APPLE_NAVIGATION_FACTS_EVIDENCE.path,
+      APPLE_NAVIGATION_FACTS_EVIDENCE.test,
       'the exact-owner runtime fact rejects device orientation changes on the macOS leaf',
     ),
     tvos: tvos.contract(
-      'packages/platform-apple/src/runtime.test.ts',
-      'classifies back/home/app-switcher/orientation/tv-remote/keyboard facts for the %s leaf',
+      APPLE_NAVIGATION_FACTS_EVIDENCE.path,
+      APPLE_NAVIGATION_FACTS_EVIDENCE.test,
       'the exact-owner runtime fact rejects device orientation changes on the tvOS leaf',
     ),
     web: web.contract(
@@ -1219,7 +1328,7 @@ const COMMAND_COVERAGE_DECLARATIONS = {
     macos: macos.gap('No command-specific macOS focus evidence exists yet'),
     tvos: tvos.gap('No tvOS-specific focus command evidence exists yet'),
     web: web.contract(
-      'src/core/__tests__/web-interactor.test.ts',
+      'packages/platform-web/src/interactor.test.ts',
       'web interactor delegates first-slice operations to the scoped provider',
       'web focus delegates to the scoped provider click primitive',
     ),
@@ -1251,7 +1360,7 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'Android viewport fails closed through its unavailable exact-owner runtime fact',
     ),
     iosSimulator: iosSimulator.contract(
-      'src/daemon/__tests__/viewport-runtime.test.ts',
+      'packages/daemon/src/execution/__tests__/viewport-runtime.test.ts',
       'rejects an unavailable exact-owner fact before binding',
       'iOS viewport fails closed through its unavailable exact-owner runtime fact',
     ),
@@ -1278,20 +1387,206 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'app switcher covers fixture controls and differs from Home before restoration',
     ),
     macos: macos.contract(
-      'packages/platform-apple/src/runtime.test.ts',
-      'classifies back/home/app-switcher/orientation/tv-remote/keyboard facts for the %s leaf',
+      APPLE_NAVIGATION_FACTS_EVIDENCE.path,
+      APPLE_NAVIGATION_FACTS_EVIDENCE.test,
       'the exact-owner runtime fact rejects app-switcher navigation on the macOS host leaf',
     ),
     tvos: tvos.gap('No tvOS-specific app-switcher command evidence exists yet'),
     web: web.contract(
-      'packages/platform-web/src/runtime.test.ts',
-      'clipboard, the app switcher, app events, settings and alerts carry no web bucket',
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.path,
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.test,
       'the exact-owner runtime fact rejects native app-switcher navigation on the web target',
     ),
     linux: linux.contract(
       LINUX_RUNTIME_EVIDENCE.path,
       LINUX_RUNTIME_EVIDENCE.test,
       'the exact-owner runtime fact rejects native app-switcher navigation on Linux',
+    ),
+  },
+  [C.actionButton]: {
+    androidEmulator: androidEmulator.contract(
+      ANDROID_ACTION_BUTTON_RUNTIME_CONTRACT_EVIDENCE,
+      'the Android runtime fact refuses an iPhone Action Button press on every kind',
+    ),
+    iosSimulator: iosSimulator.contract(
+      APPLE_ACTION_BUTTON_FACT_EVIDENCE.path,
+      APPLE_ACTION_BUTTON_FACT_EVIDENCE.test,
+      'the iOS simulator leaf advertises the Action Button press and binds it',
+    ),
+    macos: macos.contract(
+      APPLE_ACTION_BUTTON_FACT_EVIDENCE.path,
+      APPLE_ACTION_BUTTON_FACT_EVIDENCE.test,
+      'the exact-owner runtime fact refuses action-button on the macOS host leaf',
+    ),
+    tvos: tvos.contract(
+      APPLE_ACTION_BUTTON_FACT_EVIDENCE.path,
+      APPLE_ACTION_BUTTON_FACT_EVIDENCE.test,
+      'the exact-owner runtime fact refuses action-button on the tvOS leaf, whose remote has no such control',
+    ),
+    web: web.contract(
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.path,
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.test,
+      'the exact-owner runtime fact refuses an Action Button press on the web target',
+    ),
+    linux: linux.contract(
+      LINUX_RUNTIME_EVIDENCE.path,
+      LINUX_RUNTIME_EVIDENCE.test,
+      'the exact-owner runtime fact refuses an Action Button press on the Linux desktop',
+    ),
+  },
+  [C.shake]: {
+    androidEmulator: androidEmulator.contract(
+      ANDROID_SHAKE_RUNTIME_CONTRACT_EVIDENCE,
+      'the Android emulator advertises the console accelerometer shake and binds it; a physical device is refused by the fact',
+    ),
+    iosSimulator: iosSimulator.contract(
+      APPLE_SHAKE_FACT_EVIDENCE.path,
+      APPLE_SHAKE_FACT_EVIDENCE.test,
+      'the iOS simulator leaf advertises the simctl shake notification and binds it',
+    ),
+    macos: macos.contract(
+      APPLE_SHAKE_FACT_EVIDENCE.path,
+      APPLE_SHAKE_FACT_EVIDENCE.test,
+      'the exact-owner runtime fact refuses shake on the macOS host leaf',
+    ),
+    tvos: tvos.contract(
+      APPLE_SHAKE_FACT_EVIDENCE.path,
+      APPLE_SHAKE_FACT_EVIDENCE.test,
+      'the exact-owner runtime fact refuses shake on the tvOS leaf, which has no shake motion event',
+    ),
+    web: web.contract(
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.path,
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.test,
+      'the exact-owner runtime fact refuses shake on the web target',
+    ),
+    linux: linux.contract(
+      LINUX_RUNTIME_EVIDENCE.path,
+      LINUX_RUNTIME_EVIDENCE.test,
+      'the exact-owner runtime fact refuses shake on the Linux desktop',
+    ),
+  },
+  [C.hardwareButton]: {
+    androidEmulator: androidEmulator.contract(
+      ANDROID_HARDWARE_BUTTON_RUNTIME_CONTRACT_EVIDENCE,
+      'Android admits the hardware-button facts for every named key on phones and tablets through the keyevent path and refuses a TV target with a pointer to tv-remote',
+    ),
+    iosSimulator: iosSimulator.contract(
+      APPLE_HARDWARE_BUTTON_FACT_EVIDENCE.path,
+      APPLE_HARDWARE_BUTTON_FACT_EVIDENCE.test,
+      'the exact-owner runtime fact refuses hardware-button volume on the simulator leaf (XCUIDevice exposes no volume press there) and power and the extended keys on every leaf',
+    ),
+    macos: macos.contract(
+      APPLE_HARDWARE_BUTTON_FACT_EVIDENCE.path,
+      APPLE_HARDWARE_BUTTON_FACT_EVIDENCE.test,
+      'the exact-owner runtime fact refuses hardware-button on the macOS host leaf',
+    ),
+    tvos: tvos.contract(
+      APPLE_HARDWARE_BUTTON_FACT_EVIDENCE.path,
+      APPLE_HARDWARE_BUTTON_FACT_EVIDENCE.test,
+      'the exact-owner runtime fact refuses hardware-button on the tvOS leaf, whose remote has its own command family',
+    ),
+    web: web.contract(
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.path,
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.test,
+      'the exact-owner runtime fact refuses a hardware-button press on the web target',
+    ),
+    linux: linux.contract(
+      LINUX_RUNTIME_EVIDENCE.path,
+      LINUX_RUNTIME_EVIDENCE.test,
+      'the exact-owner runtime fact refuses a hardware-button press on every Linux leaf',
+    ),
+  },
+  [C.lockScreen]: {
+    androidEmulator: androidEmulator.contract(
+      ANDROID_LOCK_SCREEN_CONTRACT_EVIDENCE,
+      'the Android emulator locks with KEYCODE_SLEEP, unlocks with KEYCODE_WAKEUP and wm dismiss-keyguard, and refuses a PIN lock before sending anything',
+    ),
+    iosSimulator: iosSimulator.contract(
+      'test/integration/provider-scenarios/ios-lock-screen.test.ts',
+      'Provider-backed integration iOS lock-screen sends lockScreen and unlockScreen to the runner and reads status on the host, without activating the app',
+      'the iOS simulator leaf sends the lock and unlock runner commands and reads status with notifyutil on the host, without activating the session app',
+    ),
+    macos: macos.contract(
+      APPLE_LOCK_SCREEN_FACT_EVIDENCE.path,
+      APPLE_LOCK_SCREEN_FACT_EVIDENCE.test,
+      'the exact-owner runtime fact refuses lock-screen on the macOS host leaf',
+    ),
+    tvos: tvos.contract(
+      APPLE_LOCK_SCREEN_FACT_EVIDENCE.path,
+      APPLE_LOCK_SCREEN_FACT_EVIDENCE.test,
+      'the exact-owner runtime fact refuses lock-screen on the tvOS leaf',
+    ),
+    web: web.contract(
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.path,
+      WEB_SYSTEM_SURFACE_DENIAL_EVIDENCE.test,
+      'the exact-owner runtime fact refuses lock-screen on the web target',
+    ),
+    linux: linux.contract(
+      LINUX_RUNTIME_EVIDENCE.path,
+      LINUX_RUNTIME_EVIDENCE.test,
+      'the exact-owner runtime fact refuses lock-screen on the Linux desktop',
+    ),
+  },
+  [C.fold]: {
+    androidEmulator: androidEmulator.contract(
+      ANDROID_FOLD_RUNTIME_CONTRACT_EVIDENCE,
+      'the Android emulator advertises the hinge pose and binds it; a phone profile is refused by the operation itself, a physical device by the fact',
+    ),
+    iosSimulator: iosSimulator.contract(
+      'packages/platform-apple/src/runtime.test.ts',
+      'classifies the fold fact for the %s leaf',
+      'the iOS simulator leaf advertises the hinge pose and binds it; a single-panel simulator is refused by the operation itself',
+    ),
+    macos: macos.contract(
+      'packages/platform-apple/src/runtime.test.ts',
+      'classifies the fold fact for the %s leaf',
+      'the exact-owner runtime fact refuses fold on the macOS host leaf, which is not a simulator',
+    ),
+    tvos: tvos.contract(
+      'packages/platform-apple/src/runtime.test.ts',
+      'classifies the fold fact for the %s leaf',
+      'the exact-owner runtime fact refuses fold on the tvOS leaf, which has no hinge',
+    ),
+    web: web.contract(
+      'packages/platform-web/src/runtime.test.ts',
+      'clipboard, the app switcher, app events, settings and alerts carry no web bucket',
+      'the exact-owner runtime fact refuses a hinge pose on the web target',
+    ),
+    linux: linux.contract(
+      LINUX_RUNTIME_EVIDENCE.path,
+      LINUX_RUNTIME_EVIDENCE.test,
+      'the exact-owner runtime fact refuses a hinge pose on the Linux desktop',
+    ),
+  },
+  [C.telephony]: {
+    androidEmulator: androidEmulator.contract(
+      ANDROID_TELEPHONY_RUNTIME_CONTRACT_EVIDENCE,
+      'the Android emulator advertises the console telephony event and binds it; a physical device is refused by the fact',
+    ),
+    iosSimulator: iosSimulator.contract(
+      'packages/platform-apple/src/runtime.test.ts',
+      'refuses the telephony fact for the %s leaf',
+      'the exact-owner runtime fact refuses a simulated call or SMS on the iOS simulator leaf',
+    ),
+    macos: macos.contract(
+      'packages/platform-apple/src/runtime.test.ts',
+      'refuses the telephony fact for the %s leaf',
+      'the exact-owner runtime fact refuses a simulated call or SMS on the macOS host leaf',
+    ),
+    tvos: tvos.contract(
+      'packages/platform-apple/src/runtime.test.ts',
+      'refuses the telephony fact for the %s leaf',
+      'the exact-owner runtime fact refuses a simulated call or SMS on the tvOS leaf',
+    ),
+    web: web.contract(
+      'packages/platform-web/src/runtime.test.ts',
+      'clipboard, the app switcher, app events, settings and alerts carry no web bucket',
+      'the exact-owner runtime fact refuses a simulated call or SMS on the web target',
+    ),
+    linux: linux.contract(
+      LINUX_RUNTIME_EVIDENCE.path,
+      LINUX_RUNTIME_EVIDENCE.test,
+      'the exact-owner runtime fact refuses a simulated call or SMS on the Linux desktop',
     ),
   },
   [C.installFromSource]: {
@@ -1319,7 +1614,10 @@ const COMMAND_COVERAGE_DECLARATIONS = {
       'install-from-source reports the runtime-owned unavailable materialize and deploy facts',
       'the web runtime fact rejects source-based app installation',
     ),
-    linux: linux.gap('No Linux-specific source-install command evidence exists yet'),
+    linux: linux.accepted(
+      'No Linux-specific source-install command evidence exists',
+      'Source installation runs through the app-deployment family the Linux runtime declares unavailable (unsupported-platform-leaf): the desktop has no materialized-app install route to source from, so the command refuses at admission and no lane will observe a Linux source install.',
+    ),
   },
 } satisfies Record<PublicCommand, CommandCoverageDeclaration>;
 

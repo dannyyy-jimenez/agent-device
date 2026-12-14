@@ -18,6 +18,15 @@
     "expectedIntersection": { "x": 48, "y": 880, "width": 1110, "height": 156 }
   },
   {
+    "name": "iOS physical 3x capture (iPhone 12): a fractional points rect scales by imgW/bounds.width and rounds",
+    "space": "viewport-points",
+    "bounds": { "x": 0, "y": 0, "width": 390, "height": 844 },
+    "rect": { "x": 255.6667, "y": 73.6667, "width": 54.3333, "height": 14.3333 },
+    "image": { "width": 1170, "height": 2532 },
+    "expectedProjection": { "x": 767, "y": 221, "width": 163, "height": 43 },
+    "expectedIntersection": { "x": 767, "y": 221, "width": 163, "height": 43 }
+  },
+  {
     "name": "Android: device-pixel rects project 1:1 with no bounds lookup",
     "space": "device-pixels",
     "bounds": null,
@@ -25,6 +34,26 @@
     "image": { "width": 1080, "height": 2400 },
     "expectedProjection": { "x": 210, "y": 678, "width": 436, "height": 71 },
     "expectedIntersection": { "x": 210, "y": 678, "width": 436, "height": 71 }
+  },
+  {
+    "name": "webOS app at 1280x720: CSS px rects land 1:1 in the top-left of the 1920x1080 capture",
+    "space": "device-pixels",
+    "bounds": null,
+    "captureScale": 1,
+    "rect": { "x": 200, "y": 300, "width": 400, "height": 240 },
+    "image": { "width": 1920, "height": 1080 },
+    "expectedProjection": { "x": 200, "y": 300, "width": 400, "height": 240 },
+    "expectedIntersection": { "x": 200, "y": 300, "width": 400, "height": 240 }
+  },
+  {
+    "name": "Tizen page with a 1280 meta viewport: CSS px rects scale by the 1.5 capture scale",
+    "space": "device-pixels",
+    "bounds": null,
+    "captureScale": 1.5,
+    "rect": { "x": 200, "y": 300, "width": 400, "height": 240 },
+    "image": { "width": 1920, "height": 1080 },
+    "expectedProjection": { "x": 300, "y": 450, "width": 600, "height": 360 },
+    "expectedIntersection": { "x": 300, "y": 450, "width": 600, "height": 360 }
   },
   {
     "name": "macOS app window: non-zero-origin bounds shift the rect before the 2x scale",

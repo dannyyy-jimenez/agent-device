@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
+import { parseReplayScriptDetailed } from '@agent-device/ad-script';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-import { mkdtempForTest } from '../../src/__tests__/test-utils/tmp-dir.ts';
+import { mkdtempForTest } from '@agent-device/test-kit';
 import { PUBLIC_COMMANDS } from '@agent-device/command-registry/catalog';
+import {
+  assertCoverageClassificationSummaryWiredToManifest,
+  assertCoverageGapRowsAreOwned,
+  assertLiveCoverageMatchesEvidence,
+} from './support/coverage-classification.ts';
+import type { MacOsLiveScenario } from './macos-e2e/live-scenarios.ts';
 import {
   MACOS_COVERAGE_GAP_ISSUE,
   MACOS_LIVE_SCENARIOS,
@@ -14,19 +21,16 @@ import {
 } from './macos-e2e/coverage.ts';
 import { writeCoverageReport } from './macos-e2e/coverage-report.ts';
 
-test('macOS coverage exhaustively classifies the public catalog', () => {
-  const publicCommands = Object.values(PUBLIC_COMMANDS).sort();
+const publicCommands = Object.values(PUBLIC_COMMANDS).sort();
+
+test('macOS coverage declarations cover exactly the public catalog with an assertion and owner', () => {
   assert.deepEqual(Object.keys(MACOS_PLATFORM_COVERAGE).sort(), publicCommands);
+  assertCoverageGapRowsAreOwned('macOS', MACOS_PLATFORM_COVERAGE);
 
   for (const command of publicCommands) {
     const entry = MACOS_PLATFORM_COVERAGE[command];
     assert.ok(entry.assertion.trim().length > 0, `${command} needs an observable assertion`);
-    if (entry.level === 'known-gap') {
-      assert.equal(
-        entry.trackingIssue,
-        MACOS_COVERAGE_GAP_ISSUE,
-        `${command} has the wrong gap issue`,
-      );
+    if (entry.level === 'known-gap' || entry.level === 'accepted-gap') {
       continue;
     }
     assert.ok(entry.owner.path.trim().length > 0, `${command} needs an evidence path`);
@@ -37,22 +41,29 @@ test('macOS coverage exhaustively classifies the public catalog', () => {
   }
 });
 
-test('macOS coverage report counts every manifest classification', () => {
-  assert.deepEqual(MACOS_PLATFORM_COVERAGE_CLASSIFICATION_SUMMARY, {
-    contract: 21,
-    gap: 15,
-    live: 18,
-    total: 54,
-  });
-  assert.equal(
-    MACOS_PLATFORM_COVERAGE_CLASSIFICATION_SUMMARY.live +
-      MACOS_PLATFORM_COVERAGE_CLASSIFICATION_SUMMARY.contract +
-      MACOS_PLATFORM_COVERAGE_CLASSIFICATION_SUMMARY.gap,
-    MACOS_PLATFORM_COVERAGE_CLASSIFICATION_SUMMARY.total,
+test('macOS coverage classification summary is the rollup of the manifest declarations', () => {
+  assertCoverageClassificationSummaryWiredToManifest(
+    'macOS',
+    MACOS_PLATFORM_COVERAGE,
+    MACOS_PLATFORM_COVERAGE_CLASSIFICATION_SUMMARY,
+    publicCommands,
   );
 });
 
-test('macOS live claims reference commands in existing executable scenarios', () => {
+// The scenario sources name which commands macOS scenarios invoke, independent of what the manifest
+// labels them. Provider source scans match skipped or commented-out calls; replay scans exclude
+// `#` comments. This checks declaration integrity, not execution. Provider scenarios name commands whose
+// live claim is attributed to the replay scenario, so this closes the platform's live bucket rather
+// than each scenario's partition of it.
+test('macOS live declarations equal the commands named in live scenario sources', () => {
+  assertLiveCoverageMatchesEvidence(
+    'macOS',
+    MACOS_PLATFORM_COVERAGE,
+    commandsNamedByMacOsLiveScenarios(),
+  );
+});
+
+test('macOS live declarations name commands present in their scenario source files', () => {
   const scenariosById = new Map(MACOS_LIVE_SCENARIOS.map((scenario) => [scenario.id, scenario]));
   const claimedCommands: string[] = [];
 
@@ -65,7 +76,7 @@ test('macOS live claims reference commands in existing executable scenarios', ()
       assert.equal(
         sourceContainsCommand(source, scenario.syntax, command),
         true,
-        `${command} is not executed by ${scenario.owner.path}`,
+        `${command} is not named in ${scenario.owner.path}`,
       );
       claimedCommands.push(command);
     }
@@ -79,15 +90,17 @@ test('macOS live claims reference commands in existing executable scenarios', ()
   );
 });
 
-test('macOS non-live evidence owners name existing executable repository evidence', () => {
+test('macOS non-live evidence declarations name an existing file containing the evidence test text', () => {
   for (const [command, entry] of Object.entries(MACOS_PLATFORM_COVERAGE)) {
-    if (entry.level === 'live' || entry.level === 'known-gap') continue;
+    if (entry.level === 'live' || entry.level === 'known-gap' || entry.level === 'accepted-gap') {
+      continue;
+    }
     const evidencePath = path.resolve(entry.owner.path);
     assert.equal(fs.existsSync(evidencePath), true, `${command} owner does not exist`);
     assert.equal(
       fs.readFileSync(evidencePath, 'utf8').includes(entry.owner.test),
       true,
-      `${command} owner does not contain named evidence: ${entry.owner.test}`,
+      `${command} owner file lacks the evidence test text: ${entry.owner.test}`,
     );
   }
 });
@@ -122,6 +135,40 @@ test('macOS coverage report persists the manifest rollup and live command list',
     MACOS_LIVE_SCENARIOS.map(({ id }) => id),
   );
 });
+
+function commandsNamedByMacOsLiveScenarios(): string[] {
+  const catalogCommands: ReadonlySet<string> = new Set(publicCommands);
+  const executed = new Set<string>();
+  for (const scenario of MACOS_LIVE_SCENARIOS) {
+    for (const command of commandsNamedInScenarioSource(
+      readEvidence(scenario.owner),
+      scenario.syntax,
+    )) {
+      if (catalogCommands.has(command)) {
+        executed.add(command);
+      }
+    }
+  }
+  return [...executed];
+}
+
+function commandsNamedInScenarioSource(
+  source: string,
+  syntax: MacOsLiveScenario['syntax'],
+): string[] {
+  const group = (pattern: RegExp): string[] =>
+    [...source.matchAll(pattern)]
+      .map((match) => match[1])
+      .filter((command): command is string => command !== undefined);
+  switch (syntax) {
+    case 'replay':
+      return parseReplayScriptDetailed(source).actions.map((action) => action.command);
+    case 'provider-command':
+      return group(/command:\s*'([a-z][a-z-]*)'/g);
+    case 'provider-call-command':
+      return group(/callCommand\(\s*'([a-z][a-z-]*)'/g);
+  }
+}
 
 function readEvidence(owner: { path: string; test: string }): string {
   const evidencePath = path.resolve(owner.path);

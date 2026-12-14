@@ -31,7 +31,7 @@ test('Provider-backed integration normalizes provider failures through the reque
         snapshotInteractiveOnly: true,
       });
 
-      assert.equal(response.statusCode, 200);
+      assert.equal(response.statusCode, 500);
       assert.equal(response.json?.error?.data?.code, 'COMMAND_FAILED');
       assert.match(
         response.json?.error?.message ?? '',
@@ -39,7 +39,9 @@ test('Provider-backed integration normalizes provider failures through the reque
       );
       assert.equal(typeof response.json?.error?.data?.diagnosticId, 'string');
       assert.ok(
-        adbCalls.some((call) => call.includes('--show-versioncode')),
+        adbCalls.some((call) =>
+          call.join(' ').includes('dumpsys package com.callstack.agentdevice.snapshothelper'),
+        ),
         JSON.stringify(adbCalls),
       );
       assert.equal(

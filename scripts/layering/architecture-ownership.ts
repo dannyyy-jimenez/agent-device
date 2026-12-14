@@ -1,3 +1,9 @@
+import { isDaemonHandlerFile } from './daemon-layers.ts';
+import { DAEMON_SOURCE_ROOT } from './tracked-sources.ts';
+
+/** The handler surface as a shape rule: any `<layer>/handlers/` folder, owning layer agnostic. */
+const DAEMON_HANDLER_TARGET_SHAPES = [isDaemonHandlerFile] as const;
+
 type FacadeDeclaration = Readonly<{
   root: string;
   exports: readonly string[];
@@ -8,76 +14,91 @@ export type LogicalModulePolicy = Readonly<{
   roots: readonly string[];
   forbiddenTargetRoots: readonly string[];
   internalForbiddenTargetRoots?: readonly string[];
-  facade?: FacadeDeclaration;
+  /**
+   * Shape-based forbidden targets, paired with (never replacing) the path-root arrays: e.g.
+   * `isDaemonHandlerFile` guards the handler surface wherever a `<layer>/handlers/` folder lives,
+   * so a handler folder under a layer nobody listed is still off-limits.
+   */
+  forbiddenTargetShapes?: readonly ((file: string) => boolean)[];
+  internalForbiddenTargetShapes?: readonly ((file: string) => boolean)[];
+  facades?: readonly FacadeDeclaration[];
 }>;
 
-const DAEMON_REPLAY_FACADE = {
-  root: 'src/daemon/replay/index.ts',
-  exports: ['ReplaySession', 'ReplayTestVideoOwner', 'runReplayCommand', 'runReplayTestCommand'],
-} as const;
+const DAEMON_SESSION_LIFECYCLE_FACADES = [
+  {
+    root: 'packages/daemon/src/sessions/session-lifecycle/internal/session-close.ts',
+    exports: ['SessionCloseCommandInput', 'handleSessionCloseCommands'],
+  },
+  {
+    root: 'packages/daemon/src/sessions/session-lifecycle/internal/inventory.ts',
+    exports: ['SessionInventoryCommandInput', 'handleSessionInventoryCommands'],
+  },
+  {
+    root: 'packages/daemon/src/sessions/session-lifecycle/internal/session-open.ts',
+    exports: ['SessionOpenCommandInput', 'handleSessionOpenCommands', 'resolveExistingOpenRequest'],
+  },
+  {
+    // The snapshot-first attach (#5483) takes open's admission, lock and claim, so it lives with
+    // open; the snapshot handler reaches it only through this entry.
+    root: 'packages/daemon/src/sessions/session-lifecycle/internal/snapshot-first-attach.ts',
+    exports: ['SnapshotAttachOwnership', 'attemptSnapshotFirstAttach'],
+  },
+] as const;
 
-const DAEMON_SESSION_LIFECYCLE_FACADE = {
-  root: 'src/daemon/session-lifecycle/index.ts',
-  exports: [
-    'SessionCloseCommandInput',
-    'SessionInventoryCommandInput',
-    'SessionOpenCommandInput',
-    'handleSessionCloseCommands',
-    'handleSessionInventoryCommands',
-    'handleSessionOpenCommands',
-  ],
-} as const;
+const DAEMON_SESSION_OBSERVABILITY_FACADES = [
+  {
+    root: 'packages/daemon/src/sessions/session-observability/internal/session-observability.ts',
+    exports: ['SessionObservabilityCommandInput', 'handleSessionObservabilityCommands'],
+  },
+] as const;
 
-const DAEMON_SESSION_OBSERVABILITY_FACADE = {
-  root: 'src/daemon/session-observability/index.ts',
-  exports: ['SessionObservabilityCommandInput', 'handleSessionObservabilityCommands'],
-} as const;
-
-export const SESSION_LIFECYCLE_RETIRED_HANDLER_PATHS = [
-  'src/daemon/handlers/session-device-utils.ts',
-  'src/daemon/handlers/session-runtime-admission.ts',
-  'src/daemon/handlers/session-open.ts',
-  'src/daemon/handlers/session-open-prepare.ts',
-  'src/daemon/handlers/session-open-execution.ts',
-  'src/daemon/handlers/session-open-foreground.ts',
-  'src/daemon/handlers/session-open-surface.ts',
-  'src/daemon/handlers/session-startup-metrics.ts',
+export const SESSION_LIFECYCLE_RETIRED_PATHS = [
+  'packages/daemon/src/sessions/session-lifecycle/index.ts',
+  'packages/daemon/src/handlers/session-device-utils.ts',
+  'packages/daemon/src/handlers/session-runtime-admission.ts',
+  'packages/daemon/src/handlers/session-open.ts',
+  'packages/daemon/src/handlers/session-open-prepare.ts',
+  'packages/daemon/src/handlers/session-open-execution.ts',
+  'packages/daemon/src/handlers/session-open-foreground.ts',
+  'packages/daemon/src/handlers/session-open-surface.ts',
+  'packages/daemon/src/handlers/session-startup-metrics.ts',
 ] as const;
 
 export const INTERACTION_RETIRED_HANDLER_PATHS = [
-  'src/daemon/handlers/find.ts',
-  'src/daemon/handlers/find-match-ranking.ts',
-  'src/daemon/handlers/find-match-resolution.ts',
-  'src/daemon/handlers/find-target-capture.ts',
-  'src/daemon/handlers/interaction.ts',
-  'src/daemon/handlers/interaction-android-escape.ts',
-  'src/daemon/handlers/interaction-gesture.ts',
-  'src/daemon/handlers/interaction-gesture-response.ts',
-  'src/daemon/handlers/interaction-ios-tap-outcome.ts',
-  'src/daemon/handlers/interaction-targeting.ts',
-  'src/daemon/handlers/interaction-touch.ts',
-  'src/daemon/handlers/interaction-touch-android-freshness.ts',
-  'src/daemon/handlers/interaction-touch-android-readiness.ts',
-  'src/daemon/handlers/interaction-touch-direct-ios-eligibility.ts',
-  'src/daemon/handlers/interaction-touch-direct-ios.ts',
-  'src/daemon/handlers/interaction-touch-fill.ts',
-  'src/daemon/handlers/interaction-touch-payload.ts',
-  'src/daemon/handlers/interaction-touch-policy.ts',
-  'src/daemon/handlers/interaction-touch-prepare.ts',
-  'src/daemon/handlers/interaction-touch-press-admission.ts',
-  'src/daemon/handlers/interaction-touch-press.ts',
-  'src/daemon/handlers/interaction-touch-reference-frame.ts',
-  'src/daemon/handlers/interaction-touch-response.ts',
-  'src/daemon/handlers/interaction-touch-runtime.ts',
-  'src/daemon/handlers/interaction-touch-targets.ts',
-  'src/daemon/handlers/system-surface-disclosure.ts',
+  'packages/daemon/src/handlers/find.ts',
+  'packages/daemon/src/handlers/find-match-ranking.ts',
+  'packages/daemon/src/handlers/find-match-resolution.ts',
+  'packages/daemon/src/handlers/find-target-capture.ts',
+  'packages/daemon/src/handlers/interaction.ts',
+  'packages/daemon/src/handlers/interaction-android-escape.ts',
+  'packages/daemon/src/handlers/interaction-gesture.ts',
+  'packages/daemon/src/handlers/interaction-gesture-response.ts',
+  'packages/daemon/src/handlers/interaction-ios-tap-outcome.ts',
+  'packages/daemon/src/handlers/interaction-targeting.ts',
+  'packages/daemon/src/handlers/interaction-touch.ts',
+  'packages/daemon/src/handlers/interaction-touch-android-freshness.ts',
+  'packages/daemon/src/handlers/interaction-touch-android-readiness.ts',
+  'packages/daemon/src/handlers/interaction-touch-direct-ios-eligibility.ts',
+  'packages/daemon/src/handlers/interaction-touch-direct-ios.ts',
+  'packages/daemon/src/handlers/interaction-touch-fill.ts',
+  'packages/daemon/src/handlers/interaction-touch-payload.ts',
+  'packages/daemon/src/handlers/interaction-touch-policy.ts',
+  'packages/daemon/src/handlers/interaction-touch-prepare.ts',
+  'packages/daemon/src/handlers/interaction-touch-press-admission.ts',
+  'packages/daemon/src/handlers/interaction-touch-press.ts',
+  'packages/daemon/src/handlers/interaction-touch-reference-frame.ts',
+  'packages/daemon/src/handlers/interaction-touch-response.ts',
+  'packages/daemon/src/handlers/interaction-touch-runtime.ts',
+  'packages/daemon/src/handlers/interaction-touch-targets.ts',
+  'packages/daemon/src/handlers/system-surface-disclosure.ts',
 ] as const;
 
 const DAEMON_INTERACTION_FACADE = {
-  root: 'src/daemon/interaction/index.ts',
+  root: 'packages/daemon/src/execution/interaction/index.ts',
   exports: [
     'FindRouteInput',
     'InteractionRouteInput',
+    'bindInteractionSession',
     'captureSnapshotForSession',
     'createInteractionRuntime',
     'finalizeTouchInteraction',
@@ -89,77 +110,107 @@ const DAEMON_INTERACTION_FACADE = {
   ],
 } as const;
 
-export const SESSION_OBSERVABILITY_RETIRED_HANDLER_PATHS = [
-  'src/daemon/handlers/session-observability.ts',
-  'src/daemon/handlers/session-perf-runtime.ts',
-  'src/daemon/handlers/session-network.ts',
-  'src/daemon/handlers/session-audio.ts',
+export const SESSION_OBSERVABILITY_RETIRED_PATHS = [
+  'packages/daemon/src/sessions/session-observability/index.ts',
+  'packages/daemon/src/handlers/session-observability.ts',
+  'packages/daemon/src/handlers/session-perf-runtime.ts',
+  'packages/daemon/src/handlers/session-network.ts',
+  'packages/daemon/src/handlers/session-audio.ts',
 ] as const;
 
 export const SNAPSHOT_EXECUTION_RETIRED_HANDLER_PATHS = [
-  'src/daemon/handlers/snapshot-capture.ts',
-  'src/daemon/handlers/snapshot-interactor-capture.ts',
-  'src/daemon/handlers/snapshot-session.ts',
+  'packages/daemon/src/handlers/snapshot-capture.ts',
+  'packages/daemon/src/handlers/snapshot-interactor-capture.ts',
+  'packages/daemon/src/handlers/snapshot-session.ts',
 ] as const;
+
+/** The CLI, typed client, remote transports and daemon client: code that reaches the daemon over the network. */
+export const CLIENT_SIDE_POLICY_NAME = 'client-side';
 
 export const LOGICAL_MODULE_POLICIES = [
   {
+    name: CLIENT_SIDE_POLICY_NAME,
+    roots: [
+      'src/cli.ts',
+      'src/cli/',
+      'src/client/',
+      'packages/client/src/',
+      'packages/remote/src/',
+      'packages/daemon-client/src/',
+    ],
+    forbiddenTargetRoots: [DAEMON_SOURCE_ROOT],
+  },
+  {
     name: 'ad-replay',
     roots: ['packages/ad-replay/src/'],
-    forbiddenTargetRoots: ['src/daemon/', 'src/providers/', 'src/compat/', 'packages/maestro/'],
+    forbiddenTargetRoots: [
+      DAEMON_SOURCE_ROOT,
+      'src/providers/',
+      'src/compat/',
+      'packages/maestro/',
+      'packages/replay-port/',
+    ],
   },
   {
     name: 'maestro',
     roots: ['packages/maestro/src/'],
-    forbiddenTargetRoots: ['src/daemon/', 'src/providers/', 'packages/ad-replay/'],
+    forbiddenTargetRoots: [
+      DAEMON_SOURCE_ROOT,
+      'src/providers/',
+      'packages/ad-replay/',
+      'packages/replay-port/',
+    ],
   },
   {
     name: 'replay-test',
     roots: ['packages/replay-test/src/'],
     forbiddenTargetRoots: [
-      'src/daemon/',
+      DAEMON_SOURCE_ROOT,
       'src/providers/',
       'src/request/',
       'src/compat/',
       'packages/maestro/',
       'packages/ad-replay/',
+      'packages/replay-port/',
     ],
   },
   {
-    name: 'daemon-replay',
-    roots: ['src/daemon/replay/'],
+    name: 'replay-port',
+    roots: ['packages/replay-port/src/'],
     forbiddenTargetRoots: [
-      'src/daemon/handlers/record-runtime.ts',
-      'src/daemon/session-store.ts',
-      'src/daemon/session-lifecycle/',
+      DAEMON_SOURCE_ROOT,
+      'src/providers/',
+      'src/compat/',
+      'packages/maestro/',
     ],
-    facade: DAEMON_REPLAY_FACADE,
   },
   {
     name: 'daemon-session-lifecycle',
-    roots: ['src/daemon/session-lifecycle/'],
-    forbiddenTargetRoots: ['src/daemon/handlers/'],
-    facade: DAEMON_SESSION_LIFECYCLE_FACADE,
+    roots: ['packages/daemon/src/sessions/session-lifecycle/'],
+    forbiddenTargetRoots: [],
+    forbiddenTargetShapes: DAEMON_HANDLER_TARGET_SHAPES,
+    facades: DAEMON_SESSION_LIFECYCLE_FACADES,
   },
   {
     name: 'daemon-interaction',
-    roots: ['src/daemon/interaction/'],
+    roots: ['packages/daemon/src/execution/interaction/'],
     forbiddenTargetRoots: [],
-    internalForbiddenTargetRoots: ['src/daemon/handlers/'],
-    facade: DAEMON_INTERACTION_FACADE,
+    internalForbiddenTargetShapes: DAEMON_HANDLER_TARGET_SHAPES,
+    facades: [DAEMON_INTERACTION_FACADE],
   },
   {
     name: 'daemon-session-observability',
-    roots: ['src/daemon/session-observability/'],
-    forbiddenTargetRoots: ['src/daemon/handlers/'],
-    facade: DAEMON_SESSION_OBSERVABILITY_FACADE,
+    roots: ['packages/daemon/src/sessions/session-observability/'],
+    forbiddenTargetRoots: [],
+    forbiddenTargetShapes: DAEMON_HANDLER_TARGET_SHAPES,
+    facades: DAEMON_SESSION_OBSERVABILITY_FACADES,
   },
 ] as const satisfies readonly LogicalModulePolicy[];
 
 export const ARCHITECTURE_OWNERSHIP = {
   logicalModules: LOGICAL_MODULE_POLICIES,
-  facades: LOGICAL_MODULE_POLICIES.flatMap((module) =>
-    module.facade ? [{ name: module.name, ...module.facade }] : [],
+  facades: LOGICAL_MODULE_POLICIES.flatMap((module: LogicalModulePolicy) =>
+    (module.facades ?? []).map((facade) => ({ name: module.name, ...facade })),
   ),
   vocabulary: [
     {
@@ -187,7 +238,7 @@ export const ARCHITECTURE_OWNERSHIP = {
     {
       name: 'request-runtime-binding',
       kind: 'capability',
-      root: 'src/daemon/request-runtime-binding.ts',
+      root: 'packages/daemon/src/core/request-runtime-binding.ts',
       exports: [
         'BindDeviceRuntime',
         'BindExactDeviceRuntime',
@@ -202,8 +253,9 @@ export const ARCHITECTURE_OWNERSHIP = {
     {
       name: 'session-script-publication',
       kind: 'capability',
-      root: 'src/daemon/session-script-publication-capability.ts',
+      root: 'packages/daemon/src/core/session-script-publication-capability.ts',
       exports: [
+        'RemoteCloseScript',
         'abortAuthoringOnSecondOpen',
         'applyRecordedSaveScriptFlags',
         'armAuthoringOnOpen',
@@ -213,6 +265,11 @@ export const ARCHITECTURE_OWNERSHIP = {
         'isSessionScriptPublished',
         'markActivePublicationDone',
         'markCloseGeneratedPublicationDone',
+        'remoteCloseScript',
+        'remoteCloseScriptDelivery',
+        'remoteScriptDelivery',
+        'remoteScriptOpen',
+        'remoteScriptVersionDelivery',
         'retargetActivePublication',
       ],
     },
@@ -221,13 +278,13 @@ export const ARCHITECTURE_OWNERSHIP = {
     {
       name: 'session-state-shape',
       kind: 'live-state-shape',
-      root: 'src/daemon/session-state.ts',
+      root: 'packages/daemon/src/core/session-state.ts',
       exports: ['SessionState'],
     },
     {
       name: 'session-store-authority',
       kind: 'live-state-authority',
-      root: 'src/daemon/session-store.ts',
+      root: 'packages/daemon/src/core/session-store.ts',
       exports: ['SessionStore'],
     },
   ],
@@ -236,7 +293,33 @@ export const ARCHITECTURE_OWNERSHIP = {
       name: 'snapshot-policy',
       kind: 'executable-policy',
       roots: ['packages/capture-kit/src/snapshot/'],
-      forbiddenTargetRoots: ['src/daemon/'],
+      forbiddenTargetRoots: [DAEMON_SOURCE_ROOT],
+    },
+    {
+      // ADR 0038: the snapshot source router depends on no platform or provider code.
+      name: 'snapshot-router',
+      kind: 'executable-policy',
+      roots: ['packages/capture-kit/src/snapshot-router/'],
+      forbiddenTargetRoots: [
+        'packages/apple-runner/',
+        'packages/platform-android/',
+        'packages/platform-apple/',
+        'packages/platform-harmonyos/',
+        'packages/platform-linux/',
+        'packages/platform-macos/',
+        'packages/platform-vega/',
+        'packages/platform-web/',
+        'packages/provider-aws-device-farm/',
+        'packages/provider-browserstack/',
+        'packages/provider-adc/',
+        'packages/provider-limrun/',
+        'packages/provider-revyl/',
+        'packages/provider-testmu/',
+        'packages/provider-tizen/',
+        'packages/provider-webdriver/',
+        'packages/provider-webos/',
+        'packages/tv-cdp/',
+      ],
     },
   ],
 } as const;

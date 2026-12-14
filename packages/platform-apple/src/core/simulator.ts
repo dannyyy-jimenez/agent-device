@@ -4,41 +4,25 @@ import { execFailureDetails, requireExecSuccess } from '@agent-device/host-kit/c
 import { Deadline, retryWithPolicy } from '@agent-device/host-kit/retry';
 
 import { createTtlMemo } from '@agent-device/kernel/ttl-memo';
-import { bootFailureHint, classifyBootFailure } from '@agent-device/provision-kit/boot-diagnostics';
-import { createScopedProvider } from '@agent-device/kernel/scoped-provider';
+import {
+  BOOT_FAILURE_REASONS,
+  bootFailureHint,
+  classifyBootFailure,
+} from '@agent-device/provision-kit/boot-diagnostics';
 
 import {
   IOS_BOOT_TIMEOUT_MS,
   IOS_SIMCTL_LIST_TIMEOUT_MS,
-  IOS_SIMULATOR_FOCUS_TIMEOUT_MS,
+  IOS_SIMULATOR_SHOW_TIMEOUT_MS,
 } from './config.ts';
-import { buildSimctlArgsForDevice } from './simctl.ts';
+import {
+  buildSimctlArgsForDevice,
+  readSimctlDeviceState,
+  simctlBootRefusedAlreadyBooted,
+} from './simctl.ts';
 import { runAppleToolCommand, runXcrun } from './tool-provider.ts';
 
-const IOS_SIMULATOR_HOST_APPS = ['Simulator'] as const;
-const IOS_DEVICE_HUB_HOST_APPS = ['Device Hub', 'Simulator'] as const;
-
-const simulatorReadiness = createScopedProvider<
-  ((device: DeviceInfo) => Promise<void>) | undefined
->(undefined);
-
-export async function withSimulatorReadiness<T>(
-  ensureReady: (device: DeviceInfo) => Promise<void>,
-  task: () => Promise<T>,
-): Promise<T> {
-  return await simulatorReadiness.run(ensureReady, task);
-}
-
-type OpenIosSimulatorAppOptions = {
-  background?: boolean;
-  deviceHub?: boolean;
-  signal?: AbortSignal;
-};
-
-type EnsureBootedSimulatorOptions = {
-  deviceHub?: boolean;
-  focusExisting?: boolean;
-  onColdBootStart?: (device: DeviceInfo) => void;
+type SimulatorCommandOptions = {
   signal?: AbortSignal;
 };
 
@@ -68,57 +52,32 @@ export function markSimulatorBooted(device: DeviceInfo): void {
   simulatorBootedMemo.set(simulatorBootedMemoKey(device), true);
 }
 
-function clearSimulatorBootedMemo(device: DeviceInfo): void {
-  simulatorBootedMemo.delete(simulatorBootedMemoKey(device));
-}
-
 export function requireSimulatorDevice(device: DeviceInfo, command: string): void {
   if (device.kind !== 'simulator') {
     throw new AppError('UNSUPPORTED_OPERATION', `${command} is only supported on iOS simulators`);
   }
 }
 
-export async function openIosSimulatorApp(options: OpenIosSimulatorAppOptions = {}): Promise<void> {
-  const appNames = options.deviceHub ? IOS_DEVICE_HUB_HOST_APPS : IOS_SIMULATOR_HOST_APPS;
-  const openArgsPrefix = options.background ? ['-g', '-a'] : ['-a'];
-  for (const appName of appNames) {
-    const result = await runAppleToolCommand('open', [...openArgsPrefix, appName], {
-      allowFailure: true,
-      signal: options.signal,
-      timeoutMs: IOS_SIMULATOR_FOCUS_TIMEOUT_MS,
-    });
-    if (result.exitCode === 0) return;
-  }
+export async function openIosSimulatorApp(options: SimulatorCommandOptions = {}): Promise<void> {
+  await runAppleToolCommand('open', ['-g', '-a', 'Simulator'], {
+    allowFailure: true,
+    signal: options.signal,
+    timeoutMs: IOS_SIMULATOR_SHOW_TIMEOUT_MS,
+  });
 }
 
 export async function ensureBootedSimulator(
   device: DeviceInfo,
-  options: EnsureBootedSimulatorOptions = {},
+  options: SimulatorCommandOptions = {},
 ): Promise<void> {
   if (device.kind !== 'simulator') return;
   options.signal?.throwIfAborted();
-  const ensureReady = simulatorReadiness.resolve();
-  if (ensureReady) {
-    await ensureReady(device);
-    options.signal?.throwIfAborted();
-    return;
-  }
-
-  const state = wasSimulatorRecentlyObservedBooted(device)
-    ? 'Booted'
-    : await getSimulatorState(device, options.signal);
+  if (wasSimulatorRecentlyObservedBooted(device)) return;
+  const state = await getSimulatorState(device, options.signal);
   if (state === 'Booted') {
     markSimulatorBooted(device);
-    if (options.focusExisting) {
-      await openIosSimulatorApp({
-        background: options.deviceHub,
-        deviceHub: options.deviceHub,
-        signal: options.signal,
-      });
-    }
     return;
   }
-  options.onColdBootStart?.(device);
 
   const deadline = Deadline.fromTimeoutMs(IOS_BOOT_TIMEOUT_MS);
   let bootResult:
@@ -135,6 +94,17 @@ export async function ensureBootedSimulator(
         exitCode: number;
       }
     | undefined;
+
+  // The retry policy, the deadline classifier, and the final rethrow classify the same failure
+  // against the same captured output. Either capture may still be absent when a classifier runs
+  // — an early boot failure has no bootstatus — so the fallback order reads them live here.
+  const classifyAttempt = (error: unknown) =>
+    classifyBootFailure({
+      error,
+      stdout: bootStatusResult?.stdout ?? bootResult?.stdout,
+      stderr: bootStatusResult?.stderr ?? bootResult?.stderr,
+      context: { platform: 'ios', phase: 'boot' },
+    });
 
   try {
     await retryWithPolicy(
@@ -153,9 +123,9 @@ export async function ensureBootedSimulator(
         });
         bootResult = boot;
 
-        const bootOutput = `${bootResult.stdout}\n${bootResult.stderr}`.toLowerCase();
-        const bootAlreadyDone =
-          bootOutput.includes('already booted') || bootOutput.includes('current state: booted');
+        const bootAlreadyDone = simctlBootRefusedAlreadyBooted(
+          `${bootResult.stdout}\n${bootResult.stderr}`,
+        );
 
         if (bootResult.exitCode !== 0 && !bootAlreadyDone) {
           throw new AppError(
@@ -188,35 +158,22 @@ export async function ensureBootedSimulator(
         maxDelayMs: 2000,
         jitter: 0.2,
         shouldRetry: (error) => {
-          const reason = classifyBootFailure({
-            error,
-            stdout: bootStatusResult?.stdout ?? bootResult?.stdout,
-            stderr: bootStatusResult?.stderr ?? bootResult?.stderr,
-            context: { platform: 'ios', phase: 'boot' },
-          });
-          return reason !== 'IOS_BOOT_TIMEOUT' && reason !== 'CI_RESOURCE_STARVATION_SUSPECTED';
+          const reason = classifyAttempt(error);
+          return (
+            reason !== BOOT_FAILURE_REASONS.iosBootTimeout.reason &&
+            reason !== BOOT_FAILURE_REASONS.ciResourceStarvationSuspected.reason
+          );
         },
       },
       {
         deadline,
         phase: 'boot',
         signal: options.signal,
-        classifyReason: (error) =>
-          classifyBootFailure({
-            error,
-            stdout: bootStatusResult?.stdout ?? bootResult?.stdout,
-            stderr: bootStatusResult?.stderr ?? bootResult?.stderr,
-            context: { platform: 'ios', phase: 'boot' },
-          }),
+        classifyReason: classifyAttempt,
       },
     );
   } catch (error) {
-    const reason = classifyBootFailure({
-      error,
-      stdout: bootStatusResult?.stdout ?? bootResult?.stdout,
-      stderr: bootStatusResult?.stderr ?? bootResult?.stderr,
-      context: { platform: 'ios', phase: 'boot' },
-    });
+    const reason = classifyAttempt(error);
 
     throw new AppError('COMMAND_FAILED', 'iOS simulator failed to boot', {
       platform: 'ios',
@@ -231,49 +188,27 @@ export async function ensureBootedSimulator(
   }
 
   markSimulatorBooted(device);
-  await openIosSimulatorApp({ deviceHub: options.deviceHub, signal: options.signal });
+  await openIosSimulatorApp({ signal: options.signal });
 }
 
-export async function shutdownSimulator(
+/**
+ * Reads fresh simctl state within the caller's budget.
+ * Unknown state returns null; process timeouts and cancellation throw.
+ */
+export async function readSimulatorBootState(
   device: DeviceInfo,
-  signal?: AbortSignal,
-): Promise<{
-  success: boolean;
-  exitCode: number;
-  stdout: string;
-  stderr: string;
-}> {
-  clearSimulatorBootedMemo(device);
-  const args = buildSimctlArgsForDevice(device, ['shutdown', device.id]);
-  const result = await runXcrun(args, { allowFailure: true, timeoutMs: 15_000, signal });
-  return {
-    success: result.exitCode === 0,
-    exitCode: result.exitCode,
-    stdout: result.stdout,
-    stderr: result.stderr,
-  };
-}
-
-async function getSimulatorState(device: DeviceInfo, signal?: AbortSignal): Promise<string | null> {
+  options: { signal?: AbortSignal; timeoutMs: number },
+): Promise<string | null> {
   const simctlArgs = buildSimctlArgsForDevice(device, ['list', 'devices', '-j']);
   const result = await runXcrun(simctlArgs, {
     allowFailure: true,
-    signal,
-    timeoutMs: IOS_SIMCTL_LIST_TIMEOUT_MS,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
   });
   if (result.exitCode !== 0) return null;
+  return readSimctlDeviceState(result.stdout, device.id);
+}
 
-  try {
-    const payload = JSON.parse(result.stdout) as {
-      devices: Record<string, { udid: string; state: string }[]>;
-    };
-
-    for (const runtime of Object.values(payload.devices ?? {})) {
-      const match = runtime.find((entry) => entry.udid === device.id);
-      if (match) return match.state;
-    }
-    return null;
-  } catch {
-    return null;
-  }
+async function getSimulatorState(device: DeviceInfo, signal?: AbortSignal): Promise<string | null> {
+  return await readSimulatorBootState(device, { signal, timeoutMs: IOS_SIMCTL_LIST_TIMEOUT_MS });
 }

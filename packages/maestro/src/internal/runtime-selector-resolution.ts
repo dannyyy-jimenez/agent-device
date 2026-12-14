@@ -3,14 +3,15 @@ import {
   type SnapshotVisibility,
 } from '@agent-device/contracts/snapshot';
 import { AppError } from '@agent-device/kernel/errors';
-import type { SnapshotNode, SnapshotState } from '@agent-device/kernel/snapshot';
+import type { SnapshotNode } from '@agent-device/kernel/snapshot';
+import type { SnapshotState } from '@agent-device/contracts/snapshot-model';
 import type { MaestroSelector } from './program-ir.ts';
 import { hasMaestroLeafSelectorFields } from './selector-relations.ts';
 import {
   selectMaestroPositionMatches,
   type MaestroPositionRelation,
 } from './runtime-target-position.ts';
-import { matchesMaestroTypedSelector } from './runtime-target-policy.ts';
+import { compileMaestroSelector, matchesMaestroTypedSelector } from './runtime-target-policy.ts';
 
 export type MaestroSelectorResolution = {
   /** Relation-composed matches in snapshot order, before this selector's own index. */
@@ -165,9 +166,11 @@ function resolveWithoutOwnIndex(
     containsDescendants,
     ...leaf
   } = selector;
-  let matches = hasMaestroLeafSelectorFields(leaf)
-    ? snapshot.nodes.filter((node) => matchesMaestroTypedSelector(node, leaf))
-    : [...snapshot.nodes];
+  let matches = [...snapshot.nodes];
+  if (hasMaestroLeafSelectorFields(leaf)) {
+    const matcher = compileMaestroSelector(leaf);
+    matches = matches.filter((node) => matchesMaestroTypedSelector(node, matcher));
+  }
 
   if (childOf) {
     const parentIndexes = new Set(resolve(childOf).indexed.map((node) => node.index));

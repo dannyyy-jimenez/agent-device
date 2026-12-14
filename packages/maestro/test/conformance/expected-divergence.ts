@@ -48,22 +48,6 @@ export const FLOW_DIVERGENCES: Record<string, FlowDivergence> = {
     reason: 'travel is outside the supported subset.',
     unsupported: ['travel'],
   },
-  'upstream/116_kill_app': {
-    classification: 'we-reject',
-    reason: 'Standalone killApp is outside the supported subset.',
-    unsupported: ['killApp'],
-  },
-  'upstream/131_setPermissions': {
-    classification: 'we-reject',
-    reason: 'Standalone setPermissions is outside the supported subset.',
-    unsupported: ['setPermissions'],
-  },
-  'upstream/053_repeat_times': {
-    classification: 'we-reject',
-    reason:
-      'repeat is supported, but the flow also uses evalScript and a ${output.list.length} times expression.',
-    unsupported: ['evalScript'],
-  },
   // --- Deliberately stricter than upstream ---
   'invalid/duplicate-keys': {
     classification: 'we-reject',
@@ -149,6 +133,12 @@ export type DocumentedDeviation = {
 };
 
 export const DOCUMENTED_DEVIATIONS: DocumentedDeviation[] = [
+  {
+    id: 'kill-app-preconditions',
+    area: 'killApp',
+    description:
+      'Upstream killApp runs am kill unconditionally. On ADB-backed Android agent-device refuses a resumed target (android-kill-requires-background-app) and fails when the process survives (android-kill-process-survived), so a kill that would silently do nothing upstream fails loudly here.',
+  },
   {
     id: 'animation-wait-mechanism',
     area: 'waitForAnimationToEnd',

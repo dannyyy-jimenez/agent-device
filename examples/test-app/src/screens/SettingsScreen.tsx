@@ -19,8 +19,11 @@ export interface SettingsScreenProps {
   onConfirmReset: () => void;
   onLoadDiagnostics: () => void;
   onOpenAccessorySetup: () => void;
+  onOpenAuthSessionLab: () => void;
   onOpenAutomationLab: () => void;
+  onOpenHeavyFeed: () => void;
   onOpenInertSurface: () => void;
+  onOpenSnapshotDepth: () => void;
   onOpenWebViewLab: () => void;
   onRetryDiagnostics: () => void;
   onSetNotificationsEnabled: (value: boolean) => void;
@@ -74,6 +77,29 @@ export function SettingsScreen(props: SettingsScreenProps) {
         />
       </SectionCard>
 
+      {/* The differential flows assert and tap this control straight after the
+          Settings tab, and their settle guard rejects any inserted scroll, so
+          this card stays the second section: every later section lands under
+          the fold's floating tab bar on a 402x874 phone. */}
+      <SectionCard
+        subtitle="Open a surface where a tap provably changes nothing on screen."
+        title="Inert surface"
+      >
+        <ActionButton
+          label="Open inert surface"
+          onPress={props.onOpenInertSurface}
+          testID="open-inert-surface"
+        />
+      </SectionCard>
+
+      <SectionCard subtitle="Inspect visible and raw snapshot depth." title="Snapshot depth">
+        <ActionButton
+          label="Open snapshot depth lab"
+          onPress={props.onOpenSnapshotDepth}
+          testID="open-snapshot-depth-lab"
+        />
+      </SectionCard>
+
       <SectionCard
         subtitle="Open the physical iOS AccessorySetupUI verification fixture."
         title="Accessory setup"
@@ -86,13 +112,13 @@ export function SettingsScreen(props: SettingsScreenProps) {
       </SectionCard>
 
       <SectionCard
-        subtitle="Open a surface where a tap provably changes nothing on screen."
-        title="Inert surface"
+        subtitle="Present the out-of-process ASWebAuthenticationSession sign-in sheet and drive it in place."
+        title="Sign-in sheet"
       >
         <ActionButton
-          label="Open inert surface"
-          onPress={props.onOpenInertSurface}
-          testID="open-inert-surface"
+          label="Open sign-in sheet lab"
+          onPress={props.onOpenAuthSessionLab}
+          testID="open-auth-session-lab"
         />
       </SectionCard>
 
@@ -193,6 +219,18 @@ export function SettingsScreen(props: SettingsScreenProps) {
             testID="reset-lab"
           />
         </View>
+      </SectionCard>
+
+      {/* Keep this card last: Maestro differential flows tap cards above it without scrolling (#1299). */}
+      <SectionCard
+        subtitle="Open a feed whose accessibility tree is too deep for XCTest."
+        title="Heavy feed"
+      >
+        <ActionButton
+          label="Open heavy feed"
+          onPress={props.onOpenHeavyFeed}
+          testID="open-heavy-feed"
+        />
       </SectionCard>
     </ScrollView>
   );

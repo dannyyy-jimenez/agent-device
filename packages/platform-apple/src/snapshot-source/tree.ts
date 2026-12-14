@@ -1,7 +1,13 @@
-import { isPositiveFiniteRect } from '@agent-device/kernel/rect';
+import { interpretIosNode } from '@agent-device/capture-kit/ios-node-interpretation';
+import {
+  isGeometricallyActionable,
+  isPositiveFiniteRect,
+  isRectVisibleInViewport,
+} from '@agent-device/kernel/rect';
 import type { RawSnapshotNode, Rect } from '@agent-device/kernel/snapshot';
 import type { IosViewportEvidence } from '@agent-device/contracts/ios-snapshot';
 import { snapshotSourceError } from './errors.ts';
+import { isQuarterTurnedWindowFrame } from './window-coordinate-space.ts';
 import type { SnapshotSourceDecodedTree, SnapshotSourceLimits } from './types.ts';
 import { isRecord } from './protocol.ts';
 
@@ -11,12 +17,23 @@ const ATTRIBUTE = Object.freeze({
   elementBaseType: 'XC_kAXXCAttributeElementBaseType',
   label: 'XC_kAXXCAttributeLabel',
   value: 'XC_kAXXCAttributeValue',
+  placeholder: 'XC_kAXXCAttributePlaceholderValue',
   identifier: 'XC_kAXXCAttributeIdentifier',
   frame: 'XC_kAXXCAttributeFrame',
   automationType: 'XC_kAXXCAttributeAutomationType',
+  traits: 'XC_kAXXCAttributeTraits',
+  userInteractionEnabled: 'XC_kAXXCAttributeIsUserInteractionEnabled',
   children: 'XC_kAXXCAttributeChildren',
 });
 
+/**
+ * The bridge's half of the element-type names both iOS producers publish, indexed by the raw value the
+ * SDK numbers each type with. `contracts/fixtures/ios-element-type-names.json` holds the same rows, and
+ * the XCTest runner mirrors them in `elementTypeNamesByRawValue`
+ * (`apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests/RunnerTests+Snapshot.swift`), so one node
+ * carries one `type` whichever producer served it (#4657). `tree.test.ts` re-derives every index from
+ * this array against that table.
+ */
 const ELEMENT_TYPE_NAMES: readonly string[] = [
   'Other',
   'Other',
@@ -110,6 +127,70 @@ const CLASS_PROMOTED_TYPES: Readonly<Record<string, string>> = {
 
 const NODE_KEYS = new Set<string>(Object.values(ATTRIBUTE));
 
+/**
+ * `UIAccessibilityTraitNotEnabled`, the trait UIKit sets on a disabled control. The runner path
+ * answers `enabled: false` for the same node, so the bridge derives the fact from this bit.
+ */
+const NOT_ENABLED_TRAIT = 1n << 8n;
+
+/**
+ * The selected-state trait the guest reader reports for a control the app marked selected — the
+ * active tab in a tab bar, a chosen segment, a checked row. The runner path answers
+ * `selected: true` for the same node, so the bridge derives the fact from this bit. A node that is
+ * not selected omits the field, matching the runner, which publishes `selected` only when true.
+ */
+const SELECTED_TRAIT = 1n << 3n;
+
+/**
+ * The private is-editing trait UIKit sets on the text input that holds keyboard focus. XCTest
+ * derives `hasKeyboardFocus` from this word, and the runner path answers `focused: true` from that
+ * key, so the bridge derives the fact from this bit. Like `selected`, it is published only when set.
+ */
+const KEYBOARD_FOCUS_TRAIT = 1n << 21n;
+
+/**
+ * The private tab-button trait UIKit sets on a tab bar item. XCTest types an element that carries
+ * it as a button whatever its automation type, so the runner path answers `Button` for it. The
+ * iPadOS floating tab bar draws each item as a collection-view cell (`Cell`) that holds an item
+ * view (`Other`), so the bridge derives the type from this bit to match (#3844).
+ */
+const TAB_BUTTON_TRAIT = 1n << 28n;
+
+/*
+ * The traits XCTest types a text input from. A custom-drawn input, such as a Compose Multiplatform
+ * text field, reports the automation type of a plain view (`Other`), so the bridge derives the type
+ * from these bits for an `Other` to match the runner path.
+ */
+/** Public search field: an input is a `SearchField`. */
+const SEARCH_FIELD_TRAIT = 1n << 10n;
+/** Private text entry: the element is a text input. */
+const TEXT_ENTRY_TRAIT = 1n << 18n;
+/** Private secure text field: an input is a `SecureTextField`. */
+const SECURE_TEXT_FIELD_TRAIT = 1n << 24n;
+/** Private text area: an input is a `TextView`. */
+const TEXT_AREA_TRAIT = 1n << 47n;
+
+/**
+ * Two hosts put another process's UI into this one's tree as an `AXRemoteElement`, with the
+ * children in that other process:
+ *
+ * - a WebKit page — Safari's, or a `WKWebView`'s — lives in a WebContent process under the web
+ *   view (#2484);
+ * - a scene-hosted remote view controller, such as a share or action extension presented over the
+ *   host app, lives in the extension's process under a `_UISceneHostingView`.
+ *
+ * The guest reader snapshots one process, so it delivers that element as a leaf. Such a leaf is
+ * opaque when it sits under one of those hosts and its frame reaches the viewport: the content is
+ * on screen and the tree does not describe it. A leaf whose frame is zero-area or off screen hosts
+ * nothing the capture can miss; one that reports no frame at all is refused, because nothing proves
+ * it is empty. Remote elements under any other host are not classified here — no capture has shown
+ * one — and content truncated away above the host stays disclosed as truncation, not as a boundary.
+ */
+const REMOTE_ELEMENT_CLASS = 'AXRemoteElement';
+const EMPTY_RECT: Rect = { x: 0, y: 0, width: 0, height: 0 };
+const WEB_VIEW_TYPE = 'WebView';
+const SCENE_HOSTING_VIEW_CLASS = '_UISceneHostingView';
+
 export function decodeSnapshotBridgeTree(
   tree: unknown,
   envelope: Readonly<{ truncated: unknown }>,
@@ -120,9 +201,10 @@ export function decodeSnapshotBridgeTree(
     throw snapshotSourceError('malformed-tree', 'guest-tree-root-invalid');
   }
   const nodes: RawSnapshotNode[] = [];
+  const hostedRemoteLeaves: (Rect | undefined)[] = [];
   let maxTraversalDepth = 0;
   for (const root of roots) {
-    visitNode(root, undefined, 0);
+    visitNode(root, undefined, 0, false);
   }
   if (nodes.length > limits.maxNodes) {
     throw snapshotSourceError('malformed-tree', 'node-limit-exceeded', {
@@ -139,18 +221,30 @@ export function decodeSnapshotBridgeTree(
   if (typeof envelope.truncated !== 'boolean') {
     throw snapshotSourceError('malformed-tree', 'truncated-invalid');
   }
+  const windowRoots = nodes.filter(isWindowRoot);
+  const viewport = viewportFromRoot(windowRoots[0]);
+  // The runner publishes `hittable` for every node as geometric actionability; the guest hands over no
+  // hit-test result, so derive the same fact here from enabled + the node's own frame + the reported
+  // viewport. Publishing it on the raw nodes (rather than in the fold) is what lets `snapshot --raw`
+  // match the runner too, and it is only claimed once every input the rule needs is established — the
+  // reported viewport, with unresolved coordinate-space windows already refused above.
+  if (viewport.kind === 'reported') {
+    publishDerivedHittability(nodes, viewport.rect);
+  }
   return {
     nodes,
     maxTraversalDepth,
-    viewport: viewportFromRoot(
-      nodes.find((node) => node.type === 'Application' || node.type === 'Window'),
-    ),
+    viewport,
+    opaqueRemoteElements: hostedRemoteLeaves.filter((rect) => isOpaqueRemoteLeaf(rect, viewport))
+      .length,
+    unresolvedCoordinateSpaceWindows: countUnresolvedCoordinateSpaceWindows(nodes, viewport),
   };
 
   function visitNode(
     value: Record<string, unknown>,
     parentIndex: number | undefined,
     depth: number,
+    underRemoteHost: boolean,
   ): void {
     if (nodes.length >= limits.maxNodes) {
       throw snapshotSourceError('malformed-tree', 'node-limit-exceeded', {
@@ -168,11 +262,15 @@ export function decodeSnapshotBridgeTree(
     }
     const index = nodes.length;
     const node = nodeFacts(value, index, parentIndex, depth);
-    nodes.push(node);
+    nodes.push(interpretIosNode(node));
     maxTraversalDepth = Math.max(maxTraversalDepth, depth);
+    if (isHostedRemoteLeaf(node, children.length, underRemoteHost)) {
+      hostedRemoteLeaves.push(node.rect);
+    }
+    const hostsRemote = underRemoteHost || isRemoteContentHost(node);
     for (const child of children) {
       if (!isRecord(child)) throw snapshotSourceError('malformed-tree', 'child-invalid');
-      visitNode(child, index, depth + 1);
+      visitNode(child, index, depth + 1, hostsRemote);
     }
   }
 }
@@ -188,11 +286,20 @@ function nodeFacts(
   const baseClass = optionalString(value[ATTRIBUTE.elementBaseType]);
   const automationType = optionalInteger(value[ATTRIBUTE.automationType]);
   const frame = frameFromGuest(value[ATTRIBUTE.frame]);
+  const traits = traitsFromGuest(value[ATTRIBUTE.traits]);
+  const enabled = traits === undefined ? undefined : (traits & NOT_ENABLED_TRAIT) === 0n;
+  // Publishes `selected: true` only when the selected bit is set and omits it otherwise — the same
+  // shape the XCTest tree produces, so a `selected:` selector cannot tell the producers apart.
+  const selected = traits === undefined || (traits & SELECTED_TRAIT) === 0n ? undefined : true;
+  const focused = traits === undefined || (traits & KEYBOARD_FOCUS_TRAIT) === 0n ? undefined : true;
+  const userInteractionEnabled = optionalBoolean(value[ATTRIBUTE.userInteractionEnabled]);
+  // Trimmed like the runner's `placeholderText`: a whitespace placeholder is no placeholder.
+  const placeholder = optionalString(value[ATTRIBUTE.placeholder])?.trim();
   return {
     index,
     ...(parentIndex === undefined ? {} : { parentIndex }),
-    ...(elementTypeName(elementClass, automationType)
-      ? { type: elementTypeName(elementClass, automationType) }
+    ...(elementTypeName(elementClass, automationType, traits)
+      ? { type: elementTypeName(elementClass, automationType, traits) }
       : {}),
     ...(elementClass ? { role: elementClass } : {}),
     ...(baseClass && baseClass !== elementClass ? { subrole: baseClass } : {}),
@@ -202,10 +309,15 @@ function nodeFacts(
     ...(optionalScalar(value[ATTRIBUTE.value])
       ? { value: optionalScalar(value[ATTRIBUTE.value]) }
       : {}),
+    ...(placeholder ? { placeholder } : {}),
     ...(optionalString(value[ATTRIBUTE.identifier])
       ? { identifier: optionalString(value[ATTRIBUTE.identifier]) }
       : {}),
     ...(frame ? { rect: frame } : {}),
+    ...(enabled === undefined ? {} : { enabled }),
+    ...(selected === undefined ? {} : { selected }),
+    ...(focused === undefined ? {} : { focused }),
+    ...(userInteractionEnabled === undefined ? {} : { userInteractionEnabled }),
     depth,
   };
 }
@@ -213,15 +325,44 @@ function nodeFacts(
 function elementTypeName(
   elementClass: string | undefined,
   automationType: number | undefined,
+  traits: bigint | undefined,
 ): string | undefined {
   if (elementClass !== undefined && CLASS_PROMOTED_TYPES[elementClass]) {
     return CLASS_PROMOTED_TYPES[elementClass];
   }
+  if (traits !== undefined && (traits & TAB_BUTTON_TRAIT) !== 0n) return 'Button';
   if (elementClass !== undefined && ELEMENT_TYPE_NAMES.includes(elementClass)) {
     return elementClass;
   }
-  if (automationType === undefined) return undefined;
-  return ELEMENT_TYPE_NAMES[automationType] ?? 'Other';
+  const automationTypeName =
+    automationType === undefined ? undefined : (ELEMENT_TYPE_NAMES[automationType] ?? 'Other');
+  if (automationTypeName !== undefined && automationTypeName !== 'Other') return automationTypeName;
+  return textEntryTypeName(traits) ?? automationTypeName;
+}
+
+function textEntryTypeName(traits: bigint | undefined): string | undefined {
+  if (traits === undefined || (traits & TEXT_ENTRY_TRAIT) === 0n) return undefined;
+  if ((traits & SECURE_TEXT_FIELD_TRAIT) !== 0n) return 'SecureTextField';
+  if ((traits & SEARCH_FIELD_TRAIT) !== 0n) return 'SearchField';
+  return (traits & TEXT_AREA_TRAIT) !== 0n ? 'TextView' : 'TextField';
+}
+
+function isRemoteContentHost(node: RawSnapshotNode): boolean {
+  return node.type === WEB_VIEW_TYPE || node.role === SCENE_HOSTING_VIEW_CLASS;
+}
+
+function isHostedRemoteLeaf(
+  node: RawSnapshotNode,
+  childCount: number,
+  underRemoteHost: boolean,
+): boolean {
+  return underRemoteHost && node.role === REMOTE_ELEMENT_CLASS && childCount === 0;
+}
+
+function isOpaqueRemoteLeaf(rect: Rect | undefined, viewport: IosViewportEvidence): boolean {
+  if (rect === undefined) return true;
+  if (!isPositiveFiniteRect(rect)) return false;
+  return viewport.kind !== 'reported' || isRectVisibleInViewport(rect, viewport.rect);
 }
 
 function frameFromGuest(value: unknown): Rect | undefined {
@@ -237,11 +378,62 @@ function frameFromGuest(value: unknown): Rect | undefined {
 }
 
 function viewportFromRoot(root: RawSnapshotNode | undefined): IosViewportEvidence {
-  if (!root || (root.type !== 'Application' && root.type !== 'Window')) {
+  if (!root || !isWindowRoot(root)) {
     return { kind: 'missing', reason: 'not-provided' };
   }
   if (isPositiveFiniteRect(root.rect)) return { kind: 'reported', rect: root.rect };
   return { kind: 'missing', reason: root.rect ? 'invalid' : 'not-provided' };
+}
+
+function isWindowRoot(node: RawSnapshotNode): boolean {
+  return node.type === 'Application' || node.type === 'Window';
+}
+
+/**
+ * Stamp geometric actionability onto every decoded node, mirroring the XCTest runner's Swift rule
+ * (`parentIndex != nil && isGeometricallyActionable(enabled, frame, viewport)`). A root, a disabled
+ * node, or one whose frame center falls outside the viewport is published `hittable: false`; the
+ * fold's `available` branch then intersects this with the clipped-frame test exactly as it does for
+ * the runner, so the two producers cannot be told apart.
+ */
+function publishDerivedHittability(nodes: RawSnapshotNode[], viewport: Rect): void {
+  for (const node of nodes) {
+    node.hittable =
+      node.parentIndex !== undefined &&
+      isGeometricallyActionable(node.enabled !== false, node.rect, viewport);
+  }
+}
+
+/**
+ * Surface hosts reporting their subtree in a space this capture cannot name.
+ *
+ * The reader hands over the app's windows as siblings under the app root, and the first of them is
+ * the app's own frame. A surface host whose box is that frame quarter-turned is hosted in the device's
+ * native space and every rect under it arrives turned with it (#2612); rotating it back needs the
+ * app's interface orientation, which the reader's attribute set does not carry. Only a host declares a
+ * space — the window, or the surface directly under it where the turn actually shows up — because a
+ * deep node reporting large bounds is content, not a hosted surface. The count is a refusal signal
+ * rather than a repair: the route serves the capture from the runner, which reads the orientation and
+ * publishes one space. Detection is deliberately symmetric — reading the turned surface as the app
+ * frame flags the app's own window instead — so an unexpected window order still refuses rather than
+ * publishing half a screen.
+ */
+function countUnresolvedCoordinateSpaceWindows(
+  nodes: readonly RawSnapshotNode[],
+  viewport: IosViewportEvidence,
+): number {
+  if (viewport.kind !== 'reported') return 0;
+  return nodes.filter(
+    (node) =>
+      isSurfaceHost(node, nodes) &&
+      isQuarterTurnedWindowFrame(node.rect ?? EMPTY_RECT, viewport.rect),
+  ).length;
+}
+
+/** The window itself, or the surface directly under it: where a hosted surface's box appears. */
+function isSurfaceHost(node: RawSnapshotNode, nodes: readonly RawSnapshotNode[]): boolean {
+  if (isWindowRoot(node)) return true;
+  return node.parentIndex === undefined ? false : isWindowRoot(nodes[node.parentIndex] ?? node);
 }
 
 // fallow-ignore-next-line code-duplication
@@ -256,6 +448,27 @@ function optionalScalar(value: unknown): string | undefined {
     throw snapshotSourceError('malformed-tree', 'scalar-invalid');
   }
   return undefined;
+}
+
+/**
+ * The guest sends the uint64 traits word as a decimal string so no bit is lost to a double. One
+ * parse feeds every trait fact the tree publishes — `enabled`, `selected`, and `focused` — so a malformed word
+ * fails the same way no matter which fact is read.
+ */
+function traitsFromGuest(value: unknown): bigint | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string' || !/^\d{1,20}$/.test(value)) {
+    throw snapshotSourceError('malformed-tree', 'traits-invalid');
+  }
+  return BigInt(value);
+}
+
+function optionalBoolean(value: unknown): boolean | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'boolean') {
+    throw snapshotSourceError('malformed-tree', 'user-interaction-invalid');
+  }
+  return value;
 }
 
 function optionalInteger(value: unknown): number | undefined {

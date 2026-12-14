@@ -12,7 +12,9 @@ export type SnapshotTreeRuleContext = {
   suppressNode: (source: RawSnapshotNode, representatives: readonly RawSnapshotNode[]) => void;
 };
 
-export function collectChildrenByParent(nodes: RawSnapshotNode[]): Map<number, RawSnapshotNode[]> {
+export function collectChildrenByParent(
+  nodes: readonly RawSnapshotNode[],
+): Map<number, RawSnapshotNode[]> {
   const childrenByParent = new Map<number, RawSnapshotNode[]>();
   for (const node of nodes) {
     if (typeof node.parentIndex !== 'number') continue;
@@ -21,6 +23,25 @@ export function collectChildrenByParent(nodes: RawSnapshotNode[]): Map<number, R
     childrenByParent.set(node.parentIndex, children);
   }
   return childrenByParent;
+}
+
+/** A node's descendants, walked through parent links only so reported depths are not needed. */
+export function collectSubtreeByParentLinks(
+  root: RawSnapshotNode,
+  childrenByParent: ReadonlyMap<number, RawSnapshotNode[]>,
+): RawSnapshotNode[] {
+  const descendants: RawSnapshotNode[] = [];
+  const visited = new Set<number>([root.index]);
+  const pending = [...(childrenByParent.get(root.index) ?? [])];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!current || visited.has(current.index)) continue;
+    visited.add(current.index);
+    descendants.push(current);
+    const children = childrenByParent.get(current.index);
+    if (children) pending.push(...children);
+  }
+  return descendants;
 }
 
 const descendantEndPositionCache = new WeakMap<RawSnapshotNode[], number[]>();
@@ -187,12 +208,13 @@ export function isRepeatedStaticNode(node: RawSnapshotNode, parentLabel: string)
   return type === 'other' || type === 'statictext' || type === 'link';
 }
 
+/** A patch key set to `undefined` retracts that fact from the presented node. */
 export function mergeReplacement(
   replacements: Map<number, RawSnapshotNode>,
   node: RawSnapshotNode,
   patch: Partial<RawSnapshotNode>,
 ): void {
-  replacements.set(node.index, { ...currentReplacement(replacements, node), ...patch });
+  replacements.set(node.index, patched(currentReplacement(replacements, node), patch));
 }
 
 export function updateReplacement(
@@ -201,14 +223,22 @@ export function updateReplacement(
   update: (current: RawSnapshotNode) => Partial<RawSnapshotNode>,
 ): void {
   const current = currentReplacement(replacements, node);
-  replacements.set(node.index, { ...current, ...update(current) });
+  replacements.set(node.index, patched(current, update(current)));
+}
+
+function patched(current: RawSnapshotNode, patch: Partial<RawSnapshotNode>): RawSnapshotNode {
+  const next: Record<string, unknown> = { ...current, ...patch };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) delete next[key];
+  }
+  return next as RawSnapshotNode;
 }
 
 function currentReplacement(
   replacements: ReadonlyMap<number, RawSnapshotNode>,
   node: RawSnapshotNode,
 ): RawSnapshotNode {
-  return { ...node, ...replacements.get(node.index) };
+  return replacements.get(node.index) ?? node;
 }
 
 export function findLargestViewportRect(nodes: Iterable<RawSnapshotNode>): RawSnapshotNode['rect'] {

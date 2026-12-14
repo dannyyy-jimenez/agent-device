@@ -43,22 +43,30 @@ const KERNEL_ERRORS = 'packages/kernel/src/errors.ts';
 const KERNEL_DEVICE = 'packages/kernel/src/device.ts';
 const REQUEST_PROGRESS = 'packages/contracts/src/request-progress.ts';
 const DAEMON_HTTP = 'packages/contracts/src/daemon-http.ts';
-const HTTP_ERRORS = 'src/daemon/http-errors.ts';
-const HTTP_SERVER = 'src/daemon/server/http-server.ts';
-const UPLOAD_HTTP = 'src/daemon/upload-http.ts';
-const ARTIFACT_HTTP = 'src/daemon/downloadable-artifact-http.ts';
-const REQUEST_DIAGNOSTICS_HTTP = 'src/daemon/request-diagnostics-http.ts';
-const SESSION_TENANT_SCOPE = 'src/daemon/session-tenant-scope.ts';
-const HTTP_REQUEST_TARGET = 'src/daemon/http-request-target.ts';
-const REMOTE_REQUEST_DIAGNOSTICS = 'src/remote/remote-request-diagnostics.ts';
-const PROGRESS_PROTOCOL = 'src/daemon/request-progress-protocol.ts';
-const CLIENT_RPC = 'src/daemon-client/daemon-client-rpc.ts';
-const CLIENT_PROGRESS = 'src/daemon-client/daemon-client-progress.ts';
-const CLIENT_TRANSPORT = 'src/daemon-client/daemon-client-transport.ts';
-const UPLOAD_CLIENT = 'src/remote/upload-client.ts';
-const REMOTE_ARTIFACTS = 'src/remote/daemon-artifacts.ts';
-const ARTIFACT_DOWNLOAD = 'src/remote/artifact-download.ts';
-const UPLOAD_STREAM = 'src/remote/upload-stream.ts';
+const HTTP_ERRORS = 'packages/daemon/src/server/http-errors.ts';
+const HTTP_SERVER = 'packages/daemon/src/server/http/http-server.ts';
+const HTTP_RPC_ENVELOPE = 'packages/daemon/src/server/http/http-rpc-envelope.ts';
+const HTTP_RPC_METHODS = 'packages/daemon/src/server/http/http-rpc-methods.ts';
+const HTTP_AUTHORIZATION = 'packages/daemon/src/server/http/http-authorization.ts';
+const HTTP_INSTANCE_PRECONDITION = 'packages/daemon/src/server/http/http-instance-precondition.ts';
+const HTTP_CHECKED_RPC = 'packages/daemon/src/server/http/http-checked-rpc.ts';
+const UPLOAD_HTTP = 'packages/daemon/src/server/upload-http.ts';
+const ARTIFACT_HTTP = 'packages/daemon/src/server/downloadable-artifact-http.ts';
+const REQUEST_DIAGNOSTICS_HTTP = 'packages/daemon/src/server/request-diagnostics-http.ts';
+const SESSION_TENANT_SCOPE = 'packages/daemon/src/core/session-tenant-scope.ts';
+const HTTP_REQUEST_TARGET = 'packages/daemon/src/server/http-request-target.ts';
+const REMOTE_REQUEST_DIAGNOSTICS = 'packages/remote/src/remote-request-diagnostics.ts';
+const PROGRESS_PROTOCOL = 'packages/daemon-contracts/src/request-progress-protocol.ts';
+const CLIENT_RPC = 'packages/daemon-client/src/daemon-client-rpc.ts';
+const CLIENT_PROGRESS = 'packages/daemon-client/src/daemon-client-progress.ts';
+const CLIENT_TRANSPORT = 'packages/daemon-client/src/daemon-client-transport.ts';
+const CLIENT_CHECKED_RPC = 'packages/daemon-client/src/daemon-client-checked-rpc.ts';
+const DAEMON_PROXY = 'packages/proxy/src/daemon-proxy.ts';
+const PROXY_CHECKED_RPC = 'packages/proxy/src/checked-rpc-admission.ts';
+const UPLOAD_CLIENT = 'packages/remote/src/upload-client.ts';
+const REMOTE_ARTIFACTS = 'packages/remote/src/daemon-artifacts.ts';
+const ARTIFACT_DOWNLOAD = 'packages/remote/src/artifact-download.ts';
+const UPLOAD_STREAM = 'packages/remote/src/upload-stream.ts';
 
 function from(file: string, ...names: string[]): WireDeclarationRef[] {
   return names.map((name) => ({ file, name }));
@@ -68,11 +76,90 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
   {
     adrBullet: 'HTTP route requirements for /health, /rpc, /upload, or /artifacts/*.',
     declarations: [
-      ...from(DAEMON_HTTP, 'DAEMON_HTTP_BASE_PATH', 'buildDaemonHttpUrl', 'buildDaemonHttpBaseUrl'),
-      ...from(DAEMON_HTTP, 'DaemonHealthPayload', 'buildDaemonHealthPayload'),
+      ...from(
+        DAEMON_HTTP,
+        'DAEMON_HTTP_BASE_PATH',
+        'DAEMON_HTTP_INSTANCE_HEADER',
+        'DAEMON_HTTP_INSTANCE_MISMATCH_HEADER',
+        'DAEMON_HTTP_UPSTREAM_INSTANCE_HEADER',
+        'buildDaemonHttpUrl',
+        'buildDaemonHttpBaseUrl',
+        'resolveHttpRequestBaseUrl',
+        'nodeHttpRequestUrl',
+        'normalizeDaemonPublicOrigin',
+        'containsInvalidHttpUrlCharacter',
+      ),
+      ...from(
+        DAEMON_HTTP,
+        'DaemonHealthPayload',
+        'buildDaemonHealthPayload',
+        'buildDaemonInstanceMismatchRpcResponse',
+      ),
+      ...from(HTTP_INSTANCE_PRECONDITION, 'refuseStaleDaemonInstance'),
+      // The checked RPC route (ADR 0006): the server refuses protocol skew before dispatch, with a
+      // typed refusal header the client reads in place of a `/health` probe.
+      ...from(
+        DAEMON_HTTP,
+        'DAEMON_HTTP_CHECKED_RPC_ROUTE',
+        'DAEMON_HTTP_CHECKED_RPC_CAPABILITY',
+        'DAEMON_HTTP_RPC_PROTOCOL_HEADER',
+        'DAEMON_HTTP_REFUSAL_HEADER',
+        'DAEMON_HTTP_REFUSALS',
+        'CheckedRpcProtocolRefusal',
+        'checkedRpcProtocolRefusal',
+        'checkedRpcRefusalId',
+        'CheckedRpcRefusalSide',
+        'readCheckedRpcRefusalSide',
+        'buildCheckedRpcProtocolRefusal',
+      ),
+      ...from(
+        HTTP_CHECKED_RPC,
+        'readCheckedRpcProtocolRefusal',
+        'refuseCheckedRpcCredential',
+        'withUnregisteredTrackingId',
+        'sendCheckedRpcProtocolRefusal',
+        'readFrameParams',
+      ),
+      ...from(HTTP_SERVER, 'DAEMON_HTTP_CAPABILITIES'),
+      ...from(DAEMON_PROXY, 'isRpcRoute'),
+      ...from(
+        PROXY_CHECKED_RPC,
+        'refuseCheckedRpcProtocol',
+        'localCheckedRpcRefusal',
+        'refusalResponse',
+        'localRequestId',
+        'readUpstreamRefusalDetails',
+        'UPSTREAM_REFUSAL_MAX_BYTES',
+      ),
+      // Consumer side of the checked route: which answers the client reads as a refusal, and the
+      // refusal metadata it validates before it names who must upgrade.
+      ...from(
+        CLIENT_CHECKED_RPC,
+        'isCheckedRpcOutcomeResponse',
+        'CheckedRpcOutcome',
+        'ReadHealthLink',
+        'readCheckedRpcOutcome',
+        'checkedRpcRefusalError',
+        'protocolMismatchError',
+        'readRefusalDetails',
+        'isJsonRpcAnswer',
+      ),
+      ...from(
+        DAEMON_PROXY,
+        'refuseStaleProxyInstance',
+        'sendInstanceMismatch',
+        'buildUpstreamInstancePreconditionHeaders',
+      ),
+      ...from(
+        CLIENT_TRANSPORT,
+        'buildRemoteInstancePreconditionHeaders',
+        'isRemoteInstanceMismatchResponse',
+        'isRemoteInstanceMismatch',
+      ),
       // A shrunk body limit rejects payloads a released client still sends, so
       // it is a route requirement rather than an implementation detail.
       ...from(HTTP_SERVER, 'MAX_HTTP_RPC_BODY_BYTES'),
+      ...from(DAEMON_HTTP, 'DAEMON_REQUEST_MAX_BYTES'),
       ...from(
         UPLOAD_HTTP,
         'DIRECT_UPLOAD_PATH_PREFIX',
@@ -83,7 +170,12 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
         // Carries the 308 resumable-upload framing (status, headers).
         'handleResumableUpload',
         'handleUploadFinalize',
-        'resolveHttpRequestBaseUrl',
+      ),
+      ...from(
+        DAEMON_PROXY,
+        'rewrittenUploadPreflightResponse',
+        'rewriteUploadDirectUrl',
+        'rewriteUploadPreflightResponse',
       ),
       ...from(
         ARTIFACT_HTTP,
@@ -101,6 +193,12 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
       // URL builder below is its counterpart.
       ...from(REQUEST_DIAGNOSTICS_HTTP, 'resolveRequestDiagnosticsHttpRoute'),
       ...from(REMOTE_REQUEST_DIAGNOSTICS, 'buildRemoteRequestDiagnosticsUrl'),
+      ...from(
+        'packages/daemon-contracts/src/daemon-resolution.ts',
+        'DAEMON_CAPABILITIES',
+        'DaemonCapability',
+        'readDaemonCapabilities',
+      ),
       // Consumer side of /health: the client reads this payload and refuses a
       // mismatched peer from it, so a narrowed reader defeats the very check
       // ADR 0006 built. `readRemoteDaemonHealth` is where the comparison lives.
@@ -110,6 +208,11 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
         'RemoteDaemonHealthLink',
         'readHealthPayload',
         'readHealthLink',
+        'HEALTH_SERVICES',
+        'isHealthService',
+        'HEALTH_VERSION',
+        'HEALTH_VERSION_MAX_LENGTH',
+        'readHealthVersion',
         'readDaemonHttpHealth',
         'readRemoteDaemonHealth',
       ),
@@ -125,7 +228,9 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
     // instead, which is what the gate exists to prevent.
     uncovered:
       'createDaemonHttpServer dispatch wiring, and the /health and /rpc path literals inside it: ' +
-      'a moved route 404s at connect time rather than misparsing, so it stays reviewer-owned.',
+      'a moved route 404s at connect time rather than misparsing, so it stays reviewer-owned. ' +
+      'The daemon selection of configured publicOrigin versus validated ingress origin also ' +
+      'stays reviewer-owned; the origin constructors and proxy ticket rewrite are digested.',
   },
   {
     adrBullet: 'Authentication semantics required to authorize RPC, upload, or artifact requests.',
@@ -135,9 +240,10 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
         'buildDaemonHttpAuthHeaders',
         'DAEMON_HTTP_TENANT_HEADER',
         'buildDaemonHttpTenantHeaders',
+        'isTenantOwnedSessionName',
       ),
       ...from(
-        HTTP_SERVER,
+        HTTP_AUTHORIZATION,
         'HttpAuthHookContext',
         'HttpAuthHookResult',
         'HttpAuthHook',
@@ -147,7 +253,14 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
         'enforceDaemonToken',
         'authorizeAuxiliaryHttpRequest',
       ),
-      ...from(UPLOAD_HTTP, 'AuxiliaryHttpAuthorizer', 'buildUploadTicketAuthHeaders'),
+      // Every upload route authorizes through authorizeUpload: it names the command the
+      // auth hook sees, and each route names its positionals.
+      ...from(
+        UPLOAD_HTTP,
+        'AuxiliaryHttpAuthorizer',
+        'buildUploadTicketAuthHeaders',
+        'authorizeUpload',
+      ),
       ...from(ARTIFACT_HTTP, 'DownloadableArtifactHttpAuthorizer'),
       // The diagnostics route's authorization: the same token/auth-hook gate as
       // the artifact routes, plus the tenant rule that decides which sessions a
@@ -155,12 +268,7 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
       // is that rule; the namespace it takes says whether the caller's sessions
       // were partitioned at all, which is what the naming side keys off.
       ...from(REQUEST_DIAGNOSTICS_HTTP, 'RequestDiagnosticsHttpAuthorizer'),
-      ...from(
-        SESSION_TENANT_SCOPE,
-        'TenantSessionNamespace',
-        'isTenantOwnedSessionName',
-        'isTenantAddressableSessionName',
-      ),
+      ...from(SESSION_TENANT_SCOPE, 'TenantSessionNamespace', 'isTenantAddressableSessionName'),
     ],
   },
   {
@@ -189,21 +297,30 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
         'SessionIsolationMode',
         'RESPONSE_LEVELS',
         'ResponseLevel',
+        'COORDINATE_UNITS',
+        'CoordinateUnit',
       ),
       ...from(KERNEL_DEVICE, 'PLATFORM_SELECTORS', 'PlatformSelector'),
+      ...from('packages/contracts/src/daemon-wire-request.ts', 'DaemonWireRequestMeta'),
+      ...from('packages/contracts/src/device-pin.ts', 'DevicePin', 'DevicePinSelector'),
+      ...from(
+        'packages/contracts/src/device-inventory.ts',
+        'DEVICE_PIN_SELECTOR_KEYS',
+        'parseDevicePinSelector',
+        'readDevicePin',
+      ),
       // The CLI's projection of a command into the request the daemon receives.
       // Its embedded flag/option vocabulary is waived rather than listed — see
       // closure-policy.ts: those reach the peer inside DaemonRequest's untyped
       // `flags`/`input` bags, and ADR 0006 calls new flags additive.
-      ...from('src/commands/cli-grammar/types.ts', 'DaemonCommandRequest'),
+      ...from('packages/command-surface/src/cli-grammar/types.ts', 'DaemonCommandRequest'),
       // The lease method vocabulary the client and daemon must agree on.
       ...from('packages/contracts/src/lease-scope.ts', 'LeaseRpcCommand'),
       // Producer side: the method vocabulary a released client sends, and the
       // projections that turn each method's params into a DaemonRequest.
+      ...from(HTTP_RPC_ENVELOPE, 'JsonRpcRequest', 'JsonRpcResponse'),
       ...from(
-        HTTP_SERVER,
-        'JsonRpcRequest',
-        'JsonRpcResponse',
+        HTTP_RPC_METHODS,
         'COMMAND_RPC_METHODS',
         'INSTALL_FROM_SOURCE_RPC_METHODS',
         'RELEASE_MATERIALIZED_PATHS_RPC_METHODS',
@@ -217,11 +334,16 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
         'toInstallFromSourceDaemonRequest',
         'toReleaseMaterializedPathsDaemonRequest',
       ),
+      ...from(
+        'packages/daemon/src/core/request-session-intake.ts',
+        'resolveRequestSessionAtIntake',
+      ),
       // Consumer side: the payload the client actually puts on the wire. A
       // client-only change here breaks an older daemon just as surely.
+      ...from(CLIENT_RPC, 'buildHttpRpcPayload'),
       ...from(
-        CLIENT_RPC,
-        'buildHttpRpcPayload',
+        'packages/contracts/src/lease-scope.ts',
+        'buildDaemonRpcRequest',
         'isLeaseRpcCommand',
         'leaseRpcMethodForCommand',
         'buildLeaseRpcParams',
@@ -237,13 +359,24 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
         'DaemonResponse',
         'DaemonResponseData',
         'ResponseCost',
+        'ResponseCoordinates',
+        'readResponseCoordinates',
         'DaemonArtifact',
         'DaemonArtifactType',
         'DaemonArtifactKnownType',
+        'ScriptDeliveryFailure',
+        'readScriptDeliveryFailure',
+      ),
+      ...from(
+        'packages/contracts/src/replay.ts',
+        'ReplaySuiteRecordingArtifacts',
+        'ReplaySuiteRecordingArtifact',
       ),
       ...from(
         KERNEL_ERRORS,
         'DaemonError',
+        'ErrorWireDetails',
+        'DispatchDisclosure',
         'DiagnosticsRecordRef',
         'ErrorCause',
         'readDiagnosticsRecordRef',
@@ -269,7 +402,7 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
         'serializeDaemonRpcResponseEnvelope',
       ),
       ...from(
-        HTTP_SERVER,
+        HTTP_RPC_ENVELOPE,
         'createRpcError',
         'sendJson',
         'writeProgressEnvelope',
@@ -293,7 +426,7 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
         'sendUploadedArtifactResponse',
       ),
       // The resumable-upload ticket the preflight response hands back.
-      ...from('src/daemon/resumable-upload.ts', 'BeginResumableUploadOptions'),
+      ...from('packages/daemon/src/server/resumable-upload.ts', 'BeginResumableUploadOptions'),
       // `NormalizedHttpError` is `ReturnType<typeof normalizeError>`, so the
       // function and its return type — not a type alias — are what fix the
       // REST error payload a released client parses.
@@ -311,6 +444,7 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
       ...from(
         REMOTE_REQUEST_DIAGNOSTICS,
         'RemoteDiagnosticsEndpoint',
+        'DiagnosticsHandoff',
         'RemoteDaemonErrorPayload',
         'localizeRemoteDaemonError',
         'fetchRemoteRequestDiagnostics',
@@ -344,6 +478,7 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
         'parseUploadPreflightResult',
         'isStringRecord',
         'requestUploadPreflight',
+        'requestUploadControl',
         'uploadDirectArtifact',
         'tryDirectUploadWithResume',
         'shouldRetryDirectUpload',
@@ -352,7 +487,7 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
       ),
       // The prepared artifact whose fields (sha256, sizeBytes, fileName,
       // artifactType, contentType) ARE the preflight body the daemon parses.
-      ...from('src/remote/upload-client-artifact.ts', 'PreparedUploadArtifact'),
+      ...from('packages/remote/src/upload-client-artifact.ts', 'PreparedUploadArtifact'),
       // Consumer side of the resumable 308 contract. Listing the daemon's
       // `handleResumableUpload` proves it still PRODUCES 308; it says nothing
       // about the client still CONSUMING the released one. These own which
@@ -369,6 +504,7 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
         UPLOAD_STREAM,
         'MAX_UPLOAD_REDIRECTS',
         'UploadStreamResponse',
+        'UploadHandoff',
         'streamFileToHttpRequest',
         'streamFileToHttpRequestAttempt',
         'buildUploadRequestHeaders',
@@ -384,14 +520,42 @@ export const WIRE_SURFACE: readonly WireSurfaceGroup[] = [
       ...from(
         REMOTE_ARTIFACTS,
         'DaemonArtifactEndpoint',
+        'RemoteDaemonArtifactEndpoint',
         'buildDaemonArtifactUrl',
         'isRemoteDaemon',
         'DownloadRemoteArtifactParams',
         'downloadRemoteArtifact',
+        'FetchRemoteArtifactParams',
+        'fetchRemoteArtifact',
         'materializeRemoteArtifacts',
+        'downloadResponseArtifacts',
+        'downloadOneArtifact',
+        'DroppedArtifact',
         'resolveMaterializedArtifactPath',
+        'resolveOrdinaryArtifactFallbackPath',
       ),
-      ...from(ARTIFACT_DOWNLOAD, 'RemoteArtifactDownload', 'downloadRemoteArtifactFromUrl'),
+      // The client functions and types that write the remote open --save-script request field and
+      // read the session-script artifact fields (ADR 0016).
+      ...from(
+        'packages/remote/src/session-script-destination.ts',
+        'SessionScriptDelivery',
+        'sendRemoteScriptOpen',
+        'RemoteEndpoint',
+      ),
+      ...from(
+        'packages/remote/src/script-version-publisher.ts',
+        'publishScriptVersion',
+        'PublishOutcome',
+      ),
+      ...from(
+        ARTIFACT_DOWNLOAD,
+        'RemoteArtifactRequest',
+        'RemoteArtifactDownload',
+        'RemoteArtifactFetch',
+        'downloadRemoteArtifactFromUrl',
+        'fetchRemoteArtifactFromUrl',
+        'requestRemoteArtifact',
+      ),
     ],
   },
 ];

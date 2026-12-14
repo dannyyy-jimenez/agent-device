@@ -1,4 +1,8 @@
-export { isScrollableNodeLike, isScrollableType } from '../snapshot-scroll.ts';
+export {
+  isScrollIndicatorNode,
+  isScrollableNodeLike,
+  isScrollableType,
+} from '../snapshot-scroll.ts';
 export {
   findSnapshotScopeRange,
   matchesSnapshotScope,
@@ -7,10 +11,30 @@ export {
   type SnapshotScopeCandidate,
 } from '../snapshot-scope.ts';
 export {
+  snapshotStateProvenance,
+  systemSurfaceBundleId,
+  androidSnapshotSystemSurface,
+  isSnapshotBackend,
+  usesMobileSnapshotPresentation,
+  inheritPostGestureOutcome,
+  isPostGestureRestUnproven,
+  readPostGestureOutcome,
+  snapshotRefMinting,
+  snapshotRoleDialect,
   buildSnapshotNodeMap,
-  findNearestAncestor,
   findSnapshotAncestor,
-} from '../snapshot-tree.ts';
+  findNearestAncestor,
+  type SnapshotProvenance,
+  type SnapshotBackend,
+  type SnapshotProducer,
+  type SnapshotProducerRegistry,
+  type SnapshotStateProvenance,
+  type SnapshotCaptureProvenance,
+  type SnapshotSystemSurface,
+  type SnapshotState,
+  type PostGestureAction,
+  type PostGestureOutcome,
+} from '../snapshot-model.ts';
 export {
   collectViewportRects,
   createSnapshotVisibility,
@@ -23,9 +47,13 @@ export {
   type SnapshotVisibilityProbe,
 } from '../snapshot-visibility.ts';
 export {
+  androidFieldValue,
   extractNodeText,
   isFillableType,
   isMeaningfulLabel,
   isMeaningfulSignal,
   normalizeType,
+  isNativeIosSnapshotBarNode,
+  snapshotBarKind,
+  snapshotNodeKindIncludesAny,
 } from '../snapshot-text.ts';

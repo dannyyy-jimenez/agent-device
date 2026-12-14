@@ -1,0 +1,78 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "composite": true,
+    "noEmit": false,
+    "emitDeclarationOnly": true,
+    "declaration": true,
+    "declarationDir": "./dist-types",
+    "rootDir": "./src",
+    "tsBuildInfoFile": "./dist-types/index.tsbuildinfo"
+  },
+  "include": ["src"],
+  "references": [
+    {
+      "path": "../plugins"
+    },
+    {
+      "path": "../ad-replay"
+    },
+    {
+      "path": "../ad-script"
+    },
+    {
+      "path": "../apple-runner"
+    },
+    {
+      "path": "../capture-kit"
+    },
+    {
+      "path": "../command-registry"
+    },
+    {
+      "path": "../contracts"
+    },
+    {
+      "path": "../daemon-contracts"
+    },
+    {
+      "path": "../device-selection"
+    },
+    {
+      "path": "../gestures"
+    },
+    {
+      "path": "../host-kit"
+    },
+    {
+      "path": "../kernel"
+    },
+    {
+      "path": "../maestro"
+    },
+    {
+      "path": "../platform-android"
+    },
+    {
+      "path": "../platform-apple"
+    },
+    {
+      "path": "../proxy"
+    },
+    {
+      "path": "../replay-port"
+    },
+    {
+      "path": "../selectors"
+    },
+    {
+      "path": "../session-journal"
+    },
+    {
+      "path": "../test-kit"
+    },
+    {
+      "path": "../replay"
+    }
+  ]
+}

@@ -2,33 +2,66 @@ package com.callstack.agentdevice.snapshothelper;
 
 import android.app.UiAutomation;
 import android.os.SystemClock;
-import android.view.InputDevice;
 import android.view.MotionEvent;
+import android.view.ViewConfiguration;
 
 /** Injects a validated touch plan through UiAutomation with real-time sample pacing. */
 final class TouchPlanInjector {
+  private static final long DOUBLE_TAP_GAP_MS = 75;
+
   private TouchPlanInjector() {}
 
   static int inject(UiAutomation automation, TouchPlan plan) {
+    if (TouchPlan.DOUBLE_TAP.equals(plan.kind)) return injectDoubleTap(automation, plan);
     long downTime = SystemClock.uptimeMillis();
     long eventTime = downTime;
-    PointerState active = pointerStateAt(plan, 0).firstOnly();
+    PointerState active = pointerStateAt(plan, 0).firstN(1);
     int count = 0;
     try {
       for (PointerEventSchedule.Step step :
           PointerEventSchedule.create(plan.pointers.length, sampleOffsets(plan))) {
-        active = pointerStateAt(plan, step.sampleIndex);
-        if (step.pointerCount == 1) active = active.firstOnly();
+        active = pointerStateAt(plan, step.sampleIndex).firstN(step.pointerCount);
         eventTime = downTime + step.offsetMs;
         injectEvent(
             automation,
-            motionEvent(downTime, eventTime, motionEventAction(step.action), active),
+            motionEvent(
+                downTime, eventTime, motionEventAction(step.action, step.pointerCount), active),
             step.waitForDispatch);
         count += 1;
       }
       return count;
     } catch (RuntimeException error) {
       if (count > 0) injectCancel(automation, downTime, SystemClock.uptimeMillis(), active);
+      throw error;
+    }
+  }
+
+  private static int injectDoubleTap(UiAutomation automation, TouchPlan plan) {
+    PointerState pointer = pointerStateAt(plan, 0);
+    long firstUp = injectTap(automation, pointer, SystemClock.uptimeMillis(), plan.durationMs, false);
+    // SystemClock.sleep ignores an interrupt and restores the flag, so a canceled request still
+    // lifts the second contact instead of leaving a lone tap behind.
+    sleepUntil(firstUp + DOUBLE_TAP_GAP_MS);
+    long secondDown = SystemClock.uptimeMillis();
+    if (secondDown - firstUp > ViewConfiguration.getDoubleTapTimeout()) {
+      throw new IllegalStateException("The Android double tap window elapsed after the first tap");
+    }
+    injectTap(automation, pointer, secondDown, plan.durationMs, true);
+    return 4;
+  }
+
+  private static long injectTap(
+      UiAutomation automation, PointerState pointer, long downTime, int durationMs,
+      boolean waitForDispatch) {
+    injectEvent(automation, motionEvent(downTime, downTime, MotionEvent.ACTION_DOWN, pointer), false);
+    try {
+      sleepUntil(downTime + durationMs);
+      long upTime = SystemClock.uptimeMillis();
+      injectEvent(automation, motionEvent(downTime, upTime, MotionEvent.ACTION_UP, pointer),
+          waitForDispatch);
+      return upTime;
+    } catch (RuntimeException error) {
+      injectCancel(automation, downTime, SystemClock.uptimeMillis(), pointer);
       throw error;
     }
   }
@@ -42,16 +75,18 @@ final class TouchPlanInjector {
     return offsets;
   }
 
-  private static int motionEventAction(PointerEventSchedule.Action action) {
+  /** The changing contact of a pointer transition is the highest active index. */
+  private static int motionEventAction(PointerEventSchedule.Action action, int pointerCount) {
+    int changingIndex = (pointerCount - 1) << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
     switch (action) {
       case DOWN:
         return MotionEvent.ACTION_DOWN;
       case POINTER_DOWN:
-        return MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+        return MotionEvent.ACTION_POINTER_DOWN | changingIndex;
       case MOVE:
         return MotionEvent.ACTION_MOVE;
       case POINTER_UP:
-        return MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+        return MotionEvent.ACTION_POINTER_UP | changingIndex;
       case UP:
         return MotionEvent.ACTION_UP;
       default:
@@ -102,37 +137,7 @@ final class TouchPlanInjector {
 
   private static MotionEvent motionEvent(
       long downTime, long eventTime, int action, PointerState pointers) {
-    MotionEvent.PointerProperties[] properties =
-        new MotionEvent.PointerProperties[pointers.count];
-    MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[pointers.count];
-    for (int index = 0; index < pointers.count; index += 1) {
-      properties[index] = new MotionEvent.PointerProperties();
-      properties[index].id = index;
-      properties[index].toolType = MotionEvent.TOOL_TYPE_FINGER;
-      coords[index] = new MotionEvent.PointerCoords();
-      coords[index].x = pointers.x[index];
-      coords[index].y = pointers.y[index];
-      coords[index].pressure = 1.0f;
-      coords[index].size = 1.0f;
-    }
-    MotionEvent event =
-        MotionEvent.obtain(
-            downTime,
-            eventTime,
-            action,
-            pointers.count,
-            properties,
-            coords,
-            0,
-            0,
-            1.0f,
-            1.0f,
-            0,
-            0,
-            InputDevice.SOURCE_TOUCHSCREEN,
-            0);
-    event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-    return event;
+    return TouchEvents.obtain(downTime, eventTime, action, pointers.x, pointers.y, 0);
   }
 
   private static final class PointerState {
@@ -146,8 +151,10 @@ final class TouchPlanInjector {
       this.y = y;
     }
 
-    PointerState firstOnly() {
-      return new PointerState(new float[] {x[0]}, new float[] {y[0]});
+    PointerState firstN(int pointerCount) {
+      if (pointerCount == count) return this;
+      return new PointerState(
+          java.util.Arrays.copyOf(x, pointerCount), java.util.Arrays.copyOf(y, pointerCount));
     }
   }
 }

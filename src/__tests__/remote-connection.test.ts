@@ -1,5 +1,6 @@
 import { afterEach, test, vi } from 'vitest';
 import assert from 'node:assert/strict';
+import { withCapturedStdoutAsync, pluginHome } from '@agent-device/test-kit';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -15,40 +16,40 @@ import {
   writeReplacedProfiles,
 } from './remote-connection.fixtures.ts';
 
-vi.mock('../metro/client-metro-companion.ts', () => ({
-  stopMetroCompanion: vi.fn(),
-}));
-
-vi.mock('../client/client-react-devtools-companion.ts', () => ({
-  stopReactDevtoolsCompanion: vi.fn(),
+vi.mock('@agent-device/react-native', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@agent-device/react-native')>()),
+  stopMetroTunnel: vi.fn(),
 }));
 
 import {
   connectCommand,
   connectionCommand,
   disconnectCommand,
-} from '../cli/commands/connection.ts';
-import { writeGeneratedRemoteConfig } from '../cli/connection/generated-config.ts';
-import {
-  hasDeferredMetroConfig,
   materializeRemoteConnectionForCommand,
-  CLOUD_WEBDRIVER_REMOTE_LEASE_TTL_MS,
-  PROXY_REMOTE_LEASE_TTL_MS,
-} from '../cli/commands/connection-runtime.ts';
-import { stopMetroCompanion } from '../metro/client-metro-companion.ts';
+} from './test-utils/host-bound-commands.ts';
+import { writeGeneratedRemoteConfig } from '../cli/connection/generated-config.ts';
+import { REMOTE_LEASE_IDLE_TTL_MS } from '@agent-device/contracts/lease-scope';
+import { hasDeferredMetroConfig } from '../cli/commands/connection-metro-runtime.ts';
+import { stopMetroTunnel } from '@agent-device/react-native';
 import { AppError } from '@agent-device/kernel/errors';
+import { selectAwsDeviceFarmPlugin } from './test-utils/aws-device-farm-plugin-inventory.ts';
 import {
   hashRemoteConfigFile,
   readActiveConnectionState,
   readRemoteConnectionState,
   writeRemoteConnectionState,
-} from '../remote/remote-connection-state.ts';
-import type { AgentDeviceClient } from '../agent-device-client.ts';
+} from '@agent-device/remote/remote-connection-state';
+import type { AgentDeviceClient } from '@agent-device/command-surface';
+
+vi.mock('@agent-device/plugins/store', async (importOriginal) =>
+  (await import('./test-utils/limrun-plugin-store.ts')).storeWithLimrunInstalled(
+    importOriginal as () => Promise<typeof import('@agent-device/plugins/store')>,
+  ),
+);
 
 afterEach(() => {
   vi.clearAllMocks();
   vi.restoreAllMocks();
-  vi.unstubAllEnvs();
 });
 
 test('deferred Metro config ignores perf-style kind values', () => {
@@ -79,7 +80,7 @@ test('connect auto-generates a local session and writes minimal remote state', a
     JSON.stringify({ daemonBaseUrl: 'https://daemon.example.test' }),
   );
 
-  await captureStdout(async () => {
+  await withCapturedStdoutAsync(async () => {
     await connectCommand({
       positionals: [],
       flags: {
@@ -114,7 +115,7 @@ test('connect auto-generates a local session and writes minimal remote state', a
 test('connect proxy writes normal remote state with generated non-secret profile', async () => {
   const { tempRoot, stateDir } = connectionWorkspace('agent-device-connect-proxy-');
 
-  await captureStdout(async () => {
+  await withCapturedStdoutAsync(async () => {
     await connectCommand({
       positionals: ['proxy'],
       flags: {
@@ -162,7 +163,7 @@ test('connect proxy writes normal remote state with generated non-secret profile
 test('connect daemon-base-url shortcut uses proxy profile for direct proxy URLs', async () => {
   const { tempRoot, stateDir } = connectionWorkspace('agent-device-connect-proxy-shortcut-');
 
-  await captureStdout(async () => {
+  await withCapturedStdoutAsync(async () => {
     await connectCommand({
       positionals: [],
       flags: {
@@ -194,7 +195,7 @@ test('connect proxy scopes generated client identity by explicit session', async
   const { tempRoot, stateDir } = connectionWorkspace('agent-device-connect-proxy-sessions-');
 
   for (const session of ['agent-a', 'agent-b']) {
-    await captureStdout(async () => {
+    await withCapturedStdoutAsync(async () => {
       await connectCommand({
         positionals: ['proxy'],
         flags: {
@@ -223,7 +224,7 @@ test('connect proxy scopes generated client identity by explicit session', async
 test('connect proxy notice distinguishes safe inventory from lease allocation', async () => {
   const { tempRoot, stateDir } = connectionWorkspace('agent-device-connect-proxy-notice-');
 
-  const stdout = await captureStdout(async () => {
+  const stdout = await withCapturedStdoutAsync(async () => {
     await connectCommand({
       positionals: ['proxy'],
       flags: {
@@ -304,7 +305,7 @@ test('connect proxy rejects remote-config and unknown provider combinations', as
         },
         client: createTestClient(),
       }),
-    /Supported providers: cloud, proxy, browserstack, aws-device-farm/,
+    /Supported providers: cloud, proxy, limrun/,
   );
   fs.rmSync(tempRoot, { recursive: true, force: true });
 });
@@ -322,7 +323,7 @@ test('connect reports deferred Metro runtime preparation when remote config has 
     }),
   );
 
-  const stdout = await captureStdout(async () => {
+  const stdout = await withCapturedStdoutAsync(async () => {
     await connectCommand({
       positionals: [],
       flags: {
@@ -390,7 +391,7 @@ test('connection status re-emits the deferred Metro command scoped to the named 
     client: createTestClient(),
   });
 
-  const stdout = await captureStdout(async () => {
+  const stdout = await withCapturedStdoutAsync(async () => {
     await connectionCommand({
       positionals: ['status'],
       flags: {
@@ -433,7 +434,7 @@ test('connect without a session creates a fresh connection without replacing the
     runId: 'run-123',
   };
 
-  await captureStdout(async () => {
+  await withCapturedStdoutAsync(async () => {
     await connectCommand({
       positionals: [],
       flags: connectFlags,
@@ -442,7 +443,7 @@ test('connect without a session creates a fresh connection without replacing the
   });
   const firstState = readActiveConnectionState({ stateDir });
 
-  await captureStdout(async () => {
+  await withCapturedStdoutAsync(async () => {
     await connectCommand({
       positionals: [],
       flags: connectFlags,
@@ -632,7 +633,7 @@ test('proxy open resolves device key before allocating lease', async () => {
   assert.equal(allocate.request?.leaseProvider, 'proxy');
   assert.equal(allocate.request?.clientId, 'client-1');
   assert.equal(allocate.request?.deviceKey, 'ios:mobile:SIM-001');
-  assert.equal(allocate.request?.ttlMs, PROXY_REMOTE_LEASE_TTL_MS);
+  assert.equal(allocate.request?.ttlMs, REMOTE_LEASE_IDLE_TTL_MS);
   assert.equal(allocate.request?.leaseBackend, 'ios-instance');
   assert.equal(materialized.flags.leaseId, 'abc123abc123abc1');
   assert.equal(materialized.flags.udid, 'SIM-001');
@@ -644,7 +645,7 @@ test('proxy open resolves device key before allocating lease', async () => {
   fs.rmSync(tempRoot, { recursive: true, force: true });
 });
 
-test('proxy install allocates a device lease before dispatch', async () => {
+test.each(['install', 'uninstall'])('proxy %s allocates a lease first', async (command) => {
   const { tempRoot, stateDir, remoteConfigPath } = connectionWorkspace(
     'agent-device-connect-proxy-install-',
   );
@@ -667,7 +668,7 @@ test('proxy install allocates a device lease before dispatch', async () => {
   });
 
   const materialized = await materializeRemoteConnectionForCommand({
-    command: 'install',
+    command,
     flags: {
       json: true,
       help: false,
@@ -686,7 +687,7 @@ test('proxy install allocates a device lease before dispatch', async () => {
   assert.equal(allocate.request?.leaseProvider, 'proxy');
   assert.equal(allocate.request?.clientId, 'client-1');
   assert.equal(allocate.request?.deviceKey, 'android:mobile:emulator-5554');
-  assert.equal(allocate.request?.ttlMs, PROXY_REMOTE_LEASE_TTL_MS);
+  assert.equal(allocate.request?.ttlMs, REMOTE_LEASE_IDLE_TTL_MS);
   assert.equal(allocate.request?.leaseBackend, 'android-instance');
   assert.equal(materialized.flags.leaseId, 'android-lease-1');
   assert.equal(materialized.flags.serial, 'emulator-5554');
@@ -698,6 +699,9 @@ test('proxy install allocates a device lease before dispatch', async () => {
 });
 
 test('artifacts command reuses the stored cloud lease without allocating', async () => {
+  const { home } = pluginHome();
+  selectAwsDeviceFarmPlugin(home);
+  vi.stubEnv('AGENT_DEVICE_HOME', home);
   const { tempRoot, stateDir, remoteConfigPath } = connectionWorkspace(
     'agent-device-connect-cloud-artifacts-',
   );
@@ -743,6 +747,11 @@ test('cloud webdriver connection allocates and heartbeats with extended lease TT
   const { tempRoot, stateDir, remoteConfigPath } = connectionWorkspace(
     'agent-device-connect-cloud-ttl-',
   );
+  // The AWS Device Farm capabilities a plugin declares are what earn the extended TTL, so the
+  // store declares them here the way the installed package does.
+  const { home } = pluginHome();
+  selectAwsDeviceFarmPlugin(home);
+  vi.stubEnv('AGENT_DEVICE_HOME', home);
   fs.writeFileSync(remoteConfigPath, JSON.stringify({}));
   seedConnectionState({
     stateDir,
@@ -786,7 +795,7 @@ test('cloud webdriver connection allocates and heartbeats with extended lease TT
   });
 
   assert.equal(allocateRequest?.leaseProvider, 'aws-device-farm');
-  assert.equal(allocateRequest?.ttlMs, CLOUD_WEBDRIVER_REMOTE_LEASE_TTL_MS);
+  assert.equal(allocateRequest?.ttlMs, REMOTE_LEASE_IDLE_TTL_MS);
   assert.equal(materialized.flags.leaseId, 'cloud-lease-1');
 
   let heartbeatRequest: Parameters<AgentDeviceClient['leases']['heartbeat']>[0] | undefined;
@@ -808,7 +817,7 @@ test('cloud webdriver connection allocates and heartbeats with extended lease TT
   });
 
   assert.equal(heartbeatRequest?.leaseId, 'cloud-lease-1');
-  assert.equal(heartbeatRequest?.ttlMs, CLOUD_WEBDRIVER_REMOTE_LEASE_TTL_MS);
+  assert.equal(heartbeatRequest?.ttlMs, REMOTE_LEASE_IDLE_TTL_MS);
   fs.rmSync(tempRoot, { recursive: true, force: true });
 });
 
@@ -1051,7 +1060,7 @@ test('deferred materialization re-prepares runtime when explicit Metro overrides
     platform: 'android',
     bundleUrl: 'https://sandbox.example.test/index.bundle?platform=android&dev=true',
   });
-  assert.deepEqual(vi.mocked(stopMetroCompanion).mock.calls[0]?.[0], {
+  assert.deepEqual(vi.mocked(stopMetroTunnel).mock.calls[0]?.[0], {
     projectRoot: '/tmp/project-old',
     profileKey: remoteConfigPath,
     consumerKey: 'adc-android',
@@ -1327,74 +1336,6 @@ test('deferred materialization allocates pending lease for devices', async () =>
   fs.rmSync(tempRoot, { recursive: true, force: true });
 });
 
-test('deferred provider materialization forwards provider profile fields to lease allocation', async () => {
-  const { tempRoot, stateDir } = connectionWorkspace('agent-device-provider-lease-flags-');
-  const remoteConfigPath = path.join(tempRoot, 'browserstack.json');
-  fs.writeFileSync(
-    remoteConfigPath,
-    JSON.stringify({
-      tenant: 'browserstack',
-      runId: 'browserstack-run',
-      leaseProvider: 'browserstack',
-      leaseBackend: 'android-instance',
-      platform: 'android',
-      device: 'Google Pixel 8',
-      providerOsVersion: '14.0',
-      providerApp: '/tmp/WikipediaSample.apk',
-      providerProject: 'agent-device',
-      providerBuild: 'live-smoke',
-    }),
-  );
-  seedConnectionState({
-    stateDir,
-    state: {
-      session: 'adc-browserstack',
-      remoteConfigPath,
-      tenant: 'browserstack',
-      runId: 'browserstack-run',
-      leaseBackend: 'android-instance',
-      leaseProvider: 'browserstack',
-      platform: 'android',
-    },
-  });
-  const allocate = recordedLeaseAllocate({
-    leaseId: 'lease-browserstack',
-    backend: 'android-instance',
-  });
-
-  const materialized = await materializeRemoteConnectionForCommand({
-    command: 'open',
-    flags: {
-      json: true,
-      help: false,
-      version: false,
-      stateDir,
-      remoteConfig: remoteConfigPath,
-      tenant: 'browserstack',
-      runId: 'browserstack-run',
-      session: 'adc-browserstack',
-      leaseBackend: 'android-instance',
-      platform: 'android',
-      device: 'Google Pixel 8',
-      providerOsVersion: '14.0',
-      providerApp: '/tmp/WikipediaSample.apk',
-      providerProject: 'agent-device',
-      providerBuild: 'live-smoke',
-    },
-    client: createTestClient({ allocate: allocate.stub }),
-  });
-
-  assert.equal(materialized.flags.leaseId, 'lease-browserstack');
-  assert.equal(allocate.request?.platform, 'android');
-  assert.equal(allocate.request?.device, 'Google Pixel 8');
-  assert.equal(allocate.request?.providerApp, '/tmp/WikipediaSample.apk');
-  assert.equal(allocate.request?.providerOsVersion, '14.0');
-  assert.equal(allocate.request?.providerProject, 'agent-device');
-  assert.equal(allocate.request?.providerBuild, 'live-smoke');
-
-  fs.rmSync(tempRoot, { recursive: true, force: true });
-});
-
 test('deferred materialization reallocates when the persisted lease is inactive', async () => {
   const { tempRoot, stateDir, remoteConfigPath } = connectionWorkspace(
     'agent-device-connect-stale-lease-',
@@ -1544,75 +1485,6 @@ test('deferred materialization does not require a lease backend for close', asyn
   fs.rmSync(tempRoot, { recursive: true, force: true });
 });
 
-test('deferred materialization stops the new Metro companion if state persistence fails', async () => {
-  const { tempRoot, stateDir, remoteConfigPath } = connectionWorkspace(
-    'agent-device-connect-write-fail-',
-  );
-  fs.writeFileSync(remoteConfigPath, JSON.stringify({ daemonBaseUrl: 'https://daemon.example' }));
-  const release = recordedLeaseRelease();
-  seedConnectionState({
-    stateDir,
-    state: {
-      session: 'adc-android',
-      remoteConfigPath,
-      daemon: { baseUrl: 'https://daemon.example' },
-      tenant: 'acme',
-      runId: 'run-123',
-      platform: 'android',
-      metro: {
-        projectRoot: '/tmp/old-project',
-        profileKey: remoteConfigPath,
-        consumerKey: 'adc-android',
-      },
-    },
-  });
-
-  const originalRenameSync = fs.renameSync.bind(fs);
-  const writeFailure = new Error('state write failed');
-  vi.spyOn(fs, 'renameSync').mockImplementation((oldPath, newPath) => {
-    if (String(newPath).endsWith(path.join('remote-connections', 'adc-android.json'))) {
-      throw writeFailure;
-    }
-    return originalRenameSync(oldPath, newPath);
-  });
-
-  await assert.rejects(
-    async () =>
-      await materializeRemoteConnectionForCommand({
-        command: 'open',
-        flags: {
-          json: true,
-          help: false,
-          version: false,
-          stateDir,
-          remoteConfig: remoteConfigPath,
-          daemonBaseUrl: 'https://daemon.example',
-          tenant: 'acme',
-          runId: 'run-123',
-          session: 'adc-android',
-          platform: 'android',
-          metroPublicBaseUrl: 'https://sandbox.example.test',
-          metroProxyBaseUrl: 'https://proxy.example.test',
-        },
-        client: createTestClient({ release: release.stub }),
-      }),
-    writeFailure,
-  );
-
-  assert.equal(vi.mocked(stopMetroCompanion).mock.calls.length, 1);
-  assert.deepEqual(vi.mocked(stopMetroCompanion).mock.calls[0]?.[0], {
-    projectRoot: '/tmp/project',
-    profileKey: remoteConfigPath,
-    consumerKey: 'adc-android',
-  });
-  assert.equal(release.request?.leaseId, 'lease-1');
-  assert.equal(release.request?.tenant, 'acme');
-  assert.equal(release.request?.runId, 'run-123');
-  assert.equal(release.request?.leaseBackend, 'android-instance');
-
-  fs.rmSync(tempRoot, { recursive: true, force: true });
-});
-
 test('connect requires force when compatible scope changes platform', async () => {
   const { tempRoot, stateDir, remoteConfigPath } = connectionWorkspace(
     'agent-device-connect-platform-',
@@ -1722,7 +1594,7 @@ test('connect --force stops replaced Metro companion after state is updated', as
   });
   const release = recordedLeaseRelease();
 
-  await captureStdout(async () => {
+  await withCapturedStdoutAsync(async () => {
     await connectCommand({
       positionals: [],
       flags: forceConnectFlags({
@@ -1734,7 +1606,7 @@ test('connect --force stops replaced Metro companion after state is updated', as
     });
   });
 
-  assert.deepEqual(vi.mocked(stopMetroCompanion).mock.calls[0]?.[0], {
+  assert.deepEqual(vi.mocked(stopMetroTunnel).mock.calls[0]?.[0], {
     projectRoot: '/tmp/old-project',
     profileKey: oldRemoteConfigPath,
     consumerKey: 'adc-android',
@@ -1770,7 +1642,7 @@ test('connect --force without a session does not replace the active generated co
   });
   const release = recordedLeaseRelease();
 
-  await captureStdout(async () => {
+  await withCapturedStdoutAsync(async () => {
     await connectCommand({
       positionals: [],
       flags: forceConnectFlags({
@@ -1792,7 +1664,7 @@ test('connect --force without a session does not replace the active generated co
   assert.equal(activeState?.runId, 'run-new');
   assert.equal(activeState?.remoteConfigPath, newRemoteConfigPath);
   assert.equal(release.request, undefined);
-  assert.equal(vi.mocked(stopMetroCompanion).mock.calls.length, 0);
+  assert.equal(vi.mocked(stopMetroTunnel).mock.calls.length, 0);
   assert.equal(storedSessions.length, 2);
   assert.equal(
     readRemoteConnectionState({ stateDir, session: 'adc-7f3a2c' })?.remoteConfigPath,
@@ -1811,7 +1683,7 @@ test("connect --force releases the previous lease with the previous connection's
   seedPreviousConnection({ stateDir, remoteConfigPath: oldRemoteConfigPath });
   const release = recordedLeaseRelease();
 
-  await captureStdout(async () => {
+  await withCapturedStdoutAsync(async () => {
     await connectCommand({
       positionals: [],
       flags: forceConnectFlags({
@@ -1839,7 +1711,7 @@ test('connect --force skips releasing the previous lease when its token cannot b
   seedPreviousConnection({ stateDir, remoteConfigPath: oldRemoteConfigPath });
   const release = recordedLeaseRelease();
 
-  const stdout = await captureStdout(async () => {
+  const stdout = await withCapturedStdoutAsync(async () => {
     await connectCommand({
       positionals: [],
       flags: forceConnectFlags({
@@ -1873,7 +1745,7 @@ test('connect --force does not misclassify an env-sourced new token as the previ
   seedPreviousConnection({ stateDir, remoteConfigPath: oldRemoteConfigPath });
   const release = recordedLeaseRelease();
 
-  const stdout = await captureStdout(async () => {
+  const stdout = await withCapturedStdoutAsync(async () => {
     await connectCommand({
       positionals: [],
       // No daemonAuthToken flag: the ambient token above flows in purely
@@ -1920,7 +1792,7 @@ test('connect --force does not treat a re-pointed config path’s token as the p
   );
   const release = recordedLeaseRelease();
 
-  const stdout = await captureStdout(async () => {
+  const stdout = await withCapturedStdoutAsync(async () => {
     await connectCommand({
       positionals: [],
       flags: forceConnectFlags({ json: false, stateDir, remoteConfig: remoteConfigPath }),
@@ -1955,7 +1827,7 @@ test('connect --force does not trust an unchanged profile token for a CLI-overri
   seedPreviousConnection({ stateDir, remoteConfigPath });
   const release = recordedLeaseRelease();
 
-  const stdout = await captureStdout(async () => {
+  const stdout = await withCapturedStdoutAsync(async () => {
     await connectCommand({
       positionals: [],
       flags: forceConnectFlags({
@@ -1994,7 +1866,7 @@ test('connect --force still releases with a rotated credential when the config k
   );
   const release = recordedLeaseRelease();
 
-  await captureStdout(async () => {
+  await withCapturedStdoutAsync(async () => {
     await connectCommand({
       positionals: [],
       flags: forceConnectFlags({ stateDir, remoteConfig: newRemoteConfigPath }),
@@ -2022,7 +1894,7 @@ test('connect --force reuses the ambient token to release the previous lease whe
   });
   const release = recordedLeaseRelease();
 
-  await captureStdout(async () => {
+  await withCapturedStdoutAsync(async () => {
     await connectCommand({
       positionals: [],
       flags: forceConnectFlags({
@@ -2067,7 +1939,7 @@ test('disconnect tolerates prior close and removes local connection state', asyn
   );
 
   let handled = false;
-  await captureStdout(async () => {
+  await withCapturedStdoutAsync(async () => {
     handled = await disconnectCommand({
       positionals: [],
       flags: {
@@ -2089,7 +1961,7 @@ test('disconnect tolerates prior close and removes local connection state', asyn
 
   assert.equal(handled, true);
   assert.equal(readRemoteConnectionState({ stateDir, session: 'adc-android' }), null);
-  assert.deepEqual(vi.mocked(stopMetroCompanion).mock.calls[0]?.[0], {
+  assert.deepEqual(vi.mocked(stopMetroTunnel).mock.calls[0]?.[0], {
     projectRoot: '/tmp/project',
     profileKey: remoteConfigPath,
     consumerKey: 'adc-android',
@@ -2115,15 +1987,10 @@ test('disconnect after connect-only cleanup stays local when no session resource
   });
   let closeCalls = 0;
 
-  await captureStdout(async () => {
+  await withCapturedStdoutAsync(async () => {
     await disconnectCommand({
       positionals: [],
-      flags: {
-        json: false,
-        help: false,
-        version: false,
-        stateDir,
-      },
+      flags: { json: false, help: false, version: false, stateDir, session: 'adc-pending' },
       client: createTestClient({
         closeSession: async () => {
           closeCalls += 1;
@@ -2156,7 +2023,7 @@ test('disconnect without a session uses active connection state', async () => {
     },
   });
 
-  await captureStdout(async () => {
+  await withCapturedStdoutAsync(async () => {
     await disconnectCommand({
       positionals: [],
       flags: {
@@ -2201,7 +2068,7 @@ test('disconnect human output surfaces provider release warnings and artifact li
     },
   });
 
-  const output = await captureStdout(async () => {
+  const output = await withCapturedStdoutAsync(async () => {
     await disconnectCommand({
       positionals: [],
       flags: {
@@ -2279,7 +2146,7 @@ test('disconnect releases proxy lease with provider client and device metadata',
   });
   const release = recordedLeaseRelease();
 
-  await captureStdout(async () => {
+  await withCapturedStdoutAsync(async () => {
     await disconnectCommand({
       positionals: [],
       flags: {
@@ -2287,10 +2154,10 @@ test('disconnect releases proxy lease with provider client and device metadata',
         help: false,
         version: false,
         stateDir,
+        session: 'adc-proxy',
         shutdown: true,
-        // Not persisted on connection state (ADR 0007): the caller supplies
-        // it per-command via flag/env/CLI-session, mirroring how the CLI
-        // dispatcher resolves it before invoking this handler.
+        // Not persisted on connection state (ADR 0007): the caller supplies it per-command via
+        // flag/env/CLI-session, mirroring how the CLI dispatcher resolves it before this handler.
         daemonAuthToken: 'test-not-a-real-token',
       },
       client: createTestClient({ release: release.stub }),
@@ -2311,7 +2178,7 @@ test('disconnect releases proxy lease with provider client and device metadata',
 test('connection status reports missing state without daemon calls', async () => {
   const { tempRoot, stateDir } = connectionWorkspace('agent-device-connection-status-');
   let handled = false;
-  await captureStdout(async () => {
+  await withCapturedStdoutAsync(async () => {
     handled = await connectionCommand({
       positionals: ['status'],
       flags: {
@@ -2345,7 +2212,7 @@ test('connection status reports active connection state', async () => {
     },
   });
 
-  const output = await captureStdout(async () => {
+  const output = await withCapturedStdoutAsync(async () => {
     await connectionCommand({
       positionals: ['status'],
       flags: {
@@ -2394,20 +2261,3 @@ test('connection state filenames distinguish unsafe session names', () => {
   );
   fs.rmSync(tempRoot, { recursive: true, force: true });
 });
-
-async function captureStdout(run: () => Promise<void>): Promise<string> {
-  let stdout = '';
-  const originalWrite = process.stdout.write.bind(process.stdout);
-  (process.stdout as any).write = ((chunk: unknown) => {
-    stdout += String(chunk);
-    return true;
-  }) as typeof process.stdout.write;
-
-  try {
-    await run();
-  } finally {
-    process.stdout.write = originalWrite;
-  }
-
-  return stdout;
-}

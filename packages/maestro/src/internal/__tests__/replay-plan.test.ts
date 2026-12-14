@@ -40,6 +40,7 @@ describe('typed Maestro replay plan', () => {
     const loadProgram = vi.fn(async () => child);
 
     const plan = await compileMaestroReplayPlan(program, {
+      baseDir: process.cwd(),
       platform: 'android',
       target: 'simulator',
       runtimeHints: { platform: 'android', metroHost: '127.0.0.1', metroPort: 8083 },
@@ -83,6 +84,7 @@ describe('typed Maestro replay plan', () => {
     expect(Object.isFrozen(plan)).toBe(true);
 
     const changed = await compileMaestroReplayPlan(program, {
+      baseDir: process.cwd(),
       platform: 'android',
       target: 'simulator',
       env: { INCLUDE: 'other.yaml' },
@@ -91,6 +93,7 @@ describe('typed Maestro replay plan', () => {
     expect(changed.digest).not.toBe(plan.digest);
 
     const changedRuntime = await compileMaestroReplayPlan(program, {
+      baseDir: process.cwd(),
       platform: 'android',
       target: 'simulator',
       runtimeHints: { platform: 'android', metroHost: '127.0.0.1', metroPort: 8084 },
@@ -110,6 +113,36 @@ describe('typed Maestro replay plan', () => {
     });
   });
 
+  test('refuses --from past a runScript or evalScript step, which can produce outputEnv values', async () => {
+    // Each fixture puts its output-producing step first so the resume scan hits
+    // that step's own no-skip branch rather than an unrelated opaque step first —
+    // the shared `replay-plan.test.ts` fixture above only ever reaches its opaque
+    // `repeat`/`retry` branch, leaving the runScript/evalScript branch untested.
+    const runScriptPlan = await compileMaestroReplayPlan(
+      parseMaestroProgram(['---', '- runScript: setup.js', '- inputText: after'].join('\n')),
+      { baseDir: process.cwd(), platform: 'android', target: 'simulator' },
+    );
+    expect(
+      evaluateMaestroReplayResume(runScriptPlan, { from: 2, planDigest: runScriptPlan.digest }),
+    ).toMatchObject({
+      allowed: false,
+      reason: 'step 1 (runScript) can produce outputEnv values and cannot be skipped safely.',
+    });
+
+    const evalScriptPlan = await compileMaestroReplayPlan(
+      parseMaestroProgram(
+        ['---', '- evalScript: ${output.x = 1}', '- inputText: after'].join('\n'),
+      ),
+      { baseDir: process.cwd(), platform: 'android', target: 'simulator' },
+    );
+    expect(
+      evaluateMaestroReplayResume(evalScriptPlan, { from: 2, planDigest: evalScriptPlan.digest }),
+    ).toMatchObject({
+      allowed: false,
+      reason: 'step 1 (evalScript) can produce outputEnv values and cannot be skipped safely.',
+    });
+  });
+
   test('executes from a stable plan index and reports plan ordinals', async () => {
     const program = parseMaestroProgram('---\n- inputText: first\n- inputText: second\n');
     const execute = vi.fn(async (request) => {
@@ -122,7 +155,7 @@ describe('typed Maestro replay plan', () => {
       observe: vi.fn(async ({ generation }) => ({ generation, matched: true })),
     };
 
-    const initialPlan = await compileMaestroReplayPlan(program);
+    const initialPlan = await compileMaestroReplayPlan(program, { baseDir: process.cwd() });
     await executeMaestroProgram(program, port, {
       from: 2,
       planDigest: initialPlan.digest,

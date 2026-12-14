@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'vitest';
+import { AppError } from '@agent-device/kernel/errors';
 import { parseMaestroProgram } from '../program-ir-parser.ts';
 import type { MaestroCommand } from '../program-ir.ts';
 
@@ -73,6 +74,64 @@ describe('parseMaestroProgram', () => {
     assert.equal(retry.maxRetries, 2);
     assert.equal(retry.commands[0]?.kind, 'pressKey');
     assert.equal(retry.commands[0]?.source.line, 27);
+  });
+
+  test('parses repeat while conditions with an optional times limit', () => {
+    const program = parseMaestroProgram(
+      [
+        '---',
+        '- repeat:',
+        '    while:',
+        '      platform: Android',
+        '      notVisible: ValueX',
+        '    commands:',
+        '      - tapOn: Button',
+        '- repeat:',
+        '    times: 4',
+        '    while:',
+        '      true: "${output.counter < 3}"',
+        '    commands:',
+        '      - evalScript: ${output.counter++}',
+      ].join('\n'),
+    );
+
+    assert.deepEqual(program.commands[0], {
+      kind: 'repeat',
+      source: { line: 2 },
+      while: { platform: 'android', notVisible: { text: 'ValueX' } },
+      commands: [
+        {
+          kind: 'tapOn',
+          source: { line: 7 },
+          target: { space: 'target', selector: { text: 'Button' } },
+        },
+      ],
+    });
+    assert.deepEqual(program.commands[1], {
+      kind: 'repeat',
+      source: { line: 8 },
+      times: 4,
+      while: { true: '${output.counter < 3}' },
+      commands: [{ kind: 'evalScript', source: { line: 13 }, script: '${output.counter++}' }],
+    });
+  });
+
+  test('requires repeat times or a non-empty while condition', () => {
+    assert.throws(
+      () => parseMaestroProgram('---\n- repeat:\n    commands: []\n'),
+      /repeat requires times or while.*line 2/i,
+    );
+    assert.throws(
+      () => parseMaestroProgram('---\n- repeat:\n    while: {}\n    commands: []\n'),
+      /repeat\.while cannot be empty.*line 3/i,
+    );
+    assert.throws(
+      () =>
+        parseMaestroProgram(
+          '---\n- repeat:\n    while:\n      unsupported: Android\n    commands: []\n',
+        ),
+      /repeat\.while field "unsupported" is not supported.*line 4/i,
+    );
   });
 
   test('parses flow tags as typed metadata and validates each tag', () => {
@@ -409,6 +468,140 @@ describe('parseMaestroProgram', () => {
     });
   });
 
+  test('parses setPermissions maps, variables, and optional/label', () => {
+    const program = parseMaestroProgram(`appId: example.app
+---
+- setPermissions:
+    permissions:
+      all: deny
+      notifications: unset
+- setPermissions:
+    appId: child.app
+    permissions:
+      camera: \${CAMERA_STATE}
+      location: always
+    optional: true
+    label: Prepare scan
+`);
+
+    assert.deepEqual(program.commands[0], {
+      kind: 'setPermissions',
+      source: { line: 3 },
+      permissions: { all: 'deny', notifications: 'unset' },
+    });
+    assert.deepEqual(program.commands[1], {
+      kind: 'setPermissions',
+      source: { line: 7 },
+      appId: 'child.app',
+      permissions: { camera: '${CAMERA_STATE}', location: 'always' },
+      optional: true,
+      label: 'Prepare scan',
+    });
+    // Prototype names are not duplicates: the YAML layer already rejects real
+    // duplicate keys, so parsing accepts them and the backend verdict applies.
+    const prototype = parseMaestroProgram(`---
+- setPermissions:
+    permissions:
+      constructor: allow
+`);
+    assert.deepEqual(prototype.commands[0], {
+      kind: 'setPermissions',
+      source: { line: 2 },
+      permissions: { constructor: 'allow' },
+    });
+    assert.throws(
+      () =>
+        parseMaestroProgram(`---
+- setPermissions:
+    appId: example.app
+`),
+      /requires permissions.*line 2/i,
+    );
+    assert.throws(
+      () =>
+        parseMaestroProgram(`---
+- setPermissions:
+    permissions:
+      camera: sometimes
+`),
+      /allow\|deny\|unset.*line 4/i,
+    );
+    assert.throws(
+      () =>
+        parseMaestroProgram(`---
+- setPermissions:
+    permissions:
+      camera: \${ALLOW + 1}
+`),
+      /not supported.*line 4/i,
+    );
+  });
+
+  test('parses launchApp permissions maps', () => {
+    const program = parseMaestroProgram(`appId: example.app
+---
+- launchApp:
+    clearState: true
+    permissions:
+      all: deny
+      camera: \${CAMERA_STATE}
+`);
+
+    assert.deepEqual(program.commands[0], {
+      kind: 'launchApp',
+      source: { line: 3 },
+      clearState: true,
+      permissions: { all: 'deny', camera: '${CAMERA_STATE}' },
+    });
+    assert.throws(
+      () =>
+        parseMaestroProgram(`---
+- launchApp:
+    permissions: {}
+`),
+      /launchApp\.permissions requires at least one permission.*line 3/i,
+    );
+    assert.throws(
+      () =>
+        parseMaestroProgram(`---
+- launchApp:
+    permissions:
+      camera: sometimes
+`),
+      /allow\|deny\|unset.*line 4/i,
+    );
+  });
+
+  test('parses evalScript as a scalar script string', () => {
+    const program = parseMaestroProgram(['---', '- evalScript: ${output.sum = 1 + 2}'].join('\n'));
+    assert.deepEqual(program.commands[0], {
+      kind: 'evalScript',
+      source: { line: 2 },
+      script: '${output.sum = 1 + 2}',
+    });
+    assert.throws(
+      () => parseMaestroProgram(['---', '- evalScript: [1, 2]'].join('\n')),
+      /evalScript expects a scalar value/i,
+    );
+  });
+
+  test.each([...Object.getOwnPropertyNames(Object.prototype), 'unknownCommand'])(
+    'rejects unregistered command %s in scalar and map syntax',
+    (name) => {
+      for (const command of [`- ${name}`, `- ${name}: null`]) {
+        assert.throws(
+          () => parseMaestroProgram(`---\n${command}\n`, { sourcePath: '/flows/unknown.yaml' }),
+          (error: unknown) => {
+            assert.ok(error instanceof AppError);
+            assert.equal(error.code, 'INVALID_ARGS');
+            assert.ok(error.message.includes('/flows/unknown.yaml:line 2'));
+            return true;
+          },
+        );
+      }
+    },
+  );
+
   test('reports source lines for unsupported and invalid command shapes', () => {
     assert.throws(
       () =>
@@ -493,6 +686,27 @@ describe('parseMaestroProgram', () => {
     assert.deepEqual(program.commands[1], {
       kind: 'clearState',
       source: { path: '/flows/clear.yaml', line: 4 },
+    });
+  });
+
+  test('parses standalone killApp with an explicit or config app id', () => {
+    const program = parseMaestroProgram(
+      `appId: example.app
+---
+- killApp: example.app
+- killApp
+`,
+      { sourcePath: '/flows/kill.yaml' },
+    );
+
+    assert.deepEqual(program.commands[0], {
+      kind: 'killApp',
+      source: { path: '/flows/kill.yaml', line: 3 },
+      appId: 'example.app',
+    });
+    assert.deepEqual(program.commands[1], {
+      kind: 'killApp',
+      source: { path: '/flows/kill.yaml', line: 4 },
     });
   });
 
@@ -598,6 +812,19 @@ describe('parseMaestroProgram', () => {
     assert.throws(
       () => parseMaestroProgram('---\n- eraseText: 0\n'),
       /eraseText.*positive integer.*line 2/i,
+    );
+    assert.equal(
+      commandOfKind(parseMaestroProgram('---\n- eraseText: 10000\n').commands[0], 'eraseText')
+        .charactersToErase,
+      10_000,
+    );
+    assert.throws(
+      () => parseMaestroProgram('---\n- eraseText: 10001\n'),
+      /eraseText expects a positive integer up to 10000.*line 2/i,
+    );
+    assert.throws(
+      () => parseMaestroProgram('---\n- eraseText:\n    charactersToErase: 600000000\n'),
+      /eraseText\.charactersToErase expects a positive integer up to 10000.*line 3/i,
     );
   });
 });

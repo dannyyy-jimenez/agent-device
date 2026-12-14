@@ -1,18 +1,17 @@
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import { test } from 'vitest';
 import { AppError } from '@agent-device/kernel/errors';
 import {
-  decodeManagedBindingFence,
   localRuntimeOwner,
-  managedBindingFence,
-  managedLocalRuntimeOwner,
   narrowDeviceBinding,
+  providerRuntimeInstance,
+  type ProviderRuntimePrincipalField,
   providerRuntimeOwner,
   runtimeOwnerKey,
   sameRuntimeOwner,
   type BoundDeviceRuntime,
   type DeviceBinding,
+  unavailableFact,
 } from './platform-runtime.ts';
 import { runtimeUse } from './platform-runtime-use.ts';
 
@@ -102,21 +101,11 @@ test('runtime use freezes declarations and rejects dynamic overlap or duplicates
   );
 });
 
-test('runtime owner keys distinguish local families, managed local owners, and configured provider instances', () => {
+test('runtime owner keys distinguish local families and configured provider instances', () => {
   assert.equal(runtimeOwnerKey(localRuntimeOwner('apple')), 'local:apple');
-  assert.equal(runtimeOwnerKey(managedLocalRuntimeOwner('sim-a')), 'managed:["sim-a"]');
-  // One string names three different owners as a family, an allocator instance, and a provider.
   assert.notEqual(
-    runtimeOwnerKey(managedLocalRuntimeOwner('apple')),
-    runtimeOwnerKey(localRuntimeOwner('apple')),
-  );
-  assert.notEqual(
-    runtimeOwnerKey(managedLocalRuntimeOwner('limrun')),
-    runtimeOwnerKey(providerRuntimeOwner('limrun', 'limrun')),
-  );
-  assert.notEqual(
-    runtimeOwnerKey(managedLocalRuntimeOwner('a"]')),
-    runtimeOwnerKey(managedLocalRuntimeOwner('a')),
+    runtimeOwnerKey(localRuntimeOwner('web')),
+    runtimeOwnerKey(providerRuntimeOwner('web', 'web')),
   );
   assert.notEqual(
     runtimeOwnerKey(providerRuntimeOwner('webdriver', 'tenant-a')),
@@ -133,87 +122,6 @@ test('runtime owner keys distinguish local families, managed local owners, and c
       providerRuntimeOwner('webdriver', 'tenant-a'),
     ),
     true,
-  );
-});
-
-test('managed local owner is keyed by one trimmed allocator instance', () => {
-  const owner = managedLocalRuntimeOwner(' sim-a ');
-  assert.deepEqual(owner, { kind: 'managed-local', instance: 'sim-a' });
-  assert.ok(Object.isFrozen(owner));
-  assert.throws(() => managedLocalRuntimeOwner('  '), /non-empty/);
-  assert.equal(sameRuntimeOwner(owner, managedLocalRuntimeOwner('sim-a')), true);
-  assert.equal(sameRuntimeOwner(owner, managedLocalRuntimeOwner('sim-b')), false);
-});
-
-test('managed binding fence separates requesters that share one identity incarnation', () => {
-  const requesterA = managedBindingFence({
-    requesterId: 'requester-a',
-    requestGeneration: 1,
-    identityIncarnationId: 'incarnation-1',
-  });
-  const requesterB = managedBindingFence({
-    requesterId: 'requester-b',
-    requestGeneration: 1,
-    identityIncarnationId: 'incarnation-1',
-  });
-  assert.notDeepEqual(requesterA, requesterB);
-  assert.equal(requesterA.generation, 1);
-  assert.ok(Object.isFrozen(requesterA));
-  // The allocator owns the form of its ids: a padded id is a different id, fenced verbatim.
-  const padded = managedBindingFence({
-    requesterId: ' requester-a ',
-    requestGeneration: 1,
-    identityIncarnationId: 'incarnation-1',
-  });
-  assert.notDeepEqual(requesterA, padded);
-  assert.deepEqual(decodeManagedBindingFence(padded), {
-    requesterId: ' requester-a ',
-    requestGeneration: 1,
-    identityIncarnationId: 'incarnation-1',
-  });
-  // Canonical JSON, not a separator: requester and incarnation can never re-split.
-  assert.notEqual(
-    managedBindingFence({ requesterId: 'a:b', requestGeneration: 1, identityIncarnationId: 'c' })
-      .token,
-    managedBindingFence({ requesterId: 'a', requestGeneration: 1, identityIncarnationId: 'b:c' })
-      .token,
-  );
-  assert.throws(
-    () =>
-      managedBindingFence({ requesterId: '  ', requestGeneration: 1, identityIncarnationId: 'x' }),
-    TypeError,
-  );
-  assert.throws(
-    () =>
-      managedBindingFence({ requesterId: 'a', requestGeneration: 1.5, identityIncarnationId: 'x' }),
-    TypeError,
-  );
-});
-
-test('managed binding fence decodes only what managedBindingFence encoded', () => {
-  const identity = {
-    requesterId: 'requester-a',
-    requestGeneration: 3,
-    identityIncarnationId: 'incarnation-1',
-  };
-  const decoded = decodeManagedBindingFence(managedBindingFence(identity));
-  assert.deepEqual(decoded, identity);
-  assert.ok(decoded && Object.isFrozen(decoded));
-  // A durable-capture fence token is an opaque UUID, never a managed binding.
-  assert.equal(decodeManagedBindingFence({ token: crypto.randomUUID(), generation: 1 }), null);
-  for (const token of [
-    JSON.stringify(['a', 'b', 'c']),
-    JSON.stringify(['a', 7]),
-    JSON.stringify(['', 'b']),
-    JSON.stringify([' ', 'b']),
-    // Non-canonical encoding of a well-formed pair: it re-encodes to a different token.
-    '["a", "b"]',
-  ]) {
-    assert.equal(decodeManagedBindingFence({ token, generation: 1 }), null, token);
-  }
-  assert.equal(
-    decodeManagedBindingFence({ token: JSON.stringify(['a', 'b']), generation: -1 }),
-    null,
   );
 });
 
@@ -306,3 +214,86 @@ function testBinding(
     [Symbol.asyncDispose]: async () => undefined,
   };
 }
+
+const LIMRUN_PRINCIPAL: readonly ProviderRuntimePrincipalField[] = [
+  ['region', 'eu'],
+  ['apiKey', 'secret-key'],
+  ['attachedIos', undefined],
+  ['attachedAndroid', undefined],
+];
+
+/**
+ * The digest is durable: a provider descriptor written before this release names the instance its
+ * runtime derived, so the pin is the contract. A change here orphans every live descriptor.
+ */
+test('providerRuntimeInstance keeps the digest durable descriptors carry', () => {
+  assert.equal(
+    providerRuntimeInstance('limrun', LIMRUN_PRINCIPAL),
+    'principal-1426b5849137d86f197cdb796882e8f619e8be77eda1b424144502e1da55af29',
+  );
+  // The salt carries the provider, so one set of credentials is a different account elsewhere.
+  assert.notEqual(
+    providerRuntimeInstance('other-provider', LIMRUN_PRINCIPAL),
+    providerRuntimeInstance('limrun', LIMRUN_PRINCIPAL),
+  );
+  // The provider is normalized as `providerRuntimeOwner` normalizes it, so one account cannot
+  // arrive as two owners through spelling.
+  assert.equal(
+    providerRuntimeInstance(' limrun ', LIMRUN_PRINCIPAL),
+    providerRuntimeInstance('limrun', LIMRUN_PRINCIPAL),
+  );
+  // An unset fact is the same account as an absent one, never a second instance.
+  assert.equal(
+    providerRuntimeInstance('limrun', LIMRUN_PRINCIPAL.slice(0, 2)),
+    providerRuntimeInstance('limrun', LIMRUN_PRINCIPAL),
+  );
+  // No secret is readable from what travels into diagnostics and durable state.
+  assert.ok(!providerRuntimeInstance('limrun', LIMRUN_PRINCIPAL).includes('secret-key'));
+});
+
+test('providerRuntimeInstance refuses a principal that cannot name one account', () => {
+  assert.throws(() => providerRuntimeInstance('   ', LIMRUN_PRINCIPAL), /non-empty provider/);
+  assert.throws(
+    () => providerRuntimeInstance('limrun', [['apiKey', undefined]]),
+    /at least one fact/,
+  );
+  assert.throws(
+    () =>
+      providerRuntimeInstance('limrun', [
+        ['apiKey', 'a'],
+        ['apiKey', 'b'],
+      ]),
+    /empty or repeated/,
+  );
+  assert.throws(() => providerRuntimeInstance('limrun', [['provider', 'x']]), /empty or repeated/);
+  // A repeated name is refused even when one of the two is unset.
+  assert.throws(
+    () =>
+      providerRuntimeInstance('limrun', [
+        ['apiKey', undefined],
+        ['apiKey', 'b'],
+      ]),
+    /empty or repeated/,
+  );
+  // JSON would move an integer-like name ahead of the declared order.
+  assert.throws(() => providerRuntimeInstance('limrun', [['1', 'x']]), /must not be an integer/);
+  // `__proto__` is an ordinary fact, never a prototype that drops it from the digest.
+  assert.notEqual(
+    providerRuntimeInstance('limrun', [['__proto__', 'a']]),
+    providerRuntimeInstance('limrun', [['__proto__', 'b']]),
+  );
+});
+
+test('unavailableFact freezes the cell and omits hint when none is given', () => {
+  const bare = unavailableFact('unsupported-device-kind');
+  const hinted = unavailableFact('unsupported-provider-mode', 'provider-owned');
+  assert.deepEqual(bare, { available: false, reason: 'unsupported-device-kind' });
+  assert.equal('hint' in bare, false);
+  assert.deepEqual(hinted, {
+    available: false,
+    reason: 'unsupported-provider-mode',
+    hint: 'provider-owned',
+  });
+  assert.equal(Object.isFrozen(bare), true);
+  assert.equal(Object.isFrozen(hinted), true);
+});

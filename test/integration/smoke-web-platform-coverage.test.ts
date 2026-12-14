@@ -3,10 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-import { mkdtempForTest } from '../../src/__tests__/test-utils/tmp-dir.ts';
+import { mkdtempForTest } from '@agent-device/test-kit';
 import { PUBLIC_COMMANDS } from '@agent-device/command-registry/catalog';
 import {
-  WEB_COVERAGE_GAP_ISSUE,
+  assertCoverageClassificationSummaryWiredToManifest,
+  assertCoverageGapRowsAreOwned,
+  assertLiveCoverageMatchesEvidence,
+} from './support/coverage-classification.ts';
+import {
   WEB_PLATFORM_COVERAGE,
   WEB_PLATFORM_COVERAGE_CLASSIFICATION_SUMMARY,
   WEB_SMOKE_EVIDENCE,
@@ -17,8 +21,9 @@ import { runCleanupWithCoverageReport, writeCoverageReport } from './web-e2e/cov
 
 const publicCommands = Object.values(PUBLIC_COMMANDS).sort();
 
-test('web coverage exhaustively classifies the public catalog', () => {
+test('web coverage declarations cover exactly the public catalog with an assertion and owner', () => {
   assert.deepEqual(Object.keys(WEB_PLATFORM_COVERAGE).sort(), publicCommands);
+  assertCoverageGapRowsAreOwned('web', WEB_PLATFORM_COVERAGE);
 
   for (const command of publicCommands) {
     const entry = WEB_PLATFORM_COVERAGE[command];
@@ -27,41 +32,34 @@ test('web coverage exhaustively classifies the public catalog', () => {
       assert.ok(entry.owner.path.trim().length > 0, `${command} needs an evidence path`);
       assert.ok(entry.owner.test.trim().length > 0, `${command} needs named evidence`);
     }
-    if (entry.level === 'known-gap') {
-      assert.equal(
-        entry.trackingIssue,
-        WEB_COVERAGE_GAP_ISSUE,
-        `${command} has the wrong gap issue`,
-      );
-    }
   }
 });
 
-test('web coverage report has the expected classification counts', () => {
-  assert.deepEqual(WEB_PLATFORM_COVERAGE_CLASSIFICATION_SUMMARY, {
-    contract: 41,
-    gap: 1,
-    live: 12,
-    total: 54,
-  });
+test('web coverage classification summary is the rollup of the manifest declarations', () => {
+  assertCoverageClassificationSummaryWiredToManifest(
+    'web',
+    WEB_PLATFORM_COVERAGE,
+    WEB_PLATFORM_COVERAGE_CLASSIFICATION_SUMMARY,
+    publicCommands,
+  );
 });
 
-test('web live claims reference commands in the existing smoke scenario', () => {
+// The manifest says which commands are live; the scenario source names which ones it passes as argv
+// heads. Read together they close the live bucket from both sides, which a count of either cannot:
+// a command the source names but the manifest does not claim, or a claim the source stopped naming,
+// fails here and names itself. A name in a skipped or commented-out step still matches, so this
+// checks declaration integrity, not execution.
+test('web live declarations equal the commands named as argv heads in the smoke scenario source', () => {
   const smokeSource = fs.readFileSync(path.resolve(WEB_SMOKE_EVIDENCE.path), 'utf8');
   assert.ok(smokeSource.includes(WEB_SMOKE_TEST_NAME));
-
-  const liveCommands = liveCommandsForWebSmoke();
-  assert.equal(liveCommands.length, 12);
-  for (const command of liveCommands) {
-    assert.equal(
-      smokeSource.includes(`'${command}',`),
-      true,
-      `${command} is not invoked by ${WEB_SMOKE_EVIDENCE.path}`,
-    );
-  }
+  assertLiveCoverageMatchesEvidence(
+    'web',
+    WEB_PLATFORM_COVERAGE,
+    namedWebSmokeCommands(smokeSource),
+  );
 });
 
-test('web contract claims name existing executable evidence', () => {
+test('web contract declarations name an existing file containing the evidence test text', () => {
   for (const [command, entry] of Object.entries(WEB_PLATFORM_COVERAGE)) {
     if (entry.level !== 'command-contract') continue;
     const evidencePath = path.resolve(entry.owner.path);
@@ -69,27 +67,27 @@ test('web contract claims name existing executable evidence', () => {
     assert.equal(
       fs.readFileSync(evidencePath, 'utf8').includes(entry.owner.test),
       true,
-      `${command} owner does not contain named evidence`,
+      `${command} owner file lacks the evidence test text`,
     );
   }
 });
 
 // #1900 closed 14 of the 15 known-gap rows this manifest originally carried (see the comment
-// above `WEB_PLATFORM_COVERAGE`); `test` stays a known gap because its only candidate evidence
-// proves the command CANNOT be targeted at web, not that it works. This is the planted-red proof
-// that no other row can silently regress back to 'known-gap', and that `test`'s stays pinned to
-// the one tracking issue.
-test('web known gaps use one grouped tracking issue', () => {
-  const gapIssues = new Set(
-    Object.values(WEB_PLATFORM_COVERAGE)
-      .filter((entry) => entry.level === 'known-gap')
-      .map((entry) => entry.trackingIssue),
-  );
+// above `WEB_PLATFORM_COVERAGE`), and the rule keeps `test` the only gap row left: the web entry
+// type has no `known-gap` variant, so a row that regresses to owed work without an owning issue
+// fails to compile. This pins that `test` is the one accepted limitation and its reason survives.
+test('web accepted gap is exactly the structurally excluded test command', () => {
   const gapCommands = Object.entries(WEB_PLATFORM_COVERAGE)
-    .filter(([, entry]) => entry.level === 'known-gap')
+    .filter(([, entry]) => entry.level === 'accepted-gap')
     .map(([command]) => command);
   assert.deepEqual(gapCommands, ['test']);
-  assert.deepEqual([...gapIssues], [WEB_COVERAGE_GAP_ISSUE]);
+  const testEntry = WEB_PLATFORM_COVERAGE.test;
+  assert.equal(testEntry.level, 'accepted-gap');
+  assert.match(
+    testEntry.level === 'accepted-gap' ? testEntry.reason : '',
+    /ReplayTestPlatform/,
+    'the accepted web test row must name the structural exclusion as its reason',
+  );
 });
 
 test('web coverage report persists the manifest rollup and live command list', async () => {
@@ -140,6 +138,18 @@ test('web cleanup error is preserved when report writing also fails', async () =
     },
   );
 });
+
+/** Every catalog command the smoke scenario source names as an argv head. */
+function namedWebSmokeCommands(smokeSource: string): string[] {
+  const catalogCommands: ReadonlySet<string> = new Set(publicCommands);
+  const named = new Set<string>();
+  for (const [, candidate] of smokeSource.matchAll(/\[\s*'([a-z][a-z-]*)'/g)) {
+    if (candidate !== undefined && catalogCommands.has(candidate)) {
+      named.add(candidate);
+    }
+  }
+  return [...named].sort();
+}
 
 function readCoverageReport(
   artifactDir: string,

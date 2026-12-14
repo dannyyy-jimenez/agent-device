@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import nodeFs, { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { runCliCapture, type CliCaptureOptions } from './cli-capture.ts';
-import { mkdtempForTest, mkdtempForTestSync } from './test-utils/tmp-dir.ts';
+import { mkdtempForTest, mkdtempForTestSync } from '@agent-device/test-kit';
 
 /**
  * #1802: `test <path-or-glob>` expands on the CALLER, so these reporter cases need a real suite
@@ -754,45 +754,6 @@ test('test command --debug prints failed attempt step window when timing trace e
       result.stdout,
       /\[FAIL\] assertVisible "text=\\"Receipt\\"" "3000" \(line 5, 1\.50s, ASSERTION_FAILED\)/,
     );
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test('test --maestro forwards Maestro backend and platform for directory suites', async () => {
-  const tmpDir = await mkdtempForTest('agent-device-cli-maestro-suite-');
-  await fs.writeFile(
-    path.join(tmpDir, 'auth-flow.yml'),
-    ['appId: demo.app', '---', '- launchApp', ''].join('\n'),
-  );
-
-  try {
-    const result = await runTestSuiteCli(
-      ['test', '--maestro', '--platform', 'android', tmpDir],
-      async () => ({
-        ok: true,
-        data: {
-          total: 1,
-          executed: 1,
-          passed: 1,
-          failed: 0,
-          skipped: 0,
-          notRun: 0,
-          durationMs: 5,
-          failures: [],
-          tests: [],
-        },
-      }),
-    );
-
-    assert.equal(result.code, null);
-    assert.equal(result.calls.length, 1);
-    assert.equal(result.calls[0]?.command, 'test');
-    assert.deepEqual(result.calls[0]?.positionals, [tmpDir]);
-    assert.equal(result.calls[0]?.flags?.replayBackend, 'maestro');
-    assert.equal(result.calls[0]?.flags?.platform, 'android');
-    assert.equal(result.calls[0]?.meta?.requestProgress, 'replay-test');
-    assert.doesNotMatch(result.stderr, /Running replay suite\.\.\./);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

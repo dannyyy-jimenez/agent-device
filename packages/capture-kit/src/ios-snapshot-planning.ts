@@ -7,6 +7,8 @@ import type {
   IosSnapshotRequest,
   IosSnapshotRequestInput,
 } from '@agent-device/contracts/ios-snapshot';
+import type { SnapshotState } from '@agent-device/contracts/snapshot-model';
+import { snapshotProducerFacts } from '@agent-device/contracts/snapshot-producers';
 
 export function createIosSnapshotRequest(input: IosSnapshotRequestInput = {}): IosSnapshotRequest {
   return Object.freeze({
@@ -44,26 +46,44 @@ export function deriveIosCaptureHint(request: IosSnapshotRequest): CaptureHint {
   });
 }
 
-export function areIosSnapshotComparisonIdentitiesEqual(
-  left: IosSnapshotComparisonIdentity,
-  right: IosSnapshotComparisonIdentity,
-): boolean {
-  return (
-    left.producer === right.producer &&
-    left.intent === right.intent &&
-    lineagesEqual(left.lineage, right.lineage) &&
-    presentationKeysEqual(left.presentationKey, right.presentationKey) &&
-    residuesEqual(left.residue, right.residue)
-  );
+export function iosSnapshotComparisonIdentityKey(identity: IosSnapshotComparisonIdentity): string {
+  return iosSnapshotIdentityKey(identity, true);
 }
 
-export function iosSnapshotComparisonIdentityKey(identity: IosSnapshotComparisonIdentity): string {
+/** A quiet pair can compare captures on the same target without proving its process generation. */
+function iosSnapshotQuietComparisonKey(
+  identity: IosSnapshotComparisonIdentity,
+): string | undefined {
+  if (!identity.residue.some((residue) => residue.kind === 'unknown-generation')) return undefined;
+  return iosSnapshotIdentityKey(identity, false);
+}
+
+export function iosSnapshotComparisonFacts(
+  identity: IosSnapshotComparisonIdentity | undefined,
+): Pick<SnapshotState, 'comparisonKey' | 'quietComparisonKey' | 'orderedAcquisition'> {
+  if (!identity) return {};
+  const quietComparisonKey = iosSnapshotQuietComparisonKey(identity);
+  return {
+    comparisonKey: iosSnapshotComparisonIdentityKey(identity),
+    ...(quietComparisonKey === undefined ? {} : { quietComparisonKey }),
+    ...(snapshotProducerFacts(identity.producer)?.orderedAcquisition
+      ? { orderedAcquisition: true }
+      : {}),
+  };
+}
+
+function iosSnapshotIdentityKey(
+  identity: IosSnapshotComparisonIdentity,
+  includeUnknownGenerationCaptureId: boolean,
+): string {
   return JSON.stringify({
     producer: identity.producer,
     intent: identity.intent,
     lineage: identity.lineage,
     presentationKey: identity.presentationKey,
-    residue: identity.residue.map(residueIdentity).sort(),
+    residue: identity.residue
+      .map((residue) => residueIdentity(residue, includeUnknownGenerationCaptureId))
+      .sort(),
   });
 }
 
@@ -89,48 +109,17 @@ export function buildIosSnapshotComparisonIdentity(
   });
 }
 
-function lineagesEqual(
-  left: IosSnapshotComparisonIdentity['lineage'],
-  right: IosSnapshotComparisonIdentity['lineage'],
-): boolean {
-  return left.targetId === right.targetId && left.generation === right.generation;
-}
-
-function presentationKeysEqual(
-  left: IosSnapshotPresentationKey,
-  right: IosSnapshotPresentationKey,
-): boolean {
-  return (
-    left.projection === right.projection &&
-    left.interactiveOnly === right.interactiveOnly &&
-    left.depth === right.depth &&
-    left.scope === right.scope &&
-    left.customActions === right.customActions
-  );
-}
-
-function residuesEqual(
-  left: readonly IosAcquisitionResidue[],
-  right: readonly IosAcquisitionResidue[],
-): boolean {
-  return (
-    left.map(residueIdentity).sort().join('\u0000') ===
-    right.map(residueIdentity).sort().join('\u0000')
-  );
-}
-
-function residueIdentity(residue: IosAcquisitionResidue): string {
+function residueIdentity(
+  residue: IosAcquisitionResidue,
+  includeUnknownGenerationCaptureId: boolean,
+): string {
   switch (residue.kind) {
     case 'provider-pruned':
       return JSON.stringify({ kind: residue.kind, fields: [...residue.fields].sort() });
     case 'missing-viewport':
       return JSON.stringify({ kind: residue.kind, reason: residue.reason });
     case 'truncated':
-      return JSON.stringify({
-        kind: residue.kind,
-        dimension: residue.dimension,
-        limit: residue.limit,
-      });
+      return JSON.stringify({ kind: residue.kind });
     case 'stale-generation':
       return JSON.stringify({
         kind: residue.kind,
@@ -138,10 +127,15 @@ function residueIdentity(residue: IosAcquisitionResidue): string {
         observed: residue.observed,
       });
     case 'unknown-generation':
-      return JSON.stringify({ kind: residue.kind, captureId: residue.captureId });
+      return JSON.stringify({
+        kind: residue.kind,
+        ...(includeUnknownGenerationCaptureId ? { captureId: residue.captureId } : {}),
+      });
     case 'unavailable-fact':
       return JSON.stringify({ kind: residue.kind, fact: residue.fact });
     case 'fallback-source':
       return JSON.stringify({ kind: residue.kind, producer: residue.producer });
+    case 'collapsed-tab-bar-probe-failed':
+      return JSON.stringify({ kind: residue.kind, reason: residue.reason });
   }
 }

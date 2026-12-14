@@ -6,8 +6,8 @@ import type {
   OpenTargetResolutionInput,
   PrepareAppleRunnerInput,
 } from '@agent-device/contracts/application-lifecycle-runtime';
-import { isIosFamily, isMacOs, type DeviceInfo } from '@agent-device/kernel/device';
-import { AppError } from '@agent-device/kernel/errors';
+import { isMacOs, type DeviceInfo } from '@agent-device/kernel/device';
+import type { EnvMap } from '@agent-device/kernel/source-value';
 
 /**
  * One memoized loader per lazily imported module, and the only way the ports below reach one.
@@ -40,16 +40,19 @@ let appResolutionModule:
 const loadAppResolution = () =>
   (appResolutionModule ??= import('@agent-device/platform-apple/app-resolution'));
 
-let macOsModule: Promise<typeof import('@agent-device/platform-apple/macos')> | undefined;
-const loadMacOs = () => (macOsModule ??= import('@agent-device/platform-apple/macos'));
+let macOsDesktopModule:
+  | Promise<typeof import('@agent-device/platform-apple/macos-desktop')>
+  | undefined;
+const loadMacOsDesktop = () =>
+  (macOsDesktopModule ??= import('@agent-device/platform-apple/macos-desktop'));
 
 let retryModule: Promise<typeof import('@agent-device/host-kit/retry')> | undefined;
 const loadRetry = () => (retryModule ??= import('@agent-device/host-kit/retry'));
 
 /** Lazy Apple tools; the Apple package owns lifecycle sequencing around these primitives. */
-export function createAppleApplicationTools(): AppleApplicationTools {
+export function createAppleApplicationTools(env: Readonly<EnvMap>): AppleApplicationTools {
   return Object.freeze({
-    resolveOpenTarget: async (device, input) => await resolveAppleOpenTarget(device, input),
+    resolveOpenTarget: async (device, input) => await resolveAppleOpenTarget(device, input, env),
     prewarmRunnerCache: async (device, execution, signal) => {
       const { prewarmAppleRunnerCache } = await loadRunnerOperations();
       await prewarmAppleRunnerCache(device, appleRunnerOptions(execution, signal));
@@ -86,10 +89,9 @@ export function createAppleApplicationTools(): AppleApplicationTools {
         requestId: execution.requestId,
       });
     },
-    scheduleRunnerIdleStop: (deviceId) => {
-      void loadRunnerOperations().then(({ scheduleIosRunnerIdleStop }) =>
-        scheduleIosRunnerIdleStop(deviceId),
-      );
+    releaseRunnerOnClose: async (deviceId, options) => {
+      const { releaseIosRunnerOnClose } = await loadRunnerOperations();
+      await releaseIosRunnerOnClose(deviceId, options);
     },
     prepareRunner: async (device, input, signal) => {
       const { Deadline } = await loadRetry();
@@ -112,14 +114,14 @@ export function createAppleApplicationTools(): AppleApplicationTools {
       const { clearRuntimeHintValues } = await loadRuntimeHints();
       await clearRuntimeHintValues({ device, ...input });
     },
-    dismissCloseAlerts: async (device, input) => await dismissMacOsCloseAlerts(device, input),
+    dismissCloseAlerts: async (device, input) => await dismissMacOsCloseAlerts(device, input, env),
     detachRunnerSessionsForShutdown: async () => {
-      const { detachIosSimulatorRunnerSessionsForShutdown } = await loadRunnerOperations();
-      await detachIosSimulatorRunnerSessionsForShutdown();
+      const { detachIosRunnerSessionsForShutdown } = await loadRunnerOperations();
+      return await detachIosRunnerSessionsForShutdown();
     },
     finalizeRunnerSessionsForShutdown: async () => {
       const { stopAllIosRunnerSessions } = await loadRunnerOperations();
-      await stopAllIosRunnerSessions();
+      return await stopAllIosRunnerSessions();
     },
   });
 }
@@ -127,20 +129,13 @@ export function createAppleApplicationTools(): AppleApplicationTools {
 async function resolveAppleOpenTarget(
   device: DeviceInfo,
   input: OpenTargetResolutionInput,
+  env: Readonly<EnvMap>,
 ): Promise<OpenTargetResolution> {
-  if (input.foreground) {
-    const foreground = await resolveAppleForegroundTarget(device);
-    if (foreground) return foreground;
-    throw new AppError(
-      'AMBIGUOUS_MATCH',
-      'open --foreground requires exactly one running app on the selected iOS simulator.',
-      {
-        reason: 'foreground_app_ambiguous',
-        hint: 'Pass an explicit app instead: agent-device open <app> --platform ios.',
-      },
-    );
+  if (device.hostApp) {
+    const { resolveMacOsAppDeviceOpenTarget } = await loadAppResolution();
+    return await resolveMacOsAppDeviceOpenTarget(device, input.target);
   }
-  const macOsSurface = await resolveMacOsSurface(device, input.surface);
+  const macOsSurface = await resolveMacOsSurface(device, input.surface, env);
   const { resolveSessionAppBundleIdForTarget } = await loadOpenTarget();
   return {
     appBundleId:
@@ -150,24 +145,16 @@ async function resolveAppleOpenTarget(
   };
 }
 
-async function resolveAppleForegroundTarget(
-  device: DeviceInfo,
-): Promise<OpenTargetResolution | undefined> {
-  if (!isIosFamily(device) || device.kind !== 'simulator') return undefined;
-  const { detectSoleRunningIosSimulatorApp } = await loadAppResolution();
-  const app = await detectSoleRunningIosSimulatorApp(device);
-  return app ? { appBundleId: app.bundleId, appName: app.name } : undefined;
-}
-
 async function resolveMacOsSurface(
   device: DeviceInfo,
   surface: OpenTargetResolutionInput['surface'],
+  env: Readonly<EnvMap>,
 ): Promise<OpenTargetResolution> {
   if (!isMacOs(device) || surface === 'app' || surface === 'desktop' || surface === 'menubar') {
     return {};
   }
-  const { resolveFrontmostMacOsApp } = await loadMacOs();
-  const frontmost = await resolveFrontmostMacOsApp();
+  const { macOsDesktop } = await loadMacOsDesktop();
+  const frontmost = await (await macOsDesktop()).frontmostApp(env);
   return { appBundleId: frontmost.bundleId, appName: frontmost.appName };
 }
 
@@ -188,14 +175,15 @@ function appleRunnerOptions(execution: PrepareAppleRunnerInput['execution'], sig
 async function dismissMacOsCloseAlerts(
   device: DeviceInfo,
   input: CloseApplicationFinalizationInput,
+  env: Readonly<EnvMap>,
 ): Promise<void> {
   if (!isMacOs(device)) return;
-  const { runMacOsAlertAction } = await loadMacOs();
+  const { macOsDesktop } = await loadMacOsDesktop();
   const dismissOptions =
     input.surface === 'frontmost-app'
       ? { surface: 'frontmost-app' as const }
       : input.appBundleId
         ? { bundleId: input.appBundleId }
         : {};
-  await runMacOsAlertAction('dismiss', dismissOptions);
+  await (await macOsDesktop()).runAlertAction('dismiss', { ...dismissOptions, env });
 }

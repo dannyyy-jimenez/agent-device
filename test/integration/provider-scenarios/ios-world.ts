@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DeviceInventoryRequest } from '@agent-device/device-selection/dispatch-resolve';
-import { buildGesturePlan } from '@agent-device/contracts/gesture-plan';
+import type { AppleRunnerProvider } from '@agent-device/apple-runner';
+import { buildGesturePlan } from '@agent-device/gestures/gesture-plan';
 import type { RawSnapshotNode } from '@agent-device/kernel/snapshot';
 import { type ProviderScenarioTranscript, createProviderTranscript } from './transcript.ts';
 import {
@@ -39,6 +40,11 @@ export async function createIosSettingsWorld(): Promise<IosSettingsWorld> {
       request: { command: 'uptime' },
       result: { uptimeMs: 42 },
     },
+    // The scripted simulator runs no app process, so every `open` observes it `unobservable` and
+    // the first capture after it settles over a quiet pair of reads: `capture settings snapshot`
+    // and `refresh snapshot after install` each take the extra read below.
+    runnerSnapshot(),
+    runnerSnapshot(),
     runnerSnapshot(),
     {
       command: 'ios.runner.tap',
@@ -69,7 +75,7 @@ export async function createIosSettingsWorld(): Promise<IosSettingsWorld> {
       },
       result: { pinched: true },
     },
-    runnerGestureViewport(),
+    runnerGestureViewport(true),
     {
       command: 'ios.runner.gesture',
       deviceId: PROVIDER_SCENARIO_IOS_SIMULATOR.id,
@@ -160,11 +166,18 @@ export async function createIosSettingsWorld(): Promise<IosSettingsWorld> {
       result: { found: true },
     },
     {
-      command: 'ios.runner.backSystem',
+      command: 'ios.runner.backInApp',
       deviceId: PROVIDER_SCENARIO_IOS_SIMULATOR.id,
       platform: 'apple',
-      request: { command: 'backSystem', appBundleId: 'com.apple.Preferences' },
+      request: { command: 'backInApp', appBundleId: 'com.apple.Preferences' },
       result: { backed: true },
+    },
+    {
+      command: 'ios.runner.pasteboardWrite',
+      deviceId: PROVIDER_SCENARIO_IOS_SIMULATOR.id,
+      platform: 'apple',
+      request: { command: 'pasteboardWrite', text: 'runner otp 246810' },
+      result: { message: 'pasteboard written' },
     },
     {
       command: 'ios.runner.keyboardDismiss',
@@ -173,12 +186,30 @@ export async function createIosSettingsWorld(): Promise<IosSettingsWorld> {
       request: { command: 'keyboardDismiss', appBundleId: 'com.apple.Preferences' },
       result: { dismissed: true },
     },
+    {
+      command: 'ios.runner.keyboardStatus',
+      deviceId: PROVIDER_SCENARIO_IOS_SIMULATOR.id,
+      platform: 'apple',
+      request: { command: 'keyboardStatus', appBundleId: 'com.apple.Preferences' },
+      result: {
+        message: 'keyboardStatus',
+        visible: true,
+        keyboardReturnKey: 'search',
+        keyboardReturnKeyLabel: 'Search',
+      },
+    },
   ]);
-  const appleRunnerProvider = createAppleRunnerProviderFromTranscript(
-    runnerTranscript,
-    'ios.runner',
-  );
   let clipboardText = '';
+  const scriptedRunner = createAppleRunnerProviderFromTranscript(runnerTranscript, 'ios.runner');
+  // The simulator's pasteboard is one cell: the runner writes it and `simctl pbpaste` reads it back.
+  const appleRunnerProvider: AppleRunnerProvider = {
+    ...scriptedRunner,
+    runCommand: async (device, command, options) => {
+      const result = await scriptedRunner.runCommand(device, command, options);
+      if (command.command === 'pasteboardWrite') clipboardText = command.text ?? '';
+      return result;
+    },
+  };
   const appleTool = createRecordingAppleToolProvider({
     plist: {
       readJson: async (plistPath) => {
@@ -192,11 +223,7 @@ export async function createIosSettingsWorld(): Promise<IosSettingsWorld> {
         return null;
       },
     },
-    simctl: async (args, options) => {
-      if (args.join(' ') === 'pbcopy sim-1') {
-        clipboardText = String(options?.stdin ?? '');
-        return { stdout: '', stderr: '', exitCode: 0 };
-      }
+    simctl: async (args) => {
       if (args.join(' ') === 'pbpaste sim-1') {
         return { stdout: `${clipboardText}\n`, stderr: '', exitCode: 0 };
       }
@@ -221,7 +248,6 @@ export async function createIosSettingsWorld(): Promise<IosSettingsWorld> {
   });
 
   const daemon = await createProviderScenarioHarness({
-    platformRuntime: true,
     appleRunnerProvider: () => appleRunnerProvider,
     appleToolProvider: () => appleTool.provider,
     deviceInventoryProvider: async (request) => {
@@ -259,15 +285,78 @@ type IosBottomTabsSnapshotWorld = {
 };
 
 export async function createIosBottomTabsSnapshotWorld(): Promise<IosBottomTabsSnapshotWorld> {
+  const bottomTabsSnapshot = {
+    command: 'ios.runner.snapshot',
+    deviceId: PROVIDER_SCENARIO_IOS_SIMULATOR.id,
+    platform: 'apple' as const,
+    result: {
+      nodes: bottomTabsContactSnapshotNodes(),
+      truncated: false,
+    },
+  };
+  // The snapshot is the first capture after an `unobservable` open, so it settles over a quiet pair.
+  const runnerTranscript = createProviderTranscript([bottomTabsSnapshot, bottomTabsSnapshot]);
+  const appleRunnerProvider = createAppleRunnerProviderFromTranscript(
+    runnerTranscript,
+    'ios.runner',
+  );
+  const appleTool = createRecordingAppleToolProvider({
+    simctl: async (args) => {
+      const listDevices = simctlListDevicesResult(
+        args,
+        'com.apple.CoreSimulator.SimRuntime.iOS-18-0',
+        [{ name: 'iPhone 15', udid: 'sim-1' }],
+      );
+      if (listDevices) {
+        return listDevices;
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    },
+  });
+  const daemon = await createProviderScenarioHarness({
+    appleRunnerProvider: () => appleRunnerProvider,
+    appleToolProvider: () => appleTool.provider,
+    deviceInventoryProvider: async () => [PROVIDER_SCENARIO_IOS_SIMULATOR],
+  });
+  let closed = false;
+  return {
+    daemon,
+    runnerTranscript,
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      await daemon.close();
+    },
+  };
+}
+
+type IosSettledClickWorld = {
+  daemon: ProviderScenarioHarness;
+  runnerTranscript: ProviderScenarioTranscript;
+  close: () => Promise<void>;
+};
+
+// Centre of the settled `General` cell (y=406, height 44): the point the click must tap.
+export const IOS_SETTLED_CLICK_TAP = {
+  command: 'tap',
+  x: 201,
+  y: 428,
+  synthesized: true,
+  appBundleId: 'com.apple.Preferences',
+} as const;
+
+export async function createIosSettledClickWorld(): Promise<IosSettledClickWorld> {
+  // The list is still sliding in on the first read after open and rests 87 points lower on the
+  // next two. The quiet-window loop must consume all three before the click resolves its target.
   const runnerTranscript = createProviderTranscript([
+    generalCellSnapshot({ y: 319 }),
+    generalCellSnapshot({ y: 406 }),
+    generalCellSnapshot({ y: 406 }),
     {
-      command: 'ios.runner.snapshot',
+      command: 'ios.runner.tap',
       deviceId: PROVIDER_SCENARIO_IOS_SIMULATOR.id,
       platform: 'apple',
-      result: {
-        nodes: bottomTabsContactSnapshotNodes(),
-        truncated: false,
-      },
+      result: { tapped: true },
     },
   ]);
   const appleRunnerProvider = createAppleRunnerProviderFromTranscript(
@@ -328,7 +417,6 @@ export async function createIosPhysicalReinstallWorld(): Promise<IosPhysicalRein
   const daemon = await createProviderScenarioHarness({
     appleToolProvider: () => appleTool.provider,
     deviceInventoryProvider: async () => [PROVIDER_SCENARIO_IOS_REINSTALL_DEVICE],
-    platformRuntime: true,
   });
   const { tempRoot, appPath } = createDemoIosApp(
     'agent-device-provider-scenario-ios-physical-deploy-',
@@ -345,6 +433,23 @@ export async function createIosPhysicalReinstallWorld(): Promise<IosPhysicalRein
       await daemon.close();
     },
   };
+}
+
+/**
+ * More Settings rows below the scripted cells. They make each tree a populated first screen, so the
+ * first capture after `open` settles on one quiet pair instead of holding a sparse tree for a quiet
+ * window.
+ */
+function settingsRows(firstIndex: number) {
+  return ['Accessibility', 'Privacy', 'Battery', 'Wallpaper', 'Display'].map((label, row) => ({
+    index: firstIndex + row,
+    type: 'XCUIElementTypeCell',
+    label,
+    identifier: label,
+    rect: { x: 16, y: 520 + row * 50, width: 360, height: 44 },
+    enabled: true,
+    hittable: true,
+  }));
 }
 
 function runnerSnapshot() {
@@ -372,13 +477,46 @@ function runnerSnapshot() {
           enabled: true,
           hittable: true,
         },
+        ...settingsRows(2),
       ],
       truncated: false,
     },
   };
 }
 
-function runnerGestureViewport() {
+function generalCellSnapshot(options: { y: number }) {
+  return {
+    command: 'ios.runner.snapshot',
+    deviceId: PROVIDER_SCENARIO_IOS_SIMULATOR.id,
+    platform: 'apple' as const,
+    result: {
+      nodes: [
+        {
+          index: 0,
+          type: 'XCUIElementTypeApplication',
+          label: 'Settings',
+          identifier: 'com.apple.Preferences',
+          rect: IOS_SETTINGS_VIEWPORT,
+          enabled: true,
+          hittable: true,
+        },
+        {
+          index: 1,
+          type: 'XCUIElementTypeCell',
+          label: 'General',
+          identifier: 'General',
+          rect: { x: 16, y: options.y, width: 370, height: 44 },
+          enabled: true,
+          hittable: true,
+        },
+        ...settingsRows(2),
+      ],
+      truncated: false,
+    },
+  };
+}
+
+function runnerGestureViewport(includesKeyboard?: true) {
   return {
     command: 'ios.runner.gestureViewport',
     deviceId: PROVIDER_SCENARIO_IOS_SIMULATOR.id,
@@ -386,6 +524,7 @@ function runnerGestureViewport() {
     request: {
       command: 'gestureViewport',
       appBundleId: 'com.apple.Preferences',
+      ...(includesKeyboard ? { includesKeyboard } : {}),
     },
     result: {
       x: IOS_SETTINGS_VIEWPORT.x,

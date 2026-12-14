@@ -2,10 +2,9 @@ import {
   type CaptureSnapshotInput,
   bindLocalSnapshotInteractor,
   captureSnapshotSignal,
+  foregroundOwnerUnprovenError,
 } from '@agent-device/contracts/snapshot-runtime';
 import type {
-  FindSelectorInput,
-  FindSelectorResult,
   FindTextInput,
   FindTextResult,
 } from '@agent-device/contracts/selector-observation-runtime';
@@ -13,14 +12,27 @@ import type {
   PlatformRuntimeHost,
   PlatformRuntimeOperations,
 } from '@agent-device/contracts/platform-runtime-operations';
+import {
+  macOsHelperSurface,
+  macOsSurfaceBackend,
+  type MacOsAppBackend,
+  type SessionSurface,
+} from '@agent-device/contracts/session';
 import { isMacOs, type DeviceInfo } from '@agent-device/kernel/device';
 import { hasSimulatorBridge } from './snapshot-observability.ts';
 import type { AppleSnapshotRoute } from './snapshot-route.ts';
 
+/** A request binding, with the macOS app backend the owner resolved for the daemon. */
+type AppleSnapshotRequest = Readonly<{
+  device: DeviceInfo;
+  signal: AbortSignal;
+  appBackend: MacOsAppBackend;
+}>;
+
 /** Apple-owned selection between app snapshots and explicit macOS surface snapshots. */
 export function bindAppleSnapshotRuntime(
   host: PlatformRuntimeHost,
-  request: Readonly<{ device: DeviceInfo; signal: AbortSignal }>,
+  request: AppleSnapshotRequest,
   route?: AppleSnapshotRoute,
 ): SnapshotRuntimeOperation {
   const appSnapshot = bindLocalSnapshotInteractor({
@@ -28,15 +40,27 @@ export function bindAppleSnapshotRuntime(
     signal: request.signal,
     resolveInteractor: host.localInteractors.resolve,
   });
+  // Only the routed bridge proves the foreground owner; the runner, observe-only and macOS readers
+  // do not, so an owner capture never reaches them. It picks the app itself, so it names none.
+  const captureForegroundOwner = async (input: CaptureSnapshotInput) => {
+    if (!route) throw foregroundOwnerUnprovenError('no-bridge-route');
+    if (input.options?.appBundleId !== undefined) {
+      throw foregroundOwnerUnprovenError('attach-with-named-app');
+    }
+    const signal = captureSnapshotSignal(request.signal, input);
+    return await route.captureForegroundOwner(request.device, input, signal);
+  };
   const captureSnapshot = async (input: CaptureSnapshotInput) => {
-    if (
-      isMacOs(request.device) &&
-      input.options?.surface !== undefined &&
-      input.options.surface !== 'app'
-    ) {
+    if (input.options?.attachForegroundOwner === true) return await captureForegroundOwner(input);
+    if (input.options?.observeOnly === true) return await appSnapshot.captureSnapshot(input);
+    const helperSurface = isMacOs(request.device)
+      ? macOsHelperSurface(input.options?.surface, request.appBackend)
+      : undefined;
+    if (helperSurface) {
+      // The routed surface travels explicitly: an app session reaches the helper only here.
       return await host.snapshot.captureSurface(
         request.device,
-        input.options,
+        { ...input.options, surface: helperSurface },
         captureSnapshotSignal(request.signal, input),
       );
     }
@@ -68,7 +92,7 @@ type SnapshotRuntimeOperation = Pick<
  *
  * - No tracked app bundle id: the runner query is scoped to an application, so there is nothing
  *   to ask about.
- * - macOS on an explicit non-app surface: the runner reads the *application*, so a positive
+ * - macOS on a helper-routed surface: the runner reads the *application*, so a positive
  *   answer would describe the wrong surface. Reporting `false` sends the poll to the desktop
  *   surface capture, which is the reading that matches the request.
  *
@@ -76,12 +100,15 @@ type SnapshotRuntimeOperation = Pick<
  *   observation never needs while the canonical tree comes from the host AX bridge. A runner that
  *   is already alive keeps answering.
  *
- * All report `found: false` — "not proven here" — never an error, so the caller's canonical tree
- * remains the complete path (ADR 0019 section 2).
+ * These admission refusals report `found: false`. Native execution can fail; the shared wait
+ * observation boundary defers those failures to canonical capture (ADR 0019 section 2).
  */
 export function bindAppleFindTextRuntime(
-  host: PlatformRuntimeHost,
-  request: Readonly<{ device: DeviceInfo; signal: AbortSignal }>,
+  host: {
+    appleApplications: Pick<PlatformRuntimeHost['appleApplications'], 'hasLiveRunnerSession'>;
+    localInteractors: Pick<PlatformRuntimeHost['localInteractors'], 'resolve'>;
+  },
+  request: AppleSnapshotRequest,
 ): Pick<PlatformRuntimeOperations, 'findText'> {
   return Object.freeze({
     findText: async (input: FindTextInput): Promise<FindTextResult> => {
@@ -97,45 +124,32 @@ export function bindAppleFindTextRuntime(
   });
 }
 
-/** Apple owns the native simple-selector observation; callers never inspect Apple/provider state. */
-export function bindAppleFindSelectorRuntime(
-  host: PlatformRuntimeHost,
-  request: Readonly<{ device: DeviceInfo; signal: AbortSignal }>,
-): Pick<PlatformRuntimeOperations, 'findSelector'> {
-  return Object.freeze({
-    findSelector: async (input: FindSelectorInput): Promise<FindSelectorResult> => {
-      const admitted = await admitAppleNativeFind(host, request, input);
-      if (!admitted) return { found: false };
-      const interactor = await host.localInteractors.resolve(request.device, {
-        ...input.execution,
-        ...admitted,
-      });
-      if (!interactor.findSelector) return { found: false };
-      return await interactor.findSelector(input.selector, admitted);
-    },
-  });
-}
-
 type AdmittedAppleNativeFind = Readonly<{ appBundleId: string; signal: AbortSignal }>;
 
 /**
- * The one admission both native find ports share (conditions listed on `bindAppleFindTextRuntime`).
+ * Native text observation admission (conditions listed on `bindAppleFindTextRuntime`).
  * `undefined` means "not proven here"; an admitted find carries the app scope and the composed
  * request/poll signal the runner call needs.
  */
 async function admitAppleNativeFind(
-  host: Pick<PlatformRuntimeHost, 'appleApplications'>,
-  request: Readonly<{ device: DeviceInfo; signal: AbortSignal }>,
+  host: {
+    appleApplications: Pick<PlatformRuntimeHost['appleApplications'], 'hasLiveRunnerSession'>;
+  },
+  request: AppleSnapshotRequest,
   input: Readonly<{
-    options?: Readonly<{ appBundleId?: string; surface?: string }>;
+    options?: Readonly<{ appBundleId?: string; surface?: SessionSurface }>;
     execution?: Readonly<{ requestId?: string }>;
     signal?: AbortSignal;
   }>,
 ): Promise<AdmittedAppleNativeFind | undefined> {
   const appBundleId = input.options?.appBundleId;
   if (appBundleId === undefined) return undefined;
-  const surface = input.options?.surface;
-  if (isMacOs(request.device) && surface !== undefined && surface !== 'app') return undefined;
+  if (
+    isMacOs(request.device) &&
+    macOsSurfaceBackend(input.options?.surface, request.appBackend) === 'macos-helper'
+  ) {
+    return undefined;
+  }
   const signal = input.signal ? AbortSignal.any([request.signal, input.signal]) : request.signal;
   signal.throwIfAborted();
   if (!(await runnerCanAnswerNow(host, request.device, input.execution))) return undefined;
@@ -148,7 +162,9 @@ async function admitAppleNativeFind(
  * (see the find-runtime doc above).
  */
 async function runnerCanAnswerNow(
-  host: Pick<PlatformRuntimeHost, 'appleApplications'>,
+  host: {
+    appleApplications: Pick<PlatformRuntimeHost['appleApplications'], 'hasLiveRunnerSession'>;
+  },
   device: DeviceInfo,
   execution: Readonly<{ requestId?: string }> | undefined,
 ): Promise<boolean> {

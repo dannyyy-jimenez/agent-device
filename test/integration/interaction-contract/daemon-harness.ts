@@ -1,5 +1,10 @@
+import { mkdtempForTestSync } from '@agent-device/test-kit';
+import { onTestFailed } from 'vitest';
 import { assertRpcOk } from '../provider-scenarios/assertions.ts';
-import { PROVIDER_SCENARIO_IOS_SIMULATOR } from '../provider-scenarios/fixtures.ts';
+import {
+  FIRST_SCREEN_NODES,
+  PROVIDER_SCENARIO_IOS_SIMULATOR,
+} from '../provider-scenarios/fixtures.ts';
 import {
   createProviderScenarioHarness,
   withProviderScenarioResource,
@@ -19,6 +24,12 @@ import {
 export const CONTRACT_APP = 'com.example.app';
 const CONTRACT_DEVICE_ID = PROVIDER_SCENARIO_IOS_SIMULATOR.id;
 
+// The open opts out of post-open stabilization: the lane proves dispatch shape, and the stabilization
+// loop would poll the first capture on a 200ms schedule for a screen nothing here watches. The
+// harness's own snapshot is then the first capture after the open and reads the first screen once.
+// Each scenario's conversation with the runner follows, exactly as scripted.
+const SETTLING_CAPTURE_READS = 1;
+
 /**
  * Provider-transcript harness for contract scenarios whose path involves the
  * iOS runner (maestro-non-hittable-fallback) or that
@@ -32,7 +43,48 @@ export async function withIosContractDaemon(
   run: (daemon: ProviderScenarioHarness, transcript: ProviderScenarioTranscript) => Promise<void>,
   options: { saveScript?: boolean | string } = {},
 ): Promise<void> {
-  const transcript = createProviderTranscript(entries);
+  const startedAt = performance.now();
+  const timings: Array<{ stage: string; startMs: number; endMs: number }> = [];
+  let activeStage = 'create';
+  let stageStartedAt = startedAt;
+  const enter = (stage: string) => {
+    const now = performance.now();
+    timings.push({
+      stage: activeStage,
+      startMs: Math.round(stageStartedAt - startedAt),
+      endMs: Math.round(now - startedAt),
+    });
+    if (timings.length > 8) timings.shift();
+    activeStage = stage;
+    stageStartedAt = now;
+  };
+  onTestFailed(() => {
+    console.error(
+      '[interaction-contract-stage]',
+      JSON.stringify({
+        activeStage,
+        elapsedMs: Math.round(performance.now() - startedAt),
+        stageStartedMs: Math.round(stageStartedAt - startedAt),
+        timings,
+      }),
+    );
+  });
+  const transcript = createProviderTranscript([
+    ...Array.from({ length: SETTLING_CAPTURE_READS }, () =>
+      runnerSnapshotEntry(FIRST_SCREEN_NODES),
+    ),
+    ...entries,
+  ]);
+  const scenarioTranscript: ProviderScenarioTranscript = {
+    get calls() {
+      return transcript.calls.slice(SETTLING_CAPTURE_READS);
+    },
+    get remaining() {
+      return transcript.remaining;
+    },
+    assertComplete: () => transcript.assertComplete(),
+    next: (command, request, scope) => transcript.next(command, request, scope),
+  };
   const appleRunnerProvider = createAppleRunnerProviderFromTranscript(transcript, 'ios.runner');
   const appleTool = createRecordingAppleToolProvider({
     simctl: simctlDeviceLifecycleHandler('com.apple.CoreSimulator.SimRuntime.iOS-18-0', [
@@ -41,31 +93,52 @@ export async function withIosContractDaemon(
   });
 
   await withProviderScenarioResource(
-    async () =>
-      await createProviderScenarioHarness({
+    async () => {
+      const daemon = await createProviderScenarioHarness({
         appleRunnerProvider: () => appleRunnerProvider,
         appleToolProvider: () => appleTool.provider,
         deviceInventoryProvider: async () => [PROVIDER_SCENARIO_IOS_SIMULATOR],
-      }),
+        env: { AGENT_DEVICE_CLAIMS_DIR: mkdtempForTestSync('interaction-contract-claims-') },
+      });
+      return {
+        ...daemon,
+        callCommand: async (...args: Parameters<ProviderScenarioHarness['callCommand']>) => {
+          enter(args[0]);
+          return await daemon.callCommand(...args);
+        },
+        close: async () => {
+          enter('cleanup');
+          await daemon.close();
+        },
+      };
+    },
     async (daemon) => {
       const open = await daemon.callCommand('open', [CONTRACT_APP], {
         platform: 'ios',
         udid: CONTRACT_DEVICE_ID,
+        // The transcript scripts its own snapshot next; the open composes none.
+        snapshot: false,
+        postGestureStabilization: false,
         ...(options.saveScript !== undefined ? { saveScript: options.saveScript } : {}),
       });
       assertRpcOk(open);
-      await run(daemon, transcript);
+      assertRpcOk(await daemon.callCommand('snapshot'));
+      enter('scenario');
+      await run(daemon, scenarioTranscript);
       transcript.assertComplete();
     },
   );
 }
 
-export function runnerSnapshotEntry(nodes: readonly unknown[]): ProviderScenarioProviderEntry {
+export function runnerSnapshotEntry(
+  nodes: readonly unknown[],
+  result: Record<string, unknown> = {},
+): ProviderScenarioProviderEntry {
   return {
     command: 'ios.runner.snapshot',
     deviceId: CONTRACT_DEVICE_ID,
     platform: 'apple',
-    result: { nodes, truncated: false },
+    result: { nodes, truncated: false, ...result },
   };
 }
 
@@ -91,6 +164,17 @@ export function runnerTypeEntry(
     deviceId: CONTRACT_DEVICE_ID,
     platform: 'apple',
     ...(request ? { request } : {}),
+    result,
+  };
+}
+
+export function runnerQuerySelectorEntry(
+  result: Record<string, unknown>,
+): ProviderScenarioProviderEntry {
+  return {
+    command: 'ios.runner.querySelector',
+    deviceId: CONTRACT_DEVICE_ID,
+    platform: 'apple',
     result,
   };
 }

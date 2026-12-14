@@ -18,13 +18,11 @@ const UNDESCRIBED_TOOL_INPUTS = new Set([
   'audio.probeAction',
   'back.mode',
   'clipboard.action',
-  'clipboard.text',
   'close.saveScript',
   'debug.action',
   'diff.depth',
   'diff.interactiveOnly',
   'diff.kind',
-  'diff.out',
   'diff.raw',
   'diff.scope',
   'events.cursor',
@@ -40,7 +38,6 @@ const UNDESCRIBED_TOOL_INPUTS = new Set([
   'find.value',
   'get.format',
   'install-from-source.retainPaths',
-  'install-from-source.retentionMs',
   'is.predicate',
   'is.selector',
   'is.value',
@@ -48,25 +45,6 @@ const UNDESCRIBED_TOOL_INPUTS = new Set([
   'logs.action',
   'logs.message',
   'logs.restart',
-  'metro.action',
-  'metro.bridgeScope',
-  'metro.bundleUrl',
-  'metro.installDependenciesIfNeeded',
-  'metro.kind',
-  'metro.launchUrl',
-  'metro.listenHost',
-  'metro.logPath',
-  'metro.metroHost',
-  'metro.metroPort',
-  'metro.port',
-  'metro.probeTimeoutMs',
-  'metro.projectRoot',
-  'metro.publicBaseUrl',
-  'metro.reuseExisting',
-  'metro.runtimeFilePath',
-  'metro.startupTimeoutMs',
-  'metro.statusHost',
-  'metro.timeoutMs',
   'network.action',
   'network.include',
   'network.limit',
@@ -101,7 +79,6 @@ const UNDESCRIBED_TOOL_INPUTS = new Set([
   'screenshot.stabilize',
   'screenshot.surface',
   'scroll.direction',
-  'settings.app',
   'settings.latitude',
   'settings.longitude',
   'settings.mode',
@@ -128,7 +105,6 @@ const UNDESCRIBED_TOOL_INPUTS = new Set([
   'test.update',
   'trace.action',
   'trace.path',
-  'tv-remote.button',
   'wait.depth',
   'wait.durationMs',
   'wait.absent',
@@ -145,7 +121,7 @@ const UNDESCRIBED_TOOL_INPUTS = new Set([
 
 test('MCP tool inputs do not add undocumented properties', () => {
   const undescribed: string[] = [];
-  for (const tool of listCommandTools()) {
+  for (const tool of listCommandTools({ outputSchemas: false })) {
     for (const [key, schema] of Object.entries(tool.inputSchema.properties ?? {})) {
       if (!schema.description) undescribed.push(`${tool.name}.${key}`);
     }

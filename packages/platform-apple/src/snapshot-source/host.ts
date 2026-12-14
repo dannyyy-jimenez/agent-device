@@ -2,59 +2,44 @@ import { createHash } from 'node:crypto';
 import net from 'node:net';
 import path from 'node:path';
 import { runCmd, runCmdBackground } from '@agent-device/host-kit/command';
-import { acquireProcessLock } from '@agent-device/host-kit/file';
-import {
-  chmodHostFile,
-  ensureHostDirectory,
-  hostFileExistsSync,
-  hostHomeDirectory,
-  readHostBinaryFile,
-  readHostTextFile,
-  removeHostPath,
-  renameHostPath,
-  writeHostTextFile,
-} from '@agent-device/host-kit/host-file';
-import {
-  hostProcessId,
-  readProcessStartTime,
-  signalProcessGroupBestEffort,
-} from '@agent-device/host-kit/process';
+import type { HostEnvironment } from '@agent-device/kernel/source-value';
+import { hostHomeDirectory } from '@agent-device/host-kit/host-file';
+import { signalProcessGroupBestEffort } from '@agent-device/host-kit/process';
 import { emitDiagnostic, withDiagnosticTimer } from '@agent-device/host-kit/diagnostics';
 import { findProjectRoot } from '@agent-device/host-kit/version';
-import { SnapshotSourceError, snapshotSourceError } from './errors.ts';
-import { remainingSnapshotSourceMs } from './deadline.ts';
+import { createNativeBuildHost } from '../native-build/host.ts';
+import { snapshotSourceError } from './errors.ts';
 import type { SnapshotSourceHost, SnapshotSourceProcess, SnapshotSourceSocket } from './types.ts';
 import { readSnapshotTargetProcessStartTime } from '../snapshot-process.ts';
+import { buildSimctlArgsForAddress, type SimulatorAddress } from '../core/simctl.ts';
 
 const BRIDGE_IDLE_TIMEOUT_SECONDS = 60;
 const MAX_PROCESS_LOG_BYTES = 64 * 1024;
 const SNAPSHOT_SOCKET_ROOT = '/tmp';
 
-export function createSnapshotSourceHost(): SnapshotSourceHost {
+export function createSnapshotSourceHost(host: HostEnvironment): SnapshotSourceHost {
+  // The bridge's build/cache access is the shared native-build host (#2970); this adds only what a
+  // bridge session needs beyond a build: socket start/connect, diagnostics, and target inspection.
+  // A native-build cache failure surfaces here as `NativeBuildError`; the cache's own callers
+  // (`snapshot-source/cache.ts`) map it onto `SnapshotSourceError`, so this host does not.
   return {
+    ...createNativeBuildHost(
+      async (command, args, options) => await runCmd(command, args, options),
+    ),
     projectRoot: findProjectRoot,
     homeDirectory: hostHomeDirectory,
-    run: async (command, args, options) => await runCmd(command, args, options),
-    start: startSnapshotBridge,
+    start: (simulator, bridgePath, socketPath, options) =>
+      startSnapshotBridge(host, simulator, bridgePath, socketPath, options),
     connect: connectSnapshotBridge,
-    readText: readHostTextFile,
-    readBinary: readHostBinaryFile,
-    writeText: writeHostTextFile,
-    ensureDirectory: ensureHostDirectory,
-    chmod: chmodHostFile,
-    exists: hostFileExistsSync,
-    rename: renameHostPath,
-    remove: removeHostPath,
-    acquireLock: acquireSnapshotSourceLock,
     emitDiagnostic,
     withDiagnosticTimer,
-    processId: hostProcessId,
     readTargetProcessStartTime: readSnapshotTargetProcessStartTime,
   };
 }
 
 function startSnapshotBridge(
-  udid: string,
+  host: HostEnvironment,
+  simulator: SimulatorAddress,
   bridgePath: string,
   socketPath: string,
   options: { signal?: AbortSignal } = {},
@@ -62,12 +47,13 @@ function startSnapshotBridge(
   if (options.signal?.aborted) {
     throw snapshotSourceError('cancelled', 'abort-signal');
   }
+  // The bridge outlives this call, so it gets its environment and directory as plain values.
+  const { env, cwd } = host;
   const started = runCmdBackground(
     'xcrun',
-    [
-      'simctl',
+    buildSimctlArgsForAddress(simulator, [
       'spawn',
-      udid,
+      simulator.udid,
       bridgePath,
       'serve',
       socketPath,
@@ -75,11 +61,13 @@ function startSnapshotBridge(
       String(BRIDGE_IDLE_TIMEOUT_SECONDS),
       '--exit-on-disconnect',
       'false',
-    ],
+    ]),
     {
       allowFailure: true,
       captureOutput: false,
       detached: true,
+      env,
+      cwd,
     },
   );
   const pid = started.child.pid ?? 0;
@@ -130,8 +118,6 @@ async function connectSnapshotBridge(
       connected = true;
       clearTimeout(timer);
       options.signal?.removeEventListener('abort', onAbort);
-      socket.off('error', onError);
-      socket.off('close', onClose);
       socket.setTimeout(0);
       resolve(socket);
     };
@@ -140,6 +126,7 @@ async function connectSnapshotBridge(
       socket.destroy();
     };
     const onClose = () => {
+      socket.off('error', onError);
       if (!connected)
         finish(snapshotSourceError('transport-failure', 'bridge-closed-before-connect'));
     };
@@ -154,62 +141,11 @@ async function connectSnapshotBridge(
       reject(error);
     };
     socket.once('connect', onConnect);
-    socket.once('error', onError);
+    socket.on('error', onError);
     socket.once('close', onClose);
     options.signal?.addEventListener('abort', onAbort, { once: true });
     if (options.signal?.aborted) onAbort();
   });
-}
-
-async function acquireSnapshotSourceLock(
-  lockPath: string,
-  options: Parameters<SnapshotSourceHost['acquireLock']>[1],
-): Promise<() => Promise<void>> {
-  const pid = hostProcessId();
-  const deadline = options.deadline;
-  const pending = acquireProcessLock({
-    lockDirPath: lockPath,
-    owner: {
-      pid,
-      startTime: readProcessStartTime(pid),
-      acquiredAtMs: Date.now(),
-    },
-    timeoutMs: remainingSnapshotSourceMs(deadline, 'cache-lock-deadline'),
-    pollMs: 100,
-    ownerGraceMs: 5_000,
-    description: 'iOS Simulator snapshot bridge cache',
-  });
-  const signal = deadline.signal;
-  if (!signal) return await pending;
-
-  let canceled = false;
-  let onAbort!: () => void;
-  const aborted = new Promise<never>((_, reject) => {
-    onAbort = () => {
-      canceled = true;
-      reject(snapshotSourceError('cancelled', 'abort-signal'));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    if (signal.aborted) onAbort();
-  });
-  try {
-    return await Promise.race([pending, aborted]);
-  } catch (error) {
-    if (canceled)
-      void pending.then(
-        (release) => release(),
-        () => undefined,
-      );
-    if (
-      deadline.clock.isExpired() &&
-      !(error instanceof SnapshotSourceError && error.failureKind === 'cancelled')
-    ) {
-      throw snapshotSourceError('timeout', 'cache-lock-deadline');
-    }
-    throw error;
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-  }
 }
 
 function appendBoundedLog(current: string, addition: string): string {

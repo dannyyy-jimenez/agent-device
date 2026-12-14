@@ -5,7 +5,7 @@ import { formatToolErrorText, normalizeToolError } from '../tool-error.ts';
 
 // #1597: an MCP-connected agent reads this text, not the CLI's stderr — the
 // candidate refs must render here too, unconditionally, same as
-// printHumanError (src/commands/output/error.ts, src/commands/output/error.test.ts).
+// printHumanError (packages/command-output/src/output/error.ts and its test).
 test('formatToolErrorText lists AMBIGUOUS_MATCH candidates capped with a "+N more" marker', () => {
   const err = new AppError(
     'AMBIGUOUS_MATCH',
@@ -25,7 +25,7 @@ test('formatToolErrorText lists AMBIGUOUS_MATCH candidates capped with a "+N mor
   const text = formatToolErrorText(normalizeToolError(err));
 
   assert.match(text, /^Error \(AMBIGUOUS_MATCH\): find matched 6 elements/);
-  assert.match(text, /Hint: Multiple candidates matched\./);
+  assert.match(text, /Next: Multiple candidates matched\./);
   assert.match(text, /Candidates:\n {2}@e2 \[button\] "Follow"/);
   assert.match(text, /@e6 \[button\] "Follow"\n {2}\+1 more/);
 });
@@ -36,6 +36,22 @@ test('formatToolErrorText omits the candidates block for non-ambiguous errors', 
   const text = formatToolErrorText(normalizeToolError(err));
 
   assert.equal(text.includes('Candidates:'), false);
+  assert.equal(text.includes('Warning:'), false);
+});
+
+// #2560: a failed `replay` carries the run's accumulated warnings at error level;
+// the MCP reader must see them too, not only --json consumers.
+test('formatToolErrorText renders run-level warnings carried in error details', () => {
+  const err = new AppError('REPLAY_DIVERGENCE', 'Replay failed at step 2 (tapOn "Save")', {
+    warnings: ['Optional Maestro assertVisible skipped at line 1: no match'],
+  });
+
+  const text = formatToolErrorText(normalizeToolError(err));
+
+  assert.match(
+    text,
+    /^Error \(REPLAY_DIVERGENCE\)[\s\S]*\nWarning: Optional Maestro assertVisible skipped at line 1: no match/,
+  );
 });
 
 test('formatToolErrorText renders a structured cause', () => {
@@ -73,4 +89,16 @@ test('formatToolErrorText lists device-domain candidates udid-first', () => {
 
   assert.match(text, /Devices:\n {2}SIM-001 {2}iPhone 17 Pro\n {2}SIM-002 {2}iPhone 17/);
   assert.equal(text.includes('[object Object]'), false);
+});
+
+test('formatToolErrorText preserves an unavailable remote log without inventing a local path', () => {
+  const error = new AppError('COMMAND_FAILED', 'press reply was lost', {
+    dispatched: 'no',
+    logPathUnavailable: 'remote record could not be fetched',
+  });
+
+  const text = formatToolErrorText(normalizeToolError(error));
+
+  assert.match(text, /Not dispatched\./);
+  assert.match(text, /Log: unavailable \(remote record could not be fetched\)/);
 });

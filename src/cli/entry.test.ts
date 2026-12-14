@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
-import * as cliHelp from '../cli-schema/cli-help.ts';
+import * as cliHelp from '../commands/schema/cli-help.ts';
 import { listCliCommandNames } from '@agent-device/command-registry/catalog';
-import { cliAliasesForCommand } from '../commands/cli-command-aliases.ts';
+import { cliAliasesForCommand } from '@agent-device/command-registry/cli-command-aliases';
 import { runEntry, type EntryModules } from './entry.ts';
 
 const ALIASES = listCliCommandNames().flatMap((command) =>
@@ -15,7 +15,12 @@ function harness(options: { bundledVersion?: string; cli?: EntryModules['cli'] }
   const stderr: string[] = [];
   const cliArgv: string[][] = [];
   const exits: number[] = [];
+  const mcpServers: Array<{ structured: boolean }> = [];
   const modules: EntryModules = {
+    rootHelp: async () => {
+      loaded.push('rootHelp');
+      return cliHelp.buildUsageText();
+    },
     help: async () => {
       loaded.push('help');
       return cliHelp;
@@ -32,7 +37,11 @@ function harness(options: { bundledVersion?: string; cli?: EntryModules['cli'] }
       }),
     mcp: async () => {
       loaded.push('mcp');
-      return { runAgentDeviceMcpServer: async () => {} };
+      return {
+        runAgentDeviceMcpServer: async (options) => {
+          mcpServers.push(options);
+        },
+      };
     },
     version: async () => {
       loaded.push('version');
@@ -50,7 +59,7 @@ function harness(options: { bundledVersion?: string; cli?: EntryModules['cli'] }
       stdout: (text) => stdout.push(text),
       stderr: (text) => stderr.push(text),
     });
-  return { run, loaded, stdout, stderr, cliArgv, exits };
+  return { run, loaded, stdout, stderr, cliArgv, exits, mcpServers };
 }
 
 test('every registered alias prints its canonical help without loading the CLI', async () => {
@@ -81,17 +90,34 @@ test('--version prints the bundled version, or reads it when running from source
   assert.deepEqual([source.stdout, source.loaded], [['9.9.9-source\n'], ['version']]);
 });
 
-test('no command prints usage and exits 1 after flushing', async () => {
-  const entry = harness();
-  await entry.run([]);
-  assert.equal(entry.stdout.join(''), `${cliHelp.buildUsageText()}\n`);
-  assert.deepEqual(entry.exits, [1]);
+test('root usage loads only the overview and exits 1 only when no command is given', async () => {
+  for (const argv of [[], ['help'], ['--help'], ['-h']]) {
+    const entry = harness();
+    await entry.run(argv);
+    assert.equal(entry.stdout.join(''), `${cliHelp.buildUsageText()}\n`);
+    assert.deepEqual(entry.loaded, ['rootHelp']);
+    assert.deepEqual(entry.exits, argv.length === 0 ? [1] : []);
+  }
 });
 
-test('mcp starts the server unless help is requested', async () => {
+test('mcp and mcp --structured start the server; help prints usage and other arguments reach the CLI', async () => {
   const server = harness();
   await server.run(['mcp']);
-  assert.deepEqual(server.loaded, ['mcp']);
+  await server.run(['mcp', '--structured']);
+  assert.deepEqual(server.loaded, ['mcp', 'mcp']);
+  assert.deepEqual(server.mcpServers, [{ structured: false }, { structured: true }]);
+
+  for (const argv of [
+    ['mcp', '--state-dir', './sd'],
+    ['mcp', '--structured', '--json'],
+    ['mcp', 'extra'],
+    ['--json', 'mcp'],
+  ]) {
+    const stray = harness();
+    await stray.run(argv);
+    assert.deepEqual(stray.loaded, ['cli'], argv.join(' '));
+    assert.deepEqual(stray.cliArgv, [argv]);
+  }
 
   const help = harness();
   await help.run(['mcp', '--help']);

@@ -1,7 +1,8 @@
-import type { BackMode } from '@agent-device/contracts/back-mode';
-import { singlePointerPlanEndpoints } from '@agent-device/contracts/gesture-plan';
+import type { AppStateRuntimeResult } from '@agent-device/contracts/app-state-runtime';
+import { singlePointerPlanEndpoints } from '@agent-device/gestures/gesture-plan';
 import type { GesturePlan } from '@agent-device/contracts/gesture-plan-types';
 import {
+  type CoordinateTapTextInputEvidence,
   type Interactor,
   type PressPointOptions,
   type RunnerCallOptions,
@@ -10,6 +11,8 @@ import {
   type TextEntryRoute,
   type TypeTextBackendResult,
 } from '@agent-device/contracts/interactor-types';
+import { macOsHelperSurface, type MacOsHelperSurface } from '@agent-device/contracts/session';
+import type { EnvMap } from '@agent-device/kernel/source-value';
 import {
   SCROLL_DURATION_MAX_MS,
   normalizeScrollDurationMs,
@@ -17,27 +20,35 @@ import {
 import {
   type ScrollDirection,
   assertScrollGestureInput,
+  normalizeAppleScrollResult,
+  normalizeAppleScrollResultWithResolvedFrame,
+  scrollRunnerFields,
 } from '@agent-device/contracts/scroll-gesture';
 import { assertAppleMultiTouchSupported } from './multitouch-support.ts';
-import { isIosFamily, isMacOs, isTvOsDevice, type DeviceInfo } from '@agent-device/kernel/device';
+import { appleSplitViewRunnerPlan, requireAppleSplitViewPanel } from './foldable/split-view.ts';
+import {
+  isMacOs,
+  isTvOsDevice,
+  runnerSynthesizesTap,
+  type DeviceInfo,
+} from '@agent-device/kernel/device';
+import { isAppleApplicationState } from '@agent-device/kernel/snapshot';
 import { AppError } from '@agent-device/kernel/errors';
 import { runAppleRunnerCommand, runApplePressSeries } from './core/runner-client.ts';
 import {
   buildRunnerSequenceCommand,
   parseRunnerSequenceResult,
   type RunnerCommand,
-} from './runner/index.ts';
+} from '@agent-device/apple-runner';
 import {
   materializeIosScrollOptions,
-  normalizeAppleScrollResult,
-  normalizeAppleScrollResultWithResolvedFrame,
-  scrollRunnerFields,
+  withAppleScrollKeyboardOcclusion,
   type AppleScrollOptions,
 } from './core/scroll.ts';
-import { runMacosDesktopScroll } from './os/macos/desktop-scroll.ts';
+import { macOsDesktop } from './core/macos-desktop.ts';
+import { macOsRunner } from './core/macos-runner.ts';
 import { appleRemotePressCommand } from './os/tvos/remote.ts';
 
-export type AppleBackRunnerCommand = 'backInApp' | 'backSystem';
 type RunAppleRunnerCommand = typeof runAppleRunnerCommand;
 type RunnerOpts = RunnerCallOptions;
 
@@ -48,6 +59,7 @@ type IosRunnerOverrides = Pick<
   | 'tapElementSelector'
   | 'doubleTap'
   | 'longPress'
+  | 'appState'
   | 'focus'
   | 'type'
   | 'fill'
@@ -56,14 +68,10 @@ type IosRunnerOverrides = Pick<
   | 'gestureViewport'
 >;
 
-export function resolveAppleBackRunnerCommand(mode?: BackMode): AppleBackRunnerCommand {
-  if (mode === 'system') return 'backSystem';
-  return 'backInApp';
-}
-
 export function iosRunnerOverrides(
   device: DeviceInfo,
   ctx: RunnerContext,
+  env: Readonly<EnvMap>,
 ): {
   overrides: IosRunnerOverrides;
   runnerOpts: RunnerOpts;
@@ -86,7 +94,7 @@ export function iosRunnerOverrides(
         return await runAppleRunnerCommand(device, iosTapCommand(device, ctx, x, y), runnerOpts);
       },
       pressPoint: async (point, options) =>
-        await runApplePressPoint(device, ctx, runnerOpts, point, options),
+        await runApplePressPoint(device, ctx, runnerOpts, point, options, env),
       tapElementSelector: async (selector) => {
         return await runAppleRunnerCommand(
           device,
@@ -98,7 +106,7 @@ export function iosRunnerOverrides(
             ...(selector.expectedPoint
               ? { x: selector.expectedPoint.x, y: selector.expectedPoint.y }
               : {}),
-            ...(shouldUseSynthesizedIosGesture(device) ? { synthesized: true } : {}),
+            ...(runnerSynthesizesTap(device) ? { synthesized: true } : {}),
             appBundleId: ctx.appBundleId,
           },
           runnerOpts,
@@ -115,6 +123,14 @@ export function iosRunnerOverrides(
         parseRunnerSequenceResult(runnerResult);
         return runnerResult;
       },
+      appState: async () =>
+        readAppStateResult(
+          await runAppleRunnerCommand(
+            device,
+            { command: 'appState', appBundleId: ctx.appBundleId },
+            runnerOpts,
+          ),
+        ),
       longPress: async (x, y, durationMs) => {
         return await runAppleRunnerCommand(
           device,
@@ -169,10 +185,16 @@ export function iosRunnerOverrides(
         );
       },
       performGesture: async (plan) => await performGestureApple(device, ctx, runnerOpts, plan),
-      gestureViewport: async () => {
+      gestureViewport: async (scope) => {
+        if (scope === 'display') await requireAppleSplitViewPanel(device, runnerOpts.signal);
         const result = await runAppleRunnerCommand(
           device,
-          { command: 'gestureViewport', appBundleId: ctx.appBundleId },
+          {
+            command: 'gestureViewport',
+            appBundleId: ctx.appBundleId,
+            ...(scope === 'including-keyboard' ? { includesKeyboard: true } : {}),
+            ...(scope === 'display' ? { displayViewport: true } : {}),
+          },
           runnerOpts,
         );
         return readGestureViewport(result);
@@ -187,9 +209,12 @@ async function runApplePressPoint(
   runnerOpts: RunnerOpts,
   point: { x: number; y: number },
   options: PressPointOptions,
+  env: Readonly<EnvMap>,
 ): Promise<Record<string, unknown>> {
-  if (isMacOs(device) && options.surface && options.surface !== 'app') {
-    return await runMacOsSurfacePress(context, point, options);
+  // The runner owner's routing: an app session reaches here only on the XCTest backend.
+  const helper = isMacOs(device) ? macOsHelperSurface(options.surface, 'xctest') : undefined;
+  if (helper) {
+    return await runMacOsSurfacePress(context, point, options, helper, env);
   }
   if (options.button !== 'primary') {
     return await runAppleAlternateClick(device, context, runnerOpts, point, options.button);
@@ -210,19 +235,30 @@ async function runMacOsSurfacePress(
   context: RunnerContext,
   point: { x: number; y: number },
   options: PressPointOptions,
+  surface: MacOsHelperSurface,
+  env: Readonly<EnvMap>,
 ): Promise<Record<string, unknown>> {
   if (options.button !== 'primary') {
     throw new AppError(
       'UNSUPPORTED_OPERATION',
-      `${options.button} click is not supported on macOS ${options.surface} sessions.`,
+      `${options.button} click is not supported on macOS ${surface} sessions.`,
     );
   }
-  const { runMacOsPressAction } = await import('./os/macos/helper.ts');
-  await runMacOsPressAction(point.x, point.y, {
+  // `count` is independent presses and `doubleTap` raises the click state inside each one,
+  // the same reading every other platform gives the two flags.
+  const posted = await macOsDesktop().press(point.x, point.y, {
     bundleId: context.appBundleId,
-    surface: options.surface,
+    surface,
+    holdMs: options.holdMs,
+    clicks: options.count,
+    doubleClick: options.doubleTap,
+    intervalMs: options.intervalMs,
+    signal: context.signal,
+    env,
   });
-  return {};
+  // A hold shorter than what macOS delivers is raised before it is posted, so the
+  // response carries the hold the helper actually used rather than the request.
+  return posted.holdMs === undefined ? {} : { holdMs: posted.holdMs };
 }
 
 async function runAppleAlternateClick(
@@ -232,6 +268,16 @@ async function runAppleAlternateClick(
   point: { x: number; y: number },
   button: 'secondary' | 'middle',
 ) {
+  if (isMacOs(device)) {
+    // The installed macOS leaf maps the click to the runner's `mouseClick` wire case.
+    return await macOsDesktop().alternateClick(
+      macOsRunner(device),
+      context,
+      runnerOpts,
+      point,
+      button,
+    );
+  }
   return await runAppleRunnerCommand(
     device,
     {
@@ -279,7 +325,7 @@ async function runSingleApplePress(
   }
   return await runAppleRunnerCommand(
     device,
-    iosTapCommand(device, context, point.x, point.y),
+    iosTapCommand(device, context, point.x, point.y, options.coordinateTapTextInputEvidence),
     runnerOpts,
   );
 }
@@ -292,6 +338,12 @@ async function runSingleApplePress(
 function readTypeTextBackendResult(result: Record<string, unknown>): TypeTextBackendResult {
   const route = result.textEntryRoute;
   return isTextEntryRoute(route) ? { textEntryRoute: route } : {};
+}
+
+/** The runner's `appState` payload is untrusted JSON; only a declared state name passes. */
+function readAppStateResult(result: Record<string, unknown>): AppStateRuntimeResult {
+  const state = result.applicationState;
+  return isAppleApplicationState(state) ? { applicationState: state } : {};
 }
 
 function isTextEntryRoute(value: unknown): value is TextEntryRoute {
@@ -325,9 +377,10 @@ export async function performGestureApple(
   device: DeviceInfo,
   ctx: RunnerContext,
   runnerOpts: RunnerOpts,
-  plan: GesturePlan,
+  requestedPlan: GesturePlan,
 ): Promise<Record<string, unknown>> {
-  if (plan.topology === 'two') assertAppleMultiTouchSupported(device, plan.intent);
+  const plan = await appleSplitViewRunnerPlan(device, requestedPlan, runnerOpts.signal);
+  if (plan.topology !== 'single') assertAppleMultiTouchSupported(device, plan.intent);
   if (plan.topology === 'single' && isMacOs(device)) {
     const { start: first, end: last } = singlePointerPlanEndpoints(plan);
     return await runAppleRunnerCommand(
@@ -371,19 +424,18 @@ function iosTapCommand(
   ctx: RunnerContext,
   x: number,
   y: number,
+  coordinateTapTextInputEvidence?: CoordinateTapTextInputEvidence,
 ): RunnerCommand {
   return {
     command: 'tap',
     x,
     y,
-    ...(shouldUseSynthesizedIosGesture(device) ? { synthesized: true } : {}),
+    ...(runnerSynthesizesTap(device) && coordinateTapTextInputEvidence
+      ? { coordinateTapTextInputEvidence }
+      : {}),
+    ...(runnerSynthesizesTap(device) ? { synthesized: true } : {}),
     appBundleId: ctx.appBundleId,
   };
-}
-
-function shouldUseSynthesizedIosGesture(device: DeviceInfo): boolean {
-  // Two-finger HID synthesis is for touch-input iOS only; the tvOS leaf has no touch.
-  return isIosFamily(device) && !isTvOsDevice(device);
 }
 
 async function runAppleScroll(
@@ -416,9 +468,8 @@ async function runAppleScroll(
   assertScrollGestureInput(options ?? {});
 
   if (isMacOs(device)) {
-    return await runMacosDesktopScroll(
-      runRunnerCommand,
-      device,
+    return await macOsDesktop().desktopScroll(
+      macOsRunner(device, runRunnerCommand),
       ctx,
       runnerOpts,
       direction,
@@ -429,16 +480,23 @@ async function runAppleScroll(
   const iosOptions = materializeIosScrollOptions(options);
 
   // Single fused lifecycle command: the runner resolves the interaction frame and runs the drag.
-  const runnerResult = await runRunnerCommand(
-    device,
-    {
-      command: 'scroll',
-      direction,
-      ...scrollRunnerFields(iosOptions),
-      appBundleId: ctx.appBundleId,
-    },
-    runnerOpts,
-  );
+  // The runner is also the only party holding the live keyboard frame, so a surface it refuses to
+  // swipe under the keys arrives here as its typed runner code and leaves as a typed reason (#2500).
+  let runnerResult: Record<string, unknown>;
+  try {
+    runnerResult = await runRunnerCommand(
+      device,
+      {
+        command: 'scroll',
+        direction,
+        ...scrollRunnerFields(iosOptions),
+        appBundleId: ctx.appBundleId,
+      },
+      runnerOpts,
+    );
+  } catch (error) {
+    throw withAppleScrollKeyboardOcclusion(error);
+  }
 
   return normalizeAppleScrollResultWithResolvedFrame(runnerResult, direction, iosOptions);
 }

@@ -1,22 +1,34 @@
-import { formatScreenshotDiffText, formatSnapshotDiffText } from '../../commands/output/diff.ts';
-import type { ScreenshotDiffResult } from '../../screenshot-diff/screenshot-diff.ts';
+import { localCommandPolicy } from '@agent-device/contracts/command-policy';
+import {
+  appendWarningLinesText,
+  formatScreenshotDiffText,
+  formatSnapshotDiffText,
+} from '@agent-device/command-output';
+import type { ScreenshotDiffResult } from '@agent-device/capture-kit/screenshot-diff';
 import { AppError } from '@agent-device/kernel/errors';
 import { isNonDefaultResponseLevel } from '@agent-device/kernel/contracts';
-import { resolveUserPath } from '@agent-device/host-kit/file';
-import type { AgentDeviceBackend } from '../../backend.ts';
-import type { AgentDeviceClient, CaptureScreenshotResult } from '../../agent-device-client.ts';
+import { resolveUserPath } from '@agent-device/host-kit/path-resolution';
+import type { AgentDeviceBackend } from '@agent-device/contracts/backend';
+import type { AgentDeviceClient } from '@agent-device/command-surface';
+import type { CaptureScreenshotResult } from '@agent-device/contracts/client';
 import { runCliCommand } from '../../commands/cli-runner.ts';
-import { pickScreenshotResultData } from '../../client/screenshot-result.ts';
+import { pickScreenshotResultData } from '@agent-device/client';
 import type { CliFlags } from '@agent-device/contracts/command';
 import { writeCommandOutput } from './shared.ts';
 import type { ClientCommandHandler } from './router-types.ts';
 
-export const screenshotCommand: ClientCommandHandler = async ({ positionals, flags, client }) => {
+export const screenshotCommand: ClientCommandHandler = async ({
+  positionals,
+  flags,
+  client,
+  host,
+}) => {
   const result = (await runCliCommand({
     client,
     command: 'screenshot',
     positionals,
     flags,
+    env: host.env,
   })) as CaptureScreenshotResult;
   // A non-default responseLevel returns a leveled (digest) payload — overlayCount,
   // artifacts, leveled overlayRefs. Rebuilding the default { path, overlayRefs }
@@ -25,21 +37,38 @@ export const screenshotCommand: ClientCommandHandler = async ({ positionals, fla
     await writeCommandOutput(flags, result, () => JSON.stringify(result, null, 2));
     return true;
   }
-  const data = pickScreenshotResultData(result);
+  // The disclosure fields (ADR 0016, #4564) sit beside the capture fields on the result, and
+  // `pickScreenshotResultData` narrows the capture payload for its own callers, so `--json` adds them.
+  const data = {
+    ...pickScreenshotResultData(result),
+    ...(result.scriptDeliveryFailure
+      ? { scriptDeliveryFailure: result.scriptDeliveryFailure }
+      : {}),
+  };
   await writeCommandOutput(flags, data, () => {
     const summary = result.overlayRefs
       ? `Annotated ${result.overlayRefs.length} refs onto ${result.path}`
       : formatScreenshotSummary(result);
-    const warnings = result.warnings ?? [];
-    return warnings.length > 0 ? [summary, ...warnings].join('\n') : summary;
+    return appendWarningLinesText(summary, { warnings: result.warnings ?? [] });
   });
   return true;
 };
 
-export const diffCommand: ClientCommandHandler = async ({ positionals, flags, client }) => {
+export const diffCommand: ClientCommandHandler = async ({ positionals, flags, client, host }) => {
   if (positionals[0] === 'snapshot') {
-    const result = await runCliCommand({ client, command: 'diff', positionals, flags });
-    await writeCommandOutput(flags, result, () => formatSnapshotDiffText(result));
+    const result = await runCliCommand({
+      client,
+      command: 'diff',
+      positionals,
+      flags,
+      env: host.env,
+    });
+    await writeCommandOutput(
+      flags,
+      result,
+      () => formatSnapshotDiffText(result, host.env, process.stdout),
+      { terminalSafe: true },
+    );
     return true;
   }
 
@@ -50,8 +79,9 @@ export const diffCommand: ClientCommandHandler = async ({ positionals, flags, cl
     throw new AppError('INVALID_ARGS', 'diff screenshot requires --baseline <path>');
   }
 
-  const baselinePath = resolveUserPath(baselineRaw);
-  const outputPath = typeof flags.out === 'string' ? resolveUserPath(flags.out) : undefined;
+  const baselinePath = resolveUserPath(baselineRaw, { cwd: host.cwd });
+  const outputPath =
+    typeof flags.out === 'string' ? resolveUserPath(flags.out, { cwd: host.cwd }) : undefined;
   const currentRaw = positionals[1];
   if (positionals.length > 2) {
     throw new AppError(
@@ -60,13 +90,14 @@ export const diffCommand: ClientCommandHandler = async ({ positionals, flags, cl
     );
   }
 
-  // Lazy: createAgentDevice pulls the whole client-side command runtime
-  // (including screenshot pixel diffing), which only `diff screenshot` needs.
-  const [{ createAgentDevice, localCommandPolicy }, { createLocalArtifactAdapter }] =
-    await Promise.all([import('../../runtime.ts'), import('../../io.ts')]);
-  const runtime = createAgentDevice({
+  // Load the capture, selector and interaction entry for `diff screenshot`.
+  const [{ createCommandSurfaceAgentDevice }, { createLocalArtifactAdapter }] = await Promise.all([
+    import('@agent-device/command-runtime'),
+    import('@agent-device/host-kit/local-artifact-adapter'),
+  ]);
+  const runtime = createCommandSurfaceAgentDevice({
     backend: createClientScreenshotBackend(client, flags),
-    artifacts: createLocalArtifactAdapter(),
+    artifacts: createLocalArtifactAdapter({ cwd: host.cwd }),
     sessions: {
       get: (name) => ({ name }),
       set: () => {},
@@ -77,16 +108,22 @@ export const diffCommand: ClientCommandHandler = async ({ positionals, flags, cl
   const result = await runtime.capture.diffScreenshot({
     session: flags.session,
     baseline: { kind: 'path', path: baselinePath },
-    current: currentRaw ? { kind: 'path', path: resolveUserPath(currentRaw) } : { kind: 'live' },
+    current: currentRaw
+      ? { kind: 'path', path: resolveUserPath(currentRaw, { cwd: host.cwd }) }
+      : { kind: 'live' },
     ...(outputPath ? { out: { kind: 'path', path: outputPath } } : {}),
     threshold: parseCliThreshold(flags.threshold),
     overlayRefs: flags.overlayRefs,
     normalizeStatusBar: flags.screenshotNormalizeStatusBar,
+    screenMask: flags.screenshotScreenMask,
     surface: flags.surface,
   });
 
-  await writeCommandOutput(flags, result, () =>
-    formatScreenshotDiffText(result as ScreenshotDiffResult),
+  await writeCommandOutput(
+    flags,
+    result,
+    () => formatScreenshotDiffText(result as ScreenshotDiffResult, host, process.stdout),
+    { terminalSafe: true },
   );
   return true;
 };
@@ -105,6 +142,7 @@ function createClientScreenshotBackend(
         pixelDensity: options?.pixelDensity,
         fullscreen: options?.fullscreen,
         normalizeStatusBar: options?.normalizeStatusBar,
+        screenMask: options?.screenMask,
         stabilize: options?.stabilize,
         surface: options?.surface,
       });

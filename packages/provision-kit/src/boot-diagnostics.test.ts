@@ -1,6 +1,10 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import { bootFailureHint, classifyBootFailure } from './boot-diagnostics.ts';
+import {
+  bootFailureHint,
+  classifyBootFailure,
+  type BootFailureReason,
+} from './boot-diagnostics.ts';
 import { isInfrastructureBootFailureReason } from '@agent-device/contracts/boot-failure';
 import { AppError } from '@agent-device/kernel/errors';
 
@@ -10,22 +14,6 @@ test('classifyBootFailure maps timeout errors', () => {
     context: { platform: 'ios', phase: 'boot' },
   });
   assert.equal(reason, 'IOS_BOOT_TIMEOUT');
-});
-
-test('classifyBootFailure maps adb offline errors', () => {
-  const reason = classifyBootFailure({
-    stderr: 'error: device offline',
-    context: { platform: 'android', phase: 'transport' },
-  });
-  assert.equal(reason, 'ADB_TRANSPORT_UNAVAILABLE');
-});
-
-test('classifyBootFailure maps tool missing from AppError code (android)', () => {
-  const reason = classifyBootFailure({
-    error: new AppError('TOOL_MISSING', 'adb not found in PATH'),
-    context: { platform: 'android', phase: 'transport' },
-  });
-  assert.equal(reason, 'ADB_TRANSPORT_UNAVAILABLE');
 });
 
 test('classifyBootFailure maps tool missing from AppError code (ios)', () => {
@@ -38,17 +26,31 @@ test('classifyBootFailure maps tool missing from AppError code (ios)', () => {
 
 test('classifyBootFailure reads stderr from AppError details', () => {
   const reason = classifyBootFailure({
-    error: new AppError('COMMAND_FAILED', 'adb failed', {
-      stderr: 'error: device unauthorized',
+    error: new AppError('COMMAND_FAILED', 'simctl failed', {
+      stderr: 'bootstatus timed out',
     }),
-    context: { platform: 'android', phase: 'transport' },
+    context: { platform: 'ios', phase: 'boot' },
   });
-  assert.equal(reason, 'ADB_TRANSPORT_UNAVAILABLE');
+  assert.equal(reason, 'IOS_BOOT_TIMEOUT');
 });
 
 test('bootFailureHint returns actionable guidance', () => {
   const hint = bootFailureHint('IOS_RUNNER_CONNECT_TIMEOUT');
   assert.equal(hint.includes('xcodebuild logs'), true);
+});
+
+const HINT_CASES = [
+  ['IOS_BOOT_TIMEOUT', /simctl bootstatus/],
+  ['ANDROID_BOOT_TIMEOUT', /sys\.boot_completed/],
+  ['ADB_TRANSPORT_UNAVAILABLE', /adb devices -l/],
+  ['CI_RESOURCE_STARVATION_SUSPECTED', /resource constrained/],
+  ['IOS_TOOL_MISSING', /xcode-select --install/],
+  ['BOOT_COMMAND_FAILED', /failing boot phase/],
+  ['UNKNOWN', /Retry once/],
+] satisfies ReadonlyArray<readonly [BootFailureReason, RegExp]>;
+
+test.each(HINT_CASES)('bootFailureHint gives %s its own remediation text', (reason, expected) => {
+  assert.match(bootFailureHint(reason), expected);
 });
 
 test('connect phase does not classify non-timeout errors as connect timeout', () => {
@@ -85,6 +87,27 @@ test('classifies a runner install blocked by provisioning, not as a connect time
 test('a provisioning failure is not treated as retryable infrastructure', () => {
   // Retrying cannot register a device with a signing team.
   assert.equal(isInfrastructureBootFailureReason('IOS_RUNNER_DEVICE_NOT_PROVISIONED'), false);
+});
+
+test('the infrastructure subset is exactly the boot reasons a host or transport change clears', () => {
+  // Typed as BootFailureReason, so a spelling no boot table row declares does not compile.
+  const infrastructure: readonly BootFailureReason[] = [
+    'IOS_BOOT_TIMEOUT',
+    'IOS_RUNNER_CONNECT_TIMEOUT',
+    'IOS_RUNNER_OWNED_BY_OTHER_DAEMON',
+    'IOS_TOOL_MISSING',
+    'ANDROID_BOOT_TIMEOUT',
+    'ADB_TRANSPORT_UNAVAILABLE',
+    'CI_RESOURCE_STARVATION_SUSPECTED',
+  ];
+  const other: readonly BootFailureReason[] = [
+    'IOS_RUNNER_DEVICE_NOT_PROVISIONED',
+    'BOOT_COMMAND_FAILED',
+    'UNKNOWN',
+  ];
+  for (const reason of infrastructure)
+    assert.equal(isInfrastructureBootFailureReason(reason), true);
+  for (const reason of other) assert.equal(isInfrastructureBootFailureReason(reason), false);
 });
 
 test('a live foreign runner owner is typed infrastructure', () => {

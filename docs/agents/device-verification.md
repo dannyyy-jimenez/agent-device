@@ -1,63 +1,61 @@
-# Manual Device Verification
+# Verify on a device
 
-Read this for Apple runner changes or manual `agent-device` runs on simulators, emulators, or
-physical devices. Live verification steps apply when exercising a device-facing path.
+Use this for Apple runner changes or manual device runs. For foldables, also read [foldable verification](device-foldable.md).
 
-## Build freshness
+## Prepare
 
-- After changing runtime code reached through `bin/agent-device.mjs` or the daemon: `pnpm build`,
-  then `pnpm clean:daemon` — the daemon does not self-reload.
-- Before any Android verification from source: `pnpm build`, `pnpm build:android`, `pnpm clean:daemon`.
-  `build:android` refreshes and verifies both bundled Android helper artifacts for the current
-  package version.
-- `shutdown` hands off a healthy simulator runner; a new daemon may adopt the old binary. After
-  Swift runner changes, run `pnpm build:xcuitest` before verification. Use the session cleanup
-  procedure below if ownership is stuck.
+1. Run `pnpm build`, then verify only with its `node bin/agent-device.mjs`.
+   Use a host binding, such as T3 Code `device_open`, only to view the device.
+2. For Android source verification, run `pnpm build:android`.
+3. For Swift runner changes, run `pnpm build:xcuitest`.
+   A graceful shutdown can hand off an active runner. A new daemon can adopt the old binary.
+4. After the builds, run `pnpm clean:daemon`. The daemon does not reload code.
+5. To examine the worktree-scoped state, run `pnpm daemon:state-dir`.
+6. For `Agent Device Tester`, follow the build, Metro, and app checks in `examples/test-app/README.md`. Installation alone is insufficient.
+7. For Android apps that use Metro, run `adb reverse tcp:<port> tcp:<port>` before you open the app or URL.
 
-## Prove the path under test was actually active
+## Prove the path
 
-- Android: capture `snapshot -i --json` and require `androidSnapshot.backend` to be `android-helper`
-  with `helperVersion` equal to `package.json`'s version. A stock UIAutomator fallback is not valid
-  verification unless the fallback itself is the behavior under test.
-- For repo-owned `Agent Device Tester` work, `examples/test-app/README.md` is the source of truth for
-  simulator, physical-device, Metro/dev-client, and app-surface steps. An already-installed
-  `com.callstack.agentdevicelab` is not sufficient — the README's Metro/dev-build and `snapshot -i`
-  checks must prove the expected app surface is running.
-- For Android RN/Expo/dev-client apps that use local Metro, configure
-  `adb reverse tcp:<port> tcp:<port>` for the app's Metro port before opening the app or URL.
+Run the changed route. Record the commands, device, source SHA, and observed results.
+For Android, `snapshot -i --json` must show `androidSnapshot.backend: android-helper`.
+Its `helperVersion` must match `package.json`. A UIAutomator fallback proves only that fallback.
 
-## Worktree ownership and runner diagnostics
+For Apple connection failures, start at `packages/apple-runner/src/runner-startup-transport.ts`.
+Retry policy belongs in `runner-error-classification.ts`. Command typing belongs in `runner-contract.ts`.
+Keep the transport below session and client behavior. Keep xctestrun preparation outside request execution.
+After signing, run `node -e 0` before you measure Gatekeeper-sensitive startup.
+Before you measure on a physical iOS device, set Auto-Lock to Never.
+A failed command can look like a fast success. Before you record its time, check its exit status and output.
 
-- Source-checkout daemon state is worktree-scoped, but devices are not. Use `pnpm daemon:state-dir`
-  to inspect it and different devices for concurrent worktrees.
-- The first Node process after a newly signed Apple runner launches may block during Gatekeeper
-  verification. Warm it with a throwaway `node -e 0` before measuring.
-- `DEVICE_IN_USE` has two flavors. "already in use by session X" is this daemon — follow its
-  `close --session` hint. "owned by session X in workspace Y" is another worktree's device
-  claim — non-retriable; run the error's `device status`/`device release --stale` recovery,
-  never PID hunting.
+## Ownership and cleanup
 
-The OS-neutral Apple runner lives under `packages/platform-apple/src/runner/`. For connection errors,
-retry policy, or command typing, start at `runner-contract.ts`; transport stays below session/client
-behavior, and xctestrun build/cache logic stays outside request execution.
+Use one session per purpose. Isolate daemon state with `mktemp -d` and `--state-dir`.
+After success or failure, close using the original session, platform, UDID, and state directory.
+Use plain `close` for a local device your `open` booted.
+If policy denies `device-shutdown`, read the warning.
+Keep prebooted devices running unless the user requests shutdown.
+On a dedicated stopped AVD, cancel one cold `open` during boot and fail another after boot (#4764). For each, verify emulator exit and `details.failedOpenEmulatorCleanup`.
 
-## Session hygiene
+For `DEVICE_IN_USE` or stuck cleanup, follow [claim release](../../website/docs/docs/sessions.md#release-a-device-another-session-or-workspace-holds).
+Do not search for PIDs. Do not steal the claim.
+To stop a daemon and its retained runners, run `agent-device daemon stop --state-dir <dir> --clean`.
+Report incomplete cleanup. If blocked, include the session, state directory, and status output.
+The physical runner handoff checklist is in `docs/evidence/ios-physical-runner-handoff-2026-09-19.md`.
 
-- Close manually opened sessions, including failed verification attempts, using their original
-  `--session`, `--platform`, `--udid`, and `--state-dir` values.
-- Use a purpose-specific session name for experiments, and an isolated `--state-dir` under
-  `/private/tmp` when you need cleanup isolation beyond the current worktree's default daemon.
-- If `close` is blocked or ownership looks stuck, inspect it with
-  `agent-device device status --stale` (daemonless), stop the owning daemon with
-  `agent-device daemon stop --state-dir <dir>` (add `--clean` to remove retained runners), and
-  release provably dead owners with `agent-device device release --stale`. Do not hunt PIDs with
-  `ps`/`kill`.
-- If cleanup cannot be completed, report the remaining session name, state dir, and the
-  `device status --stale` output as a blocker.
+## Platform policy
 
-## Sandboxed environments
+For Apple runner changes, run `pnpm check:xctest-selection` and build the affected target.
+Swift `#if` guards own the XCTest classification. Do not keep a second list of test names.
+Use macOS host lanes for pure decisions. Use simulator lanes for iOS and XCTest semantics.
+If system policy rejects an unsigned host bundle, rebuild with `CODE_SIGN_IDENTITY="Apple Development"`
+or an identity from `security find-identity -v -p codesigning`.
+The first run needs XCUITest automation permission.
 
-The daemon binds localhost. If the sandbox rejects the listener with `listen EPERM`, rerun with
-host access when permitted. Generic `Failed to start daemon` or cleanup errors alone do not prove a
-sandbox cause; inspect the underlying failure. Run other checks in the sandbox unless their tools
-require host access.
+When you change Apple targets, synchronize the kernel model, runtime-fact admission, dispatch,
+discovery, and xctestrun preparation. Simulator-set scoping must not hide the host macOS target.
+Before a macOS device check, install `@agent-device/macos`.
+HarmonyOS has no provisioned CI device or HDC. Mocked tests do not replace local hardware evidence.
+Before you run a live smoke harness, read its entry file under `test/integration/` for environment requirements.
+
+If a sandbox rejects localhost with `listen EPERM`, use host access, if permitted.
+A generic startup or cleanup failure does not prove a sandbox cause.

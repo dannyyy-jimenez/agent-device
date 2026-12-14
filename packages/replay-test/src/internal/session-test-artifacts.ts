@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { trimEdgeDashes } from '@agent-device/kernel/collections';
-import type { ReplayTestAttemptOutcome } from '@agent-device/replay-test';
+import type { ReplayTestAttemptOutcome } from '@agent-device/contracts/replay-test-execution';
 
 /**
- * `test`'s default artifacts root when `--artifacts-dir` is not given. `src/remote/daemon-artifacts.ts`
+ * `test`'s default artifacts root when `--artifacts-dir` is not given. `packages/remote/src/daemon-artifacts.ts`
  * keeps its own copy of this literal (to redirect a remote request without resolving anything
  * against the daemon's `cwd`, #2246): pulling it from `@agent-device/contracts` instead grew this
  * package's eager import closure by 3 modules for one string, past its pinned budget
@@ -44,9 +44,10 @@ export function buildReplayTestArtifactSlug(filePath: string, cwd?: string): str
 export function prepareReplayTestAttemptArtifacts(
   filePath: string,
   attemptArtifactsDir: string,
+  sourceText: string,
 ): void {
   fs.mkdirSync(attemptArtifactsDir, { recursive: true });
-  copyReplaySourceFile(filePath, attemptArtifactsDir);
+  copyReplaySourceFile(filePath, attemptArtifactsDir, sourceText);
 }
 
 export function materializeReplayTestAttemptArtifacts(params: {
@@ -59,11 +60,16 @@ export function materializeReplayTestAttemptArtifacts(params: {
 }): void {
   const { outcome, filePath, sessionName, attempts, maxAttempts, attemptArtifactsDir } = params;
   const passed = outcome.status === 'passed';
-  const sourcePaths = [...new Set(outcome.artifactPaths)];
+  const sourcePaths = new Set(outcome.artifactPaths);
   if (outcome.status === 'failed' && typeof outcome.error.logPath === 'string') {
-    sourcePaths.push(outcome.error.logPath);
+    sourcePaths.add(outcome.error.logPath);
   }
-  const copiedArtifacts = copyReplayTestArtifacts(sourcePaths, attemptArtifactsDir);
+  const resultPath = path.join(attemptArtifactsDir, 'result.txt');
+  const failurePath = path.join(attemptArtifactsDir, 'failure.txt');
+  const copiedArtifacts = copyReplayTestArtifacts([...sourcePaths], attemptArtifactsDir, [
+    resultPath,
+    failurePath,
+  ]);
 
   const lines = [
     `file: ${filePath}`,
@@ -90,32 +96,48 @@ export function materializeReplayTestAttemptArtifacts(params: {
     );
   }
 
-  const resultPath = path.join(attemptArtifactsDir, 'result.txt');
   const output = `${lines.join('\n')}\n`;
   fs.writeFileSync(resultPath, output);
   if (!passed) {
-    fs.writeFileSync(path.join(attemptArtifactsDir, 'failure.txt'), output);
+    fs.writeFileSync(failurePath, output);
   }
 }
 
-function copyReplayTestArtifacts(paths: string[], attemptArtifactsDir: string): string[] {
+function copyReplayTestArtifacts(
+  paths: string[],
+  attemptArtifactsDir: string,
+  manifestPaths: string[],
+): string[] {
   const copiedPaths: string[] = [];
-  const usedNames = new Map<string, number>();
+  const reservedNames = new Set(manifestPaths.map((entry) => path.basename(entry).toLowerCase()));
   for (const sourcePath of paths) {
     if (!isExistingFile(sourcePath)) continue;
-    const fileName = buildUniqueArtifactFileName(path.basename(sourcePath), usedNames);
-    const destinationPath = path.join(attemptArtifactsDir, fileName);
-    if (path.resolve(sourcePath) !== path.resolve(destinationPath)) {
-      fs.copyFileSync(sourcePath, destinationPath);
+    const sourceName = path.basename(sourcePath);
+    if (
+      path.resolve(sourcePath) === path.resolve(attemptArtifactsDir, sourceName) &&
+      !reservedNames.has(sourceName.toLowerCase())
+    ) {
+      copiedPaths.push(sourcePath);
+      continue;
     }
+    const fileName = buildUniqueArtifactFileName(sourceName, attemptArtifactsDir, reservedNames);
+    const destinationPath = path.join(attemptArtifactsDir, fileName);
+    fs.copyFileSync(sourcePath, destinationPath);
     copiedPaths.push(destinationPath);
   }
   return copiedPaths;
 }
 
-function copyReplaySourceFile(filePath: string, attemptArtifactsDir: string): void {
+function copyReplaySourceFile(
+  filePath: string,
+  attemptArtifactsDir: string,
+  sourceText: string,
+): void {
   const genericReplayPath = path.join(attemptArtifactsDir, 'replay.ad');
-  fs.copyFileSync(filePath, genericReplayPath);
+  // The daemon writes the shipped text and never reads the entry path, because a remote daemon
+  // does not share the caller's disk and a daemon-side read would copy a daemon-host file into
+  // downloadable artifacts.
+  fs.writeFileSync(genericReplayPath, sourceText);
 
   // Sources that are not native `.ad` keep their original filename alongside `replay.ad`, so
   // CI artifacts point back at the flow the author wrote. This is artifact naming, not format
@@ -124,18 +146,26 @@ function copyReplaySourceFile(filePath: string, attemptArtifactsDir: string): vo
   // Keep replay.ad for existing artifact consumers, and preserve the original
   // Maestro filename so CI artifacts point back to the source flow.
   const originalReplayPath = path.join(attemptArtifactsDir, path.basename(filePath));
-  if (path.resolve(originalReplayPath) !== path.resolve(genericReplayPath)) {
-    fs.copyFileSync(filePath, originalReplayPath);
-  }
+  if (path.resolve(originalReplayPath) === path.resolve(genericReplayPath)) return;
+  fs.writeFileSync(originalReplayPath, sourceText);
 }
 
-function buildUniqueArtifactFileName(fileName: string, usedNames: Map<string, number>): string {
+function buildUniqueArtifactFileName(
+  fileName: string,
+  attemptArtifactsDir: string,
+  reservedNames: ReadonlySet<string>,
+): string {
   const extension = path.extname(fileName);
   const stem = extension ? fileName.slice(0, -extension.length) : fileName;
-  const current = usedNames.get(fileName) ?? 0;
-  usedNames.set(fileName, current + 1);
-  if (current === 0) return fileName;
-  return `${stem}-${current + 1}${extension}`;
+  let candidate = fileName;
+  let suffix = 2;
+  while (
+    reservedNames.has(candidate.toLowerCase()) ||
+    fs.existsSync(path.join(attemptArtifactsDir, candidate))
+  ) {
+    candidate = `${stem}-${suffix++}${extension}`;
+  }
+  return candidate;
 }
 
 function isExistingFile(filePath: string): boolean {

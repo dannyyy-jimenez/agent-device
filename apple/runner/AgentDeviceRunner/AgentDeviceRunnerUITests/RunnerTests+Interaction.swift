@@ -5,30 +5,59 @@ import AgentDeviceSnapshotPresentation
 import CoreGraphics
 #endif
 
+/// A runner operation refused before dispatch. The kind preserves which pre-dispatch path refused.
+struct RunnerUnsupportedOperationRefusal: Error {
+  enum Kind: Equatable {
+    case coordinate
+    case gestureNotSent
+    case simulatorKeyboardUnavailable
+  }
+
+  let kind: Kind
+  let message: String
+  let hint: String?
+}
+
+/// A synthesized gesture that failed after its events reached XCTest, so it may have run and nothing
+/// may repeat it. `executeOnMainPrepared` answers it as `SYNTHESIZED_GESTURE_OUTCOME_UNKNOWN`.
+struct RunnerGestureOutcomeUnknown: Error {
+  let message: String
+  let hint: String?
+}
+
 private struct RunnerUnsupportedOperationError: LocalizedError {
   let message: String
 
   var errorDescription: String? { message }
 }
 
-private enum RunnerInterfaceOrientation {
-#if AGENT_DEVICE_RUNNER_UNIT_TESTS
-  static let unknown = 0
-#endif
-  static let portrait = 1
-  static let portraitUpsideDown = 2
-  static let landscapeRight = 3
-  static let landscapeLeft = 4
-}
-
 extension RunnerTests {
+  /// How a planned gesture reaches the device, with the one-pointer motion schedule that route runs.
   enum PlannedGestureExecution: Equatable {
     case fastSwipe
-    case sampled
+    /// `schedule` is the plan's profile for one pointer, and nil for several contacts.
+    case sampled(schedule: String?)
+#if os(iOS) && targetEnvironment(simulator)
+    /// One HID touch marked as a screen-edge swipe, which only a simulator can dispatch.
+    case screenEdgeTouch
+#endif
+
+    /// The schedule the response reports as `executionProfile`; ADR 0013 names each one.
+    var schedule: String? {
+      switch self {
+      case .fastSwipe:
+        return "endpoint-hold"
+      case .sampled(let schedule):
+        return schedule
+#if os(iOS) && targetEnvironment(simulator)
+      case .screenEdgeTouch:
+        return "edge-ease-in"
+#endif
+      }
+    }
   }
 
   enum SynthesizedDragProfile: Equatable {
-    case continuous
     case controlledScroll
     case fastSwipe
   }
@@ -66,9 +95,6 @@ extension RunnerTests {
     let points: DragPoints
     let context: SynthesizedCoordinateContext
 
-    var referenceFrame: CGRect {
-      context.referenceFrame
-    }
   }
 
   struct SelectorElementMatch {
@@ -77,46 +103,134 @@ extension RunnerTests {
     let usedNonHittableFallback: Bool
   }
 
-  func performBackGesture(app: XCUIApplication) {
-    if pressTvRemote(.menu) {
-      return
+#if os(iOS)
+  /// Whether a touch reached the device. `.notSent` refused before any touch-down; `.interrupted`
+  /// began a contact that did not complete.
+  enum TouchDispatch {
+    case sent
+    case notSent(message: String, hint: String?)
+    case interrupted(message: String, hint: String?)
+
+    /// A synthesized gesture's result: no failure is `.sent`; a failure before the record was handed
+    /// to XCTest touched nothing; one after it may have run.
+    init(synthesisFailure failure: String?, dispatched: Bool) {
+      guard let failure else {
+        self = .sent
+        return
+      }
+      self = dispatched ? .interrupted(message: failure, hint: nil) : .notSent(message: failure, hint: nil)
     }
-    performCoordinateBackGesture(app: app)
+
   }
 
-  private func performCoordinateBackGesture(app: XCUIApplication) {
-#if !os(tvOS)
-    let target = app.windows.firstMatch.exists ? app.windows.firstMatch : app
-    let start = target.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.5))
-    let end = target.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
-    start.press(forDuration: 0.05, thenDragTo: end)
-#endif
+  /// A gesture resolved up to its touch, so the time between the sample taken just before it and its
+  /// contact holds only the contact. `.notSent` refused before anything was sent.
+  enum PreparedTouch {
+    case ready(@MainActor () throws -> TouchDispatch)
+    case notSent(message: String, hint: String?)
+
+    /// A refusal raised before any touch: an unsupported surface, or a synthesis refusal before
+    /// hand-off. Either way nothing was sent. The switch is exhaustive, so a new refusal case must be
+    /// handled here at compile time instead of trapping at run time.
+    init(notSent refusal: RunnerInteractionOutcome) {
+      switch refusal {
+      case .performed:
+        preconditionFailure("a performed gesture is not a refusal before dispatch")
+      case .unsupported(let message, let hint), .notDispatched(let message, let hint):
+        self = .notSent(message: message, hint: hint)
+      }
+    }
   }
 
-  func performSystemBackAction(app: XCUIApplication) -> Bool {
-#if os(macOS)
-    return false
+  /// The left-edge back swipe across the context's screen route, resolved up to its contact. A
+  /// simulator sends it as one edge-masked touch at `backSwipeEndpoints`; a device has no such touch
+  /// and takes `prepareDeviceBackFling`.
+  @MainActor
+  func prepareBackGesture(app: XCUIApplication, context: SynthesizedCoordinateContext) throws -> PreparedTouch {
+#if targetEnvironment(simulator)
+    return try prepareScreenEdgeBackSwipe(app: app, surface: context.geometry.windowOnScreen.rect)
 #else
-    if pressTvRemote(.menu) {
-      return true
-    }
-    performBackGesture(app: app)
-    return true
+    return try prepareDeviceBackFling(app: app, context: context)
 #endif
   }
 
-  func performAppSwitcherGesture(app: XCUIApplication) {
+  /// A one-pointer fling from `start` to `end` across `surface`, shaped as the host planner shapes
+  /// one; `contactOrigin` asks for a screen-edge touch.
+  static func backFlingPlan(
+    from start: CGPoint,
+    to end: CGPoint,
+    durationMs: Double,
+    across surface: CGRect,
+    contactOrigin: String?
+  ) -> RunnerGesturePlan {
+    RunnerGesturePlan(
+      topology: "single",
+      intent: "fling",
+      executionProfile: "endpoint-hold",
+      contactOrigin: contactOrigin,
+      durationMs: durationMs,
+      viewport: RunnerGestureViewport(
+        x: Double(surface.minX), y: Double(surface.minY),
+        width: Double(surface.width), height: Double(surface.height)
+      ),
+      pointers: [
+        RunnerGesturePointer(pointerId: 0, samples: [
+          RunnerGestureSample(offsetMs: 0, point: RunnerGesturePoint(x: Double(start.x), y: Double(start.y))),
+          RunnerGestureSample(offsetMs: durationMs, point: RunnerGesturePoint(x: Double(end.x), y: Double(end.y))),
+        ]),
+      ]
+    )
+  }
+
+  /// The back gesture a device takes: a hold-free 200 ms fling from 2 pt inside the leading edge to
+  /// 0.9 of the width at mid-height, synthesized on the context's screen route, so it is safe on a
+  /// tree XCTest cannot serialize (#4221). On an iPhone 17 Pro it popped Settings > General and a header-less React Native
+  /// screen 5 times in 5 each, where XCTest's press-and-drag, which holds at the edge for at least
+  /// 0.1 s and then moves at 500 px/s, missed 2 in 10. The plan and every tree and window read it
+  /// needs are resolved here, so the returned dispatch runs only the fling.
+  static let deviceBackFlingDurationMs = 200.0
+
+  @MainActor
+  func prepareDeviceBackFling(app: XCUIApplication, context: SynthesizedCoordinateContext) throws -> PreparedTouch {
+    let surface = context.geometry.windowOnScreen.rect
+    let plan = Self.backFlingPlan(
+      from: CGPoint(x: surface.minX + 2, y: surface.midY),
+      to: CGPoint(x: surface.minX + surface.width * 0.9, y: surface.midY),
+      durationMs: Self.deviceBackFlingDurationMs,
+      across: surface,
+      contactOrigin: nil
+    )
+    let planned: NativePlannedGesture
+    switch try nativePlannedGesture(app: app, plan: plan, gesture: "back drag") {
+    case .resolved(let resolved): planned = resolved
+    case .refused(let outcome): return PreparedTouch(notSent: outcome)
+    }
+    return .ready {
+      var dispatched: ObjCBool = false
+      let failure = RunnerSynthesizedGesture.synthesizeGesture(
+        withApplication: app,
+        resolvedWindow: planned.context.dispatchWindow,
+        interfaceOrientation: planned.orientation,
+        pointerSamples: planned.pointerSamples,
+        dispatched: &dispatched
+      )
+      return TouchDispatch(synthesisFailure: failure, dispatched: dispatched.boolValue)
+    }
+  }
+#endif
+
+  func performAppSwitcherGesture(app: XCUIApplication) throws {
     if pressTvRemote(.home) {
       sleepFor(resolveTvRemoteDoublePressDelay())
       _ = pressTvRemote(.home)
       return
     }
-    performCoordinateAppSwitcherGesture(app: app)
+    try performCoordinateAppSwitcherGesture(app: app)
   }
 
-  private func performCoordinateAppSwitcherGesture(app: XCUIApplication) {
+  private func performCoordinateAppSwitcherGesture(app: XCUIApplication) throws {
 #if !os(tvOS)
-    let target = app.windows.firstMatch.exists ? app.windows.firstMatch : app
+    let target = try normalizedOffsetAnchor(app: app)
     let start = target.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.99))
     let end = target.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
     start.press(forDuration: 0.6, thenDragTo: end)
@@ -134,10 +248,89 @@ extension RunnerTests {
 #endif
   }
 
-  func findElement(app: XCUIApplication, text: String) -> XCUIElement? {
-    let predicate = NSPredicate(format: "label CONTAINS[c] %@ OR identifier CONTAINS[c] %@ OR value CONTAINS[c] %@", text, text, text)
-    let element = app.descendants(matching: .any).matching(predicate).firstMatch
-    return element.exists ? element : nil
+#if os(watchOS)
+  static let actionButtonUnavailableHint = "The Action Button is on Apple Watch Ultra. Open an Apple Watch Ultra simulator."
+#else
+  static let actionButtonUnavailableHint = "The Action Button is on iPhone 15 Pro and later and iPad Pro (M4) and later. Assign a Shortcut or App Intent to it in Settings > Action Button."
+#endif
+
+  /// Presses the iPhone Action Button, returning false when this device cannot express the press.
+  ///
+  /// `XCUIDevice.press(_:)` has no hold-duration overload, so a single press is the whole gesture
+  /// this API can express. `hasHardwareButton(.action)` is what separates a model with the button
+  /// from one without, and both it and `Button.action` need iOS 16 while the deployment target is
+  /// lower, so an older system refuses rather than pressing a control that cannot exist there.
+  @discardableResult
+  func pressActionButton() -> Bool {
+#if os(iOS) || os(watchOS)
+    guard #available(iOS 16.0, watchOS 9.0, *) else { return false }
+    guard XCUIDevice.shared.hasHardwareButton(.action) else { return false }
+    XCUIDevice.shared.press(.action)
+    return true
+#else
+    return false
+#endif
+  }
+
+  /// Presses a physical volume key once, returning false when this target cannot express the press.
+  ///
+  /// `XCUIDevice.press(_:)` declares `.volumeUp` and `.volumeDown` unavailable to simulator
+  /// builds (`XCUI_SIMULATOR_UNAVAILABLE` in the XCUITest header), so the press compiles only for
+  /// a physical-device build; a simulator target refuses rather than pressing a control that
+  /// does not exist there. Every iPhone and iPad carries a volume key, so no per-model probe is
+  /// needed the way the Action Button needs `hasHardwareButton(.action)`.
+  @discardableResult
+  func pressVolumeButton(_ button: CommandType) -> Bool {
+#if os(iOS) && !targetEnvironment(simulator)
+    switch button {
+    case .volumeUp:
+      XCUIDevice.shared.press(.volumeUp)
+      return true
+    case .volumeDown:
+      XCUIDevice.shared.press(.volumeDown)
+      return true
+    default:
+      return false
+    }
+#else
+    return false
+#endif
+  }
+
+  /// The `wait text` rule for native `findText`, pinned to `contracts/fixtures/wait-text-policy.json`.
+  /// An enabled text-entry element's value is typed content unless it is the placeholder, so such
+  /// an element matches only by identifier or by a label that is not its value. The types are the
+  /// ones the snapshot marks editable.
+  static func findTextPredicate(_ text: String) -> NSPredicate {
+    let editableTypes = [
+      XCUIElement.ElementType.textField,
+      .secureTextField,
+      .searchField,
+      .textView,
+    ].map(\.rawValue)
+    let typed = NSPredicate(
+      format: "elementType IN %@ AND enabled == YES AND value != placeholderValue",
+      editableTypes
+    )
+    return NSCompoundPredicate(orPredicateWithSubpredicates: [
+      NSPredicate(format: "identifier CONTAINS[c] %@", text),
+      NSCompoundPredicate(andPredicateWithSubpredicates: [
+        NSCompoundPredicate(notPredicateWithSubpredicate: typed),
+        NSPredicate(format: "label CONTAINS[c] %@ OR value CONTAINS[c] %@", text, text),
+      ]),
+      NSCompoundPredicate(andPredicateWithSubpredicates: [
+        typed,
+        NSPredicate(format: "label CONTAINS[c] %@ AND label != value", text),
+      ]),
+    ])
+  }
+
+  func findElement(app: XCUIApplication, text: String) throws -> XCUIElement? {
+    let predicate = Self.findTextPredicate(text)
+    return try elementQueries(app: app, matching: .any)
+      .lazy
+      .map { $0.matching(predicate).firstMatch }
+      .first { $0.exists }
   }
 
   func findElement(
@@ -147,32 +340,26 @@ extension RunnerTests {
     allowNonHittableFallback: Bool = false,
     expectedPoint: CGPoint? = nil,
     rawMatchPolicy: DirectSelectorRawMatchPolicy = .rejectDistinctMatches
-  ) -> SelectorElementMatch {
+  ) throws -> SelectorElementMatch {
     let value = selectorValue.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !value.isEmpty else {
       return SelectorElementMatch(element: nil, isAmbiguous: false, usedNonHittableFallback: false)
     }
-    let predicate: NSPredicate
-    switch selectorKey {
-    case "id":
-      predicate = NSPredicate(format: "identifier ==[c] %@", value)
-    case "label":
-      predicate = NSPredicate(format: "label ==[c] %@", value)
-    case "value":
-      predicate = NSPredicate(format: "value ==[c] %@", value)
-    case "text":
-      predicate = NSPredicate(format: "label ==[c] %@ OR identifier ==[c] %@ OR value ==[c] %@", value, value, value)
-    default:
+    guard let predicate = Self.selectorPredicate(key: selectorKey, value: value) else {
       return SelectorElementMatch(element: nil, isAmbiguous: false, usedNonHittableFallback: false)
     }
 
-    let matches = app.descendants(matching: .any).matching(predicate).allElementsBoundByIndex
+    let matches = try elementQueries(app: app, matching: .any)
+      .flatMap { $0.matching(predicate).allElementsBoundByIndex }
       .filter(\.exists)
-    let facts = matches.map { element in
-      SelectorCandidateFacts(
-        isHittable: element.isHittable,
-        hasTappableFrame: hasTappableFrame(app: app, element: element),
-        containsExpectedPoint: expectedPoint.map(element.frame.contains) ?? true
+    let facts = try matches.map { element in
+      let isHittable = element.isHittable
+      let containsExpectedPoint = expectedPoint.map(element.frame.contains) ?? true
+      return SelectorCandidateFacts(
+        isHittable: isHittable,
+        hasTappableFrame: allowNonHittableFallback && !isHittable && containsExpectedPoint
+          ? try hasTappableFrame(app: app, element: element) : false,
+        containsExpectedPoint: containsExpectedPoint
       )
     }
     switch classifyDirectSelectorCandidates(
@@ -198,44 +385,207 @@ extension RunnerTests {
   // with no frame at all cannot be coordinate-tapped, otherwise the decision
   // is the shared TapPointPolicy center-in-frame rule (golden parity table
   // with the TS twin). app.frame is the frame source here — replay taps
-  // resolved bounds Maestro-style, so the union frame is intentional.
-  private func hasTappableFrame(app: XCUIApplication, element: XCUIElement) -> Bool {
+  // resolved bounds Maestro-style, so the union frame is intentional. A
+  // lit-panel request uses its booked window, because app.frame names one
+  // panel (ADR 0025).
+  private func hasTappableFrame(app: XCUIApplication, element: XCUIElement) throws -> Bool {
+    let windowFrame = try requestLitPanel == nil
+      ? readableAppFrame(app: app)
+      : requireRequestLitPanelSurface(app: app).geometry.windowOnScreen.rect
     let frame = element.frame
     if frame.isEmpty {
       return false
     }
-    return TapPointPolicy.isAllowed(elementFrame: frame, windowFrame: app.frame)
+    return TapPointPolicy.isAllowed(elementFrame: frame, windowFrame: windowFrame)
   }
 
   // The tappable on-screen viewport. app.frame is unsuitable: it unions
   // transformed subtrees, so a closed drawer at negative x inflates it and
   // out-of-window coordinates still pass containment. Falls back to app.frame
   // when no window frame is readable.
-  func onScreenWindowFrame(app: XCUIApplication) -> CGRect {
-    let window = app.windows.element(boundBy: 0)
-    if window.exists {
-      let frame = window.frame
-      if !frame.isEmpty {
-        return frame
-      }
-    }
-    return app.frame
+  /// The app window interactions and captures are booked against: the first window the app
+  /// reports with a non-empty frame, and no window at all when none qualifies. The viewport,
+  /// the interaction anchor, and the synthesized reference frame all resolve through here, so a
+  /// fold, a sheet, or a rotation moves every consumer to the same window in the same pass.
+  /// Synthesized gestures route their display ID through the returned window so the record's
+  /// display can never name a different window than the one the reference frame was measured on.
+  ///
+  /// Stops at the first qualifying window. Reading a window that will be discarded is not free: a
+  /// transient candidate that disappears between its `exists` answer and its `frame` fetch makes
+  /// XCTest record an issue, and an issue `record(_:)` does not mute ends the runner session
+  /// (`apple/runner/README.md` "XCTest accessibility channel policy", ADR 0005, #2995).
+  ///
+  /// The read that remains is not atomic: a window vanishing while it is the one being resolved still
+  /// records, and the chosen window is read again on its way to a display ID
+  /// (`RunnerResolveWindowDisplayID`).
+  ///
+  /// Without a window the frame is the app's own, from the held `heldAppFrame` read, and empty when
+  /// that does not read either. A coordinate gesture resolves through `resolveCoordinateWindow`
+  /// instead, which refuses there.
+  func resolveRunnerWindow(app: XCUIApplication) throws -> (window: XCUIElement?, frame: CGRect) {
+    try resolveRunnerWindow(app: app) { heldAppFrame(app: $0) ?? .zero }
   }
 
-  func queryElement(app: XCUIApplication, selectorKey: String, selectorValue: String) -> Response {
+  /// `resolveRunnerWindow` for a coordinate gesture: without a window it reads the app frame through
+  /// `readableAppFrame`, so a tree that answers neither refuses the gesture.
+  func resolveCoordinateWindow(app: XCUIApplication) throws -> (window: XCUIElement?, frame: CGRect) {
+    try resolveRunnerWindow(app: app, appFrame: readableAppFrame)
+  }
+
+  private func resolveRunnerWindow(
+    app: XCUIApplication,
+    appFrame: (XCUIApplication) throws -> CGRect
+  ) throws -> (window: XCUIElement?, frame: CGRect) {
+    if requestLitPanel != nil {
+      let booked = try requireRequestLitPanelSurface(app: app)
+      return (booked.window, booked.geometry.windowOnScreen.rect)
+    }
+    guard let resolved = resolveRunnerWindowElement(app: app) else { return (nil, try appFrame(app)) }
+    return (resolved.window, resolved.frame)
+  }
+
+  /// The app's own frame, or nil where it does not read. On iOS the read is held inside an issue
+  /// scope: on a tree XCTest cannot snapshot it fails after its retries, and an unheld issue ends the
+  /// runner test. A read that records an issue or leaves a non-finite frame (the infinite point XCTest
+  /// would anchor on) is nil; a finite empty frame reads. Every iOS read of the app frame goes through
+  /// here.
+  func heldAppFrame(app: XCUIApplication) -> CGRect? {
+#if os(iOS)
+    var frame = CGRect.null
+    let held = holdingRecordedIssues { frame = app.frame }
+    let finite = !frame.isNull && !frame.isInfinite
+      && frame.minX.isFinite && frame.minY.isFinite && frame.maxX.isFinite && frame.maxY.isFinite
+    guard held.issues.isEmpty, held.exceptionMessage == nil, finite else { return nil }
+    return frame
+#else
+    return app.frame
+#endif
+  }
+
+  /// The app frame a coordinate gesture decides on: `heldAppFrame`, throwing a coordinate
+  /// refusal where it does not read.
+  func readableAppFrame(app: XCUIApplication) throws -> CGRect {
+#if os(iOS)
+    guard let frame = heldAppFrame(app: app) else { throw unreadableTreeRefusal }
+    return frame
+#else
+    return app.frame
+#endif
+  }
+
+  /// The app's first window with a usable frame, or nil. Unlike `resolveRunnerWindow` it never falls
+  /// back to `app.frame`: when the windows query fails because XCTest cannot serialize the app's
+  /// tree, that read fails the same way after XCTest's own retries (about 2s on Bluesky's feed).
+  func resolveRunnerWindowElement(app: XCUIApplication) -> (window: XCUIElement, frame: CGRect)? {
+    if requestLitPanel != nil {
+      guard bookRequestLitPanelSurface(app: app) == nil, let booked = litPanelState.surface else { return nil }
+      return (booked.window, booked.geometry.windowOnScreen.rect)
+    }
+    for window in app.windows.allElementsBoundByIndex where window.exists {
+      let frame = window.frame
+      if !frame.isEmpty {
+        return (window, frame)
+      }
+    }
+    return nil
+  }
+
+  func onScreenWindowFrame(app: XCUIApplication) throws -> CGRect {
+    try resolveRunnerWindow(app: app).frame
+  }
+
+  static func selectorPredicate(key: String, value: String) -> NSPredicate? {
+    switch key {
+    case "id":
+      return NSPredicate(format: "identifier ==[c] %@", value)
+    case "label":
+      return NSPredicate(format: "label ==[c] %@", value)
+    case "value":
+      return NSPredicate(format: "value ==[c] %@", value)
+    case "text":
+      return NSPredicate(format: "label ==[c] %@ OR identifier ==[c] %@ OR value ==[c] %@", value, value, value)
+    default:
+      return nil
+    }
+  }
+
+  /// The pre-dispatch hittability read: every raw match is counted (hittable or not, unlike
+  /// `queryElement`'s hittable preference), and only a single match is read, for `isHittable` and
+  /// its frame, with none of `queryElement`'s other properties. The daemon treats any other count
+  /// as unknown, so a duplicate label can never describe a different element.
+  func probeElementHittability(app: XCUIApplication, selectorKey: String, selectorValue: String) throws -> Response {
+    let value = selectorValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !value.isEmpty, let predicate = Self.selectorPredicate(key: selectorKey, value: value) else {
+      return Response(ok: true, data: DataPayload(found: false, matchCount: 0))
+    }
+    let matches = try elementQueries(app: app, matching: .any)
+      .flatMap { $0.matching(predicate).allElementsBoundByIndex }
+      .filter(\.exists)
+    guard matches.count == 1, let element = matches.first else {
+      return Response(ok: true, data: DataPayload(found: !matches.isEmpty, matchCount: matches.count))
+    }
+    return Response(
+      ok: true,
+      data: DataPayload(
+        found: true,
+        matchCount: 1,
+        hittable: element.isHittable,
+        rect: SnapshotRect(element.frame)
+      )
+    )
+  }
+
+  /// The pre-dispatch touch receiver read: what testmanagerd hit-tests at the tap point, walked up to
+  /// the first element that holds the target's frame. Snapshot rects and tap points are in the app's
+  /// space and the hit test is in screen space, so the read is measured only while the app fills
+  /// the screen.
+  @MainActor
+  func probeTouchReceiver(app: XCUIApplication, point: CGPoint, targetFrame: CGRect) -> Response {
+#if os(iOS)
+    var evidence = RunnerFullScreenEvidence.unknown
+    let fullScreenFrame = Self.fullScreenFrame(
+      of: app,
+      soleScreenSize: { commandSoleScreenSize() },
+      evidence: &evidence
+    )
+    if let read = Self.unmeasuredTouchReceiverRead(fullScreenFrame: fullScreenFrame, evidence: evidence) {
+      return Response(ok: true, data: DataPayload(receiverRead: read))
+    }
+    if let chain = RunnerAXSnapshotBridge.touchReceiverChain(at: point, targetFrame: targetFrame) {
+      let elements = chain.compactMap(TouchReceiverElementPayload.init)
+      if elements.count == chain.count {
+        return Response(ok: true, data: DataPayload(receiverRead: "measured", receiverChain: elements))
+      }
+    }
+#endif
+    return Response(ok: true, data: DataPayload(receiverRead: "failed"))
+  }
+
+  /// The touch receiver read that answers without a hit test, or nil when the app fills the screen.
+  /// Evidence that the app does not fill the screen answers `windowed`. A proof that failed answers
+  /// `failed`, so the press refuses instead of dispatching unchecked.
+  static func unmeasuredTouchReceiverRead(
+    fullScreenFrame: CGRect,
+    evidence: RunnerFullScreenEvidence
+  ) -> String? {
+    guard fullScreenFrame.isNull else { return nil }
+    return evidence == .unknown ? "failed" : "windowed"
+  }
+
+  func queryElement(app: XCUIApplication, selectorKey: String, selectorValue: String) throws -> Response {
     // querySelector is a read — it backs get/is/wait and the offscreen-refusal
     // double-check, none of which mutate. The fail-closed raw-match rule exists
     // to stop a mutation acting on an unseen duplicate; applying it here would
     // instead turn a decorative non-hittable duplicate into an AMBIGUOUS_MATCH
     // for readers that previously resolved the hittable element.
-    let match = findElement(
+    let match = try findElement(
       app: app,
       selectorKey: selectorKey,
       selectorValue: selectorValue,
       rawMatchPolicy: .preferHittableMatch
     )
     if match.isAmbiguous {
-      return Response(ok: false, error: ErrorPayload(code: "AMBIGUOUS_MATCH", message: "selector matched multiple elements"))
+      return Response(ok: false, error: ErrorPayload(code: RunnerWireErrorCode.ambiguousMatch, message: "selector matched multiple elements"))
     }
     guard let element = match.element else {
       return Response(ok: true, data: DataPayload(found: false, nodes: []))
@@ -252,7 +602,7 @@ extension RunnerTests {
         label: label.isEmpty ? nil : label,
         identifier: identifier.isEmpty ? nil : identifier,
         value: valueText.isEmpty ? nil : valueText,
-        rect: snapshotRect(from: element.frame),
+        rect: SnapshotRect(element.frame),
         enabled: element.isEnabled,
         focused: nil,
         selected: element.isSelected ? true : nil,
@@ -275,7 +625,7 @@ extension RunnerTests {
 
   /// Shared ordering for point-hit candidates: smallest area wins, then top-to-bottom,
   /// left-to-right, then stable element-type order for ties.
-  func smallestElementFirst(_ left: XCUIElement, _ right: XCUIElement) -> Bool {
+  func smallestElementFirst(_ left: any XCUIElementAttributes, _ right: any XCUIElementAttributes) -> Bool {
     let leftArea = max(1, left.frame.width * left.frame.height)
     let rightArea = max(1, right.frame.width * right.frame.height)
     if leftArea != rightArea {
@@ -290,20 +640,22 @@ extension RunnerTests {
     return left.elementType.rawValue < right.elementType.rawValue
   }
 
-  func readTextAt(app: XCUIApplication, x: Double, y: Double) -> String? {
+  func readTextAt(app: XCUIApplication, x: Double, y: Double) throws -> String? {
     let point = CGPoint(x: x, y: y)
-    let textInputCandidates = textInputCandidatesAt(app: app, point: point)
+    let textInputCandidates = try textInputCandidatesAt(app: app, point: point, contentTranslation: liveContentTranslation(app: app))
+      .map(\.element)
     for element in textInputCandidates where prefersExpandedTextRead(element) {
       if let text = readableText(for: element) {
         return text
       }
     }
 
-    let candidates = app.descendants(matching: .any).allElementsBoundByIndex
+    let candidates = try elementQueries(app: app, matching: .any)
+      .flatMap { $0.allElementsBoundByIndex }
       .filter { element in
         element.exists && !element.frame.isEmpty && element.frame.contains(point)
       }
-      .sorted(by: smallestElementFirst)
+      .sorted { smallestElementFirst($0, $1) }
 
     for element in candidates where prefersExpandedTextRead(element) {
       if let text = readableText(for: element) {
@@ -344,16 +696,82 @@ extension RunnerTests {
     }
   }
 
-  func tapAt(app: XCUIApplication, x: Double, y: Double) -> RunnerInteractionOutcome {
+  /// `context` is this call's own windows read when the caller already holds one, so a command
+  /// reads the tree's window once.
+  func tapAt(
+    app: XCUIApplication,
+    x: Double,
+    y: Double,
+    context: SynthesizedCoordinateContext? = nil
+  ) throws -> RunnerInteractionOutcome {
     if let outcome = selectFocusedTvElement(app: app, point: CGPoint(x: x, y: y), action: "tap") {
       return outcome
     }
-    return performCoordinateTap(app: app, x: x, y: y)
+#if os(iOS)
+    return try runOnMainActor({ try tapAtScreenPoint(app: app, x: x, y: y, context: context) }).get()
+#else
+    return try performCoordinateTap(app: app, x: x, y: y)
+#endif
   }
+
+#if os(iOS)
+  /// An XCTest coordinate resolves its anchor through the application's accessibility snapshot.
+  /// On a tree XCTest cannot serialize (a deep React Native screen) that read fails, XCTest records
+  /// an issue that ends the runner test, and the infinite point it leaves raises an exception.
+  /// This call's own windows read decides: a tree that answers takes the XCTest coordinate tap,
+  /// one that does not is synthesized at the screen point, and a synthesis that cannot run throws
+  /// instead of reaching the XCTest coordinate.
+  @MainActor
+  private func tapAtScreenPoint(
+    app: XCUIApplication,
+    x: Double,
+    y: Double,
+    context: SynthesizedCoordinateContext?
+  ) throws -> RunnerInteractionOutcome {
+    guard let context = try context ?? synthesizedCoordinateContext(app: app) else {
+      // No window and no sole screen: the tree is unreadable only when the app's own frame is too.
+      _ = try readableAppFrame(app: app)
+      return try performCoordinateTap(app: app, x: x, y: y, treeProven: true)
+    }
+    guard context.treeUnreadable else {
+      return try performCoordinateTap(app: app, x: x, y: y, treeProven: true)
+    }
+    switch try performSynthesizedTapGesture(app: app, x: x, y: y, context: context) {
+    case .performed:
+      return .performed
+    case .refused(_, let refusal):
+      let text = refusal.refusalText
+      throw RunnerUnsupportedOperationRefusal(kind: .coordinate, message: text?.message ?? "synthesized tap refused", hint: text?.hint)
+    }
+  }
+
+  var unreadableTreeRefusal: RunnerUnsupportedOperationRefusal {
+    RunnerUnsupportedOperationRefusal(
+      kind: .coordinate,
+      message: "XCTest cannot anchor a coordinate gesture: the app's accessibility tree answered no window and no frame",
+      hint: "XCTest cannot snapshot this app's accessibility tree, so the runner dispatched nothing. Retry on a shallower screen, or run snapshot -i and act on a ref once its capture reads back."
+    )
+  }
+
+  /// The element an XCTest coordinate gesture anchors on: the resolved window, or the app itself
+  /// where no window answers but the app's own frame does. When neither reads, the tree is
+  /// unreadable and the gesture refuses. Every iOS XCUICoordinate that does not come with a proven
+  /// tree resolves through here, and the app frame reads only through `readableAppFrame`.
+  private func requireReadableTreeAnchor(app: XCUIApplication) throws -> XCUIElement {
+    if requestLitPanel != nil {
+      return try requireRequestLitPanelSurface(app: app).window
+    }
+    if let resolved = resolveRunnerWindowElement(app: app) {
+      return resolved.window
+    }
+    _ = try readableAppFrame(app: app)
+    return app
+  }
+#endif
 
   func mouseClickAt(app: XCUIApplication, x: Double, y: Double, button: String) throws {
 #if os(macOS)
-    let coordinate = interactionCoordinate(app: app, x: x, y: y)
+    let coordinate = try interactionCoordinate(app: app, x: x, y: y)
     switch button {
     case "primary":
       coordinate.tap()
@@ -386,7 +804,7 @@ extension RunnerTests {
       durationMs: durationMs
     )
 
-    let coordinate = interactionCoordinate(app: app, x: x, y: y)
+    let coordinate = try interactionCoordinate(app: app, x: x, y: y)
     let interval = desktopScrollEventIntervalSeconds(durationMs: durationMs, eventCount: events.count)
     for (index, deltas) in events.enumerated() {
       // Keep desktop scrolling on XCTest's coordinate API so macOS owns wheel synthesis, natural
@@ -460,21 +878,21 @@ extension RunnerTests {
     }
   }
 
-  func doubleTapAt(app: XCUIApplication, x: Double, y: Double) -> RunnerInteractionOutcome {
+  func doubleTapAt(app: XCUIApplication, x: Double, y: Double) throws -> RunnerInteractionOutcome {
     if let outcome = selectFocusedTvElement(app: app, point: CGPoint(x: x, y: y), action: "double tap") {
       guard case .performed = outcome else { return outcome }
       sleepFor(0.1)
       _ = pressTvRemote(.select)
       return .performed
     }
-    return performCoordinateDoubleTap(app: app, x: x, y: y)
+    return try performCoordinateDoubleTap(app: app, x: x, y: y)
   }
 
-  func longPressAt(app: XCUIApplication, x: Double, y: Double, duration: TimeInterval) -> RunnerInteractionOutcome {
+  func longPressAt(app: XCUIApplication, x: Double, y: Double, duration: TimeInterval) throws -> RunnerInteractionOutcome {
     if let outcome = longSelectFocusedTvElement(app: app, point: CGPoint(x: x, y: y), duration: duration) {
       return outcome
     }
-    return performCoordinateLongPress(app: app, x: x, y: y, duration: duration)
+    return try performCoordinateLongPress(app: app, x: x, y: y, duration: duration)
   }
 
   func dragAt(
@@ -484,7 +902,7 @@ extension RunnerTests {
     x2: Double,
     y2: Double,
     holdDuration: TimeInterval
-  ) -> RunnerInteractionOutcome {
+  ) throws -> RunnerInteractionOutcome {
     // tvOS has no coordinate drag. Preserve the direction as a focus move.
     let dx = x2 - x
     let dy = y2 - y
@@ -494,660 +912,46 @@ extension RunnerTests {
     if pressTvRemote(button) {
       return .performed
     }
-    return performCoordinateDrag(app: app, x: x, y: y, x2: x2, y2: y2, holdDuration: holdDuration)
+    return try performCoordinateDrag(app: app, x: x, y: y, x2: x2, y2: y2, holdDuration: holdDuration)
   }
 
-  /// Rotates an interface-oriented point into the device-native (portrait) space the
-  /// synthesized event path consumes — synthesized events skip XCTest's orientation
-  /// handling, so without this a landscape tap lands in the wrong place.
-  func nativeSynthesizedPoint(
-    orientedX x: Double,
-    orientedY y: Double,
-    in frame: CGRect,
-    interfaceOrientation: Int
-  ) -> CGPoint {
-    let localX = x - Double(frame.minX)
-    let localY = y - Double(frame.minY)
-    let width = Double(frame.width)
-    let height = Double(frame.height)
-    switch interfaceOrientation {
-    case RunnerInterfaceOrientation.landscapeRight:
-      return CGPoint(x: height - localY, y: localX)
-    case RunnerInterfaceOrientation.landscapeLeft:
-      return CGPoint(x: localY, y: width - localX)
-    case RunnerInterfaceOrientation.portraitUpsideDown:
-      return CGPoint(x: width - localX, y: height - localY)
-    default:  // portrait or unknown
-      return CGPoint(x: localX, y: localY)
-    }
-  }
-
-  /// Rotates an interface-oriented translation vector into the same native
-  /// coordinate space as `nativeSynthesizedPoint`.
-  func nativeSynthesizedVector(
-    orientedDx dx: Double,
-    orientedDy dy: Double,
-    interfaceOrientation: Int
-  ) -> CGVector {
-    switch interfaceOrientation {
-    case RunnerInterfaceOrientation.landscapeRight:
-      return CGVector(dx: -dy, dy: dx)
-    case RunnerInterfaceOrientation.landscapeLeft:
-      return CGVector(dx: dy, dy: -dx)
-    case RunnerInterfaceOrientation.portraitUpsideDown:
-      return CGVector(dx: -dx, dy: -dy)
-    default:  // portrait or unknown
-      return CGVector(dx: dx, dy: dy)
-    }
-  }
-
-  func synthesizedDragAt(
+  private func performCoordinateTap(
     app: XCUIApplication,
     x: Double,
     y: Double,
-    x2: Double,
-    y2: Double,
-    durationMs: Double,
-    profile: SynthesizedDragProfile = .continuous,
-    context: SynthesizedCoordinateContext? = nil
-  ) -> RunnerInteractionOutcome {
-#if os(iOS)
-    guard x.isFinite, y.isFinite, x2.isFinite, y2.isFinite else {
-      return .unsupported(
-        message: "synthesized coordinate drag requires finite coordinates",
-        hint: "Retry with finite x, y, x2, and y2 values."
-      )
-    }
-    let orientation = Int(RunnerSynthesizedGesture.interfaceOrientation(forApplication: app))
-    guard let context = context ?? synthesizedCoordinateContext(
-      app: app,
-      policy: synthesizedGesturePolicy(.synthesizedDrag)
-    ) else {
-      return .unsupported(
-        message: "synthesized coordinate drag could not resolve a finite screen frame",
-        hint: "Retry after the app is foregrounded, or use a plain screenshot to choose coordinates."
-      )
-    }
-    let frame = context.referenceFrame
-    let start = nativeSynthesizedPoint(orientedX: x, orientedY: y, in: frame, interfaceOrientation: orientation)
-    let end = nativeSynthesizedPoint(orientedX: x2, orientedY: y2, in: frame, interfaceOrientation: orientation)
-    let message = switch profile {
-    case .continuous:
-      RunnerSynthesizedGesture.synthesizeContinuousDrag(
-        withApplication: app,
-        x: Double(start.x),
-        y: Double(start.y),
-        x2: Double(end.x),
-        y2: Double(end.y),
-        durationMs: durationMs
-      )
-    case .controlledScroll:
-      RunnerSynthesizedGesture.synthesizeControlledScroll(
-        withApplication: app,
-        x: Double(start.x),
-        y: Double(start.y),
-        x2: Double(end.x),
-        y2: Double(end.y),
-        durationMs: durationMs
-      )
-    case .fastSwipe:
-      RunnerSynthesizedGesture.synthesizeSwipe(
-        withApplication: app,
-        x: Double(start.x),
-        y: Double(start.y),
-        x2: Double(end.x),
-        y2: Double(end.y),
-        durationMs: durationMs
-      )
-    }
-    if let message {
-      return .unsupported(
-        message: message,
-        hint: "Private XCTest event synthesis is required for AX-free coordinate drag on iOS; update Xcode if this persists."
-      )
-    }
-    return .performed
-#elseif os(tvOS)
-    return .unsupported(
-      message: "coordinate drag is not supported on tvOS",
-      hint: "tvOS has no coordinate input; use remote-driven swipe/scroll to move focus instead."
-    )
-#else
-    return .unsupported(
-      message: "coordinate drag is not supported on macOS",
-      hint: "macOS automation has no touchscreen; use mouse-driven interactions instead."
-    )
-#endif
-  }
-
-  func synthesizedTapAt(
-    app: XCUIApplication,
-    x: Double,
-    y: Double,
-    context: SynthesizedCoordinateContext? = nil
-  ) -> RunnerInteractionOutcome {
-#if os(iOS)
-    guard x.isFinite, y.isFinite else {
-      return .unsupported(
-        message: "synthesized coordinate tap requires finite coordinates",
-        hint: "Retry with finite x and y values."
-      )
-    }
-    let orientation = Int(RunnerSynthesizedGesture.interfaceOrientation(forApplication: app))
-    guard let context = context ?? synthesizedCoordinateContext(
-      app: app,
-      policy: synthesizedGesturePolicy(.coordinateTap)
-    ) else {
-      return .unsupported(
-        message: "synthesized coordinate tap could not resolve a finite screen frame",
-        hint: "Retry after the app is foregrounded, or use a plain screenshot to choose coordinates."
-      )
-    }
-    let frame = context.referenceFrame
-    let point = nativeSynthesizedPoint(orientedX: x, orientedY: y, in: frame, interfaceOrientation: orientation)
-    if let message = RunnerSynthesizedGesture.synthesizeTap(
-      withApplication: app,
-      x: Double(point.x),
-      y: Double(point.y)
-    ) {
-      return .unsupported(
-        message: message,
-        hint: "Falling back to XCTest coordinate tap may be slower and can still need a healthy accessibility tree."
-      )
-    }
-    return .performed
-#elseif os(tvOS)
-    return .unsupported(
-      message: "coordinate tap is not supported on tvOS; move focus with swipe or scroll, then select the focused element",
-      hint: "tvOS has no coordinate input; move focus with swipe/scroll to the target, then select it."
-    )
-#else
-    return .unsupported(
-      message: "synthesized coordinate tap is not supported on macOS",
-      hint: "macOS automation has no touchscreen; use mouse-driven interactions instead."
-    )
-#endif
-  }
-
-  func keyboardAvoidingDragPoints(
-    app: XCUIApplication,
-    x: Double,
-    y: Double,
-    x2: Double,
-    y2: Double
-  ) -> DragPoints {
-    let original = DragPoints(x: x, y: y, x2: x2, y2: y2)
-#if os(iOS)
-    guard let keyboardFrame = visibleKeyboardFrame(app: app) else {
-      return original
-    }
-    let minX = min(x, x2)
-    let minY = min(y, y2)
-    let gestureBounds = CGRect(
-      x: CGFloat(minX),
-      y: CGFloat(minY),
-      width: CGFloat(max(abs(x2 - x), 1)),
-      height: CGFloat(max(abs(y2 - y), 1))
-    )
-    guard gestureBounds.intersects(keyboardFrame) else {
-      return original
-    }
-
-    let window = app.windows.firstMatch
-    let appFrame = window.exists && !window.frame.isEmpty ? window.frame : app.frame
-    guard !appFrame.isEmpty else {
-      return original
-    }
-
-    let padding: Double = 12
-    let targetMaxY = Double(keyboardFrame.minY) - padding
-    let currentMaxY = max(y, y2)
-    let shift = currentMaxY - targetMaxY
-    guard shift > 0 else {
-      return original
-    }
-
-    let adjustedY = y - shift
-    let adjustedY2 = y2 - shift
-    guard min(adjustedY, adjustedY2) >= Double(appFrame.minY) + padding else {
-      return original
-    }
-
-    NSLog(
-      "AGENT_DEVICE_RUNNER_KEYBOARD_AVOIDING_DRAG from=(%.1f,%.1f)->(%.1f,%.1f) adjusted=(%.1f,%.1f)->(%.1f,%.1f) keyboardMinY=%.1f",
-      x,
-      y,
-      x2,
-      y2,
-      x,
-      adjustedY,
-      x2,
-      adjustedY2,
-      Double(keyboardFrame.minY)
-    )
-    return DragPoints(x: x, y: adjustedY, x2: x2, y2: adjustedY2)
-#else
-    return original
-#endif
-  }
-
-  func resolvedTouchVisualizationFrame(app: XCUIApplication, x: Double, y: Double) -> TouchVisualizationFrame {
-    let appFrame = app.frame
-    let referenceFrame = resolvedTouchReferenceFrame(app: app, appFrame: appFrame)
-    let originX = appFrame.isEmpty ? referenceFrame.minX : appFrame.minX
-    let originY = appFrame.isEmpty ? referenceFrame.minY : appFrame.minY
-    return TouchVisualizationFrame(
-      x: originX + x,
-      y: originY + y,
-      referenceWidth: referenceFrame.width,
-      referenceHeight: referenceFrame.height
-    )
-  }
-
-  func resolvedDragVisualizationFrame(
-    app: XCUIApplication,
-    x: Double,
-    y: Double,
-    x2: Double,
-    y2: Double
-  ) -> DragVisualizationFrame {
-    let start = resolvedTouchVisualizationFrame(app: app, x: x, y: y)
-    let end = resolvedTouchVisualizationFrame(app: app, x: x2, y: y2)
-    return DragVisualizationFrame(
-      x: start.x,
-      y: start.y,
-      x2: end.x,
-      y2: end.y,
-      referenceWidth: start.referenceWidth,
-      referenceHeight: start.referenceHeight
-    )
-  }
-
-  func resolvedTouchReferenceFrame(app: XCUIApplication, appFrame: CGRect) -> CGRect {
-    let window = app.windows.firstMatch
-    if window.exists {
-      let windowFrame = window.frame
-      if !windowFrame.isEmpty {
-        return frameAvoidingKeyboard(app: app, frame: windowFrame)
-      }
-    }
-    if !appFrame.isEmpty {
-      return frameAvoidingKeyboard(app: app, frame: appFrame)
-    }
-    return CGRect(x: 0, y: 0, width: 0, height: 0)
-  }
-
-  private func frameAvoidingKeyboard(app: XCUIApplication, frame: CGRect) -> CGRect {
-#if os(iOS)
-    guard let keyboardFrame = visibleKeyboardFrame(app: app), !frame.isEmpty else {
-      return frame
-    }
-    let intersection = frame.intersection(keyboardFrame)
-    guard !intersection.isNull && intersection.height > 0 else {
-      return frame
-    }
-    let keyboardCoverage = intersection.width / max(frame.width, 1)
-    guard keyboardCoverage >= 0.5 else {
-      return frame
-    }
-    let safeHeight = keyboardFrame.minY - frame.minY
-    guard safeHeight >= frame.height * 0.25 else {
-      return frame
-    }
-    return CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: safeHeight)
-#else
-    return frame
-#endif
-  }
-
-  func axFreeSynthesizedDragPlan(
-    app: XCUIApplication,
-    x: Double,
-    y: Double,
-    x2: Double,
-    y2: Double,
-    context: SynthesizedCoordinateContext? = nil
-  ) -> SynthesizedDragPlan? {
-#if os(iOS)
-    let context = context ?? synthesizedCoordinateContext(
-      app: app,
-      policy: synthesizedGesturePolicy(.synthesizedDrag)
-    )
-    guard x.isFinite, y.isFinite, x2.isFinite, y2.isFinite,
-      let context
-    else {
-      return nil
-    }
-    let points = keyboardAvoidingSynthesizedDragPoints(
-      app: app,
-      x: x,
-      y: y,
-      x2: x2,
-      y2: y2,
-      context: context
-    )
-    return SynthesizedDragPlan(
-      points: points,
-      context: context
-    )
-#else
-    return nil
-#endif
-  }
-
-  func axFreeDragVisualizationFrame(
-    x: Double,
-    y: Double,
-    x2: Double,
-    y2: Double,
-    referenceFrame: CGRect
-  ) -> DragVisualizationFrame {
-    return DragVisualizationFrame(
-      x: x,
-      y: y,
-      x2: x2,
-      y2: y2,
-      referenceWidth: Double(referenceFrame.width),
-      referenceHeight: Double(referenceFrame.height)
-    )
-  }
-
-  func synthesizedCoordinateContext(
-    app: XCUIApplication,
-    policy: SynthesizedGesturePolicy
-  ) -> SynthesizedCoordinateContext? {
-#if os(iOS)
-    let health = runnerAccessibilityHealth
-    let orientation = Int(
-      RunnerSynthesizedGesture.interfaceOrientation(forApplication: app)
-    )
-    guard let referenceFrame = orientedSynthesizedScreenshotReferenceFrame(
-      screenshotSize: XCUIScreen.main.screenshot().image.size,
-      interfaceOrientation: orientation
-    ) else {
-      return nil
-    }
-    return SynthesizedCoordinateContext(
-      referenceFrame: referenceFrame,
-      keyboardPolicy: policy.keyboardPolicy,
-      fallbackPolicy: policy.fallbackPolicy,
-      accessibilityHealth: health
-    )
-#else
-    return nil
-#endif
-  }
-
-  func orientedSynthesizedScreenshotReferenceFrame(
-    screenshotSize: CGSize,
-    interfaceOrientation: Int
-  ) -> CGRect? {
-    // Physical iOS screenshots can retain portrait dimensions after the interface rotates,
-    // while accessibility frames remain in the logical landscape coordinate space.
-    guard screenshotSize.width.isFinite, screenshotSize.height.isFinite,
-      screenshotSize.width > 0,
-      screenshotSize.height > 0
-    else {
-      return nil
-    }
-    let isLandscape = interfaceOrientation == RunnerInterfaceOrientation.landscapeLeft
-      || interfaceOrientation == RunnerInterfaceOrientation.landscapeRight
-    let isPortrait = interfaceOrientation == RunnerInterfaceOrientation.portrait
-      || interfaceOrientation == RunnerInterfaceOrientation.portraitUpsideDown
-    let width: CGFloat
-    let height: CGFloat
-    if isLandscape {
-      width = max(screenshotSize.width, screenshotSize.height)
-      height = min(screenshotSize.width, screenshotSize.height)
-    } else if isPortrait {
-      width = min(screenshotSize.width, screenshotSize.height)
-      height = max(screenshotSize.width, screenshotSize.height)
-    } else {
-      width = screenshotSize.width
-      height = screenshotSize.height
-    }
-    return CGRect(x: 0, y: 0, width: width, height: height)
-  }
-
-  func synthesizedFrameAvoidingKeyboardWhenAllowed(
-    app: XCUIApplication,
-    context: SynthesizedCoordinateContext
-  ) -> CGRect {
-#if os(iOS)
-    guard context.allowsKeyboardProbe else { return context.referenceFrame }
-    return frameAvoidingKeyboard(app: app, frame: context.referenceFrame)
-#else
-    return context.referenceFrame
-#endif
-  }
-
-  func keyboardAvoidingSynthesizedDragPoints(
-    app: XCUIApplication,
-    x: Double,
-    y: Double,
-    x2: Double,
-    y2: Double,
-    context: SynthesizedCoordinateContext
-  ) -> DragPoints {
-#if os(iOS)
-    guard context.allowsKeyboardProbe else {
-      return DragPoints(x: x, y: y, x2: x2, y2: y2)
-    }
-    return keyboardAvoidingDragPoints(app: app, x: x, y: y, x2: x2, y2: y2)
-#else
-    return DragPoints(x: x, y: y, x2: x2, y2: y2)
-#endif
-  }
-
-  func swipe(app: XCUIApplication, direction: String) -> DragVisualizationFrame? {
-    if performTvRemoteSwipeIfAvailable(direction: direction) {
-      let frame = resolvedTouchReferenceFrame(app: app, appFrame: app.frame)
-      let midX = frame.midX
-      let midY = frame.midY
-      return DragVisualizationFrame(
-        x: midX,
-        y: midY,
-        x2: midX,
-        y2: midY,
-        referenceWidth: frame.width,
-        referenceHeight: frame.height
-      )
-    }
-    return nil
-  }
-
-  private func performTvRemoteSwipeIfAvailable(direction: String) -> Bool {
-    switch direction {
-    case "up":
-      return pressTvRemote(.up)
-    case "down":
-      return pressTvRemote(.down)
-    case "left":
-      return pressTvRemote(.left)
-    case "right":
-      return pressTvRemote(.right)
-    default:
-      return false
-    }
-  }
-
-  func plannedGestureValidationError(_ plan: RunnerGesturePlan) -> String? {
-    guard plan.topology == "single" || plan.topology == "two" else {
-      return "planned gesture topology must be single or two"
-    }
-    let supportedIntent = plan.topology == "single"
-      ? plan.intent == "fling" || plan.intent == "pan"
-      : plan.intent == "pan" || plan.intent == "pinch" || plan.intent == "rotate"
-        || plan.intent == "transform"
-    guard supportedIntent else { return "planned gesture has unsupported intent for its topology" }
-    if plan.topology == "single" {
-      guard plan.executionProfile == "endpoint-hold" || plan.executionProfile == "timed-pan" else {
-        return "single-pointer gesture requires a supported execution profile"
-      }
-    } else if plan.executionProfile != nil {
-      return "multi-touch gesture cannot define a single-pointer execution profile"
-    }
-    guard plan.durationMs.isFinite, plan.durationMs >= 16, plan.durationMs <= 10_000 else {
-      return "planned gesture durationMs must be between 16 and 10000"
-    }
-    let viewport = plan.viewport
-    guard viewport.x.isFinite, viewport.y.isFinite, viewport.width.isFinite,
-      viewport.height.isFinite, viewport.width > 0, viewport.height > 0
-    else {
-      return "planned gesture viewport must be finite and positive"
-    }
-    let expectedPointerCount = plan.topology == "single" ? 1 : 2
-    guard plan.pointers.count == expectedPointerCount else {
-      return "planned gesture pointer count does not match topology"
-    }
-    for (index, pointer) in plan.pointers.enumerated() where pointer.pointerId != index {
-      return "planned gesture requires ordered pointer ids"
-    }
-    let firstSamples = plan.pointers[0].samples
-    guard firstSamples.count >= 2 else { return "planned pointer paths require at least two samples" }
-    for pointer in plan.pointers {
-      guard pointer.samples.count == firstSamples.count else {
-        return "planned pointer paths require matching samples"
-      }
-      var previousOffset = -1.0
-      for (index, sample) in pointer.samples.enumerated() {
-        guard sample.offsetMs.isFinite,
-          sample.offsetMs == firstSamples[index].offsetMs,
-          sample.offsetMs > previousOffset
-        else {
-          return "planned pointer sample offsets must match and strictly increase"
-        }
-        let point = sample.point
-        guard point.x.isFinite, point.y.isFinite,
-          point.x >= viewport.x,
-          point.x <= viewport.x + viewport.width,
-          point.y >= viewport.y,
-          point.y <= viewport.y + viewport.height
-        else {
-          return "planned pointer sample lies outside the viewport"
-        }
-        previousOffset = sample.offsetMs
-      }
-      guard pointer.samples.first?.offsetMs == 0,
-        pointer.samples.last?.offsetMs == plan.durationMs
-      else {
-        return "planned pointer paths must start at 0 and end at durationMs"
-      }
-    }
-    if plan.topology == "two" {
-      guard let firstStart = firstSamples.first?.point,
-        let secondStart = plan.pointers[1].samples.first?.point,
-        hypot(firstStart.x - secondStart.x, firstStart.y - secondStart.y) > 0
-      else {
-        return "planned pointer paths require a positive initial span"
-      }
-    }
-    return nil
-  }
-
-  func plannedGestureExecution(for plan: RunnerGesturePlan) -> PlannedGestureExecution {
-    plan.topology == "single" && plan.executionProfile == "endpoint-hold"
-      ? .fastSwipe
-      : .sampled
-  }
-
-  func sampledPlannedGesture(
-    app: XCUIApplication,
-    plan: RunnerGesturePlan
-  ) -> RunnerInteractionOutcome {
-#if os(iOS)
-    let orientation = Int(RunnerSynthesizedGesture.interfaceOrientation(forApplication: app))
-    // The portable planner and validation use this exact viewport. Using app.frame here can
-    // diverge when XCTest unions transformed/off-screen descendants into the application frame.
-    let frame = CGRect(
-      x: plan.viewport.x,
-      y: plan.viewport.y,
-      width: plan.viewport.width,
-      height: plan.viewport.height
-    )
-    let pointerSamples: [[[String: NSNumber]]] = plan.pointers.map { pointer in
-      pointer.samples.map { sample in
-        let point = nativeSynthesizedPoint(
-          orientedX: sample.point.x,
-          orientedY: sample.point.y,
-          in: frame,
-          interfaceOrientation: orientation
-        )
-        return [
-          "x": NSNumber(value: Double(point.x)),
-          "y": NSNumber(value: Double(point.y)),
-          "offsetMs": NSNumber(value: sample.offsetMs),
-        ]
-      }
-    }
-    if let message = RunnerSynthesizedGesture.synthesizeGesture(
-      withApplication: app,
-      pointerSamples: pointerSamples
-    ) {
-      return .unsupported(
-        message: message,
-        hint: "This gesture uses private XCTest event-synthesis APIs; rebuild the runner with a supported Xcode if this persists."
-      )
-    }
-    return .performed
-#elseif os(tvOS)
-    return .unsupported(
-      message: "two-finger gestures are not supported on tvOS",
-      hint: "tvOS has no touch input; use remote-driven navigation."
-    )
-#elseif os(visionOS)
-    return .unsupported(
-      message: "two-finger touch gestures are not supported on visionOS",
-      hint: "The current XCTest synthesizer supports iOS and iPadOS touch simulators only."
-    )
-#else
-    return .unsupported(
-      message: "two-finger gestures are not supported on macOS",
-      hint: "macOS automation has no multi-touch input; run on an iOS simulator."
-    )
-#endif
-  }
-
-  private func interactionRoot(app: XCUIApplication) -> XCUIElement {
-    let windows = app.windows.allElementsBoundByIndex
-    if let window = windows.first(where: { $0.exists && !$0.frame.isEmpty }) {
-      return window
-    }
-    return app
-  }
-
-  private func performCoordinateTap(app: XCUIApplication, x: Double, y: Double) -> RunnerInteractionOutcome {
+    treeProven: Bool = false
+  ) throws -> RunnerInteractionOutcome {
 #if os(tvOS)
     return .unsupported(
       message: "coordinate tap is not supported on tvOS; move focus with swipe or scroll, then select the focused element",
       hint: "tvOS has no coordinate input; move focus with swipe/scroll to the target, then select it."
     )
 #else
-    interactionCoordinate(app: app, x: x, y: y).tap()
+    try interactionCoordinate(app: app, x: x, y: y, treeProven: treeProven).tap()
     return .performed
 #endif
   }
 
-  private func performCoordinateDoubleTap(app: XCUIApplication, x: Double, y: Double) -> RunnerInteractionOutcome {
+  private func performCoordinateDoubleTap(app: XCUIApplication, x: Double, y: Double) throws -> RunnerInteractionOutcome {
 #if os(tvOS)
     return .unsupported(
       message: "coordinate double tap is not supported on tvOS; move focus with swipe or scroll, then select the focused element",
       hint: "tvOS has no coordinate input; move focus with swipe/scroll to the target, then select it."
     )
 #else
-    interactionCoordinate(app: app, x: x, y: y).doubleTap()
+    try interactionCoordinate(app: app, x: x, y: y).doubleTap()
     return .performed
 #endif
   }
 
-  private func performCoordinateLongPress(app: XCUIApplication, x: Double, y: Double, duration: TimeInterval) -> RunnerInteractionOutcome {
+  private func performCoordinateLongPress(app: XCUIApplication, x: Double, y: Double, duration: TimeInterval) throws -> RunnerInteractionOutcome {
 #if os(tvOS)
     return .unsupported(
       message: "coordinate long press is not supported on tvOS; move focus with swipe or scroll, then long-select the focused element",
       hint: "tvOS has no coordinate input; move focus with swipe/scroll to the target, then long-select it."
     )
 #else
-    interactionCoordinate(app: app, x: x, y: y).press(forDuration: duration)
+    try interactionCoordinate(app: app, x: x, y: y).press(forDuration: duration)
     return .performed
 #endif
   }
@@ -1159,250 +963,66 @@ extension RunnerTests {
     x2: Double,
     y2: Double,
     holdDuration: TimeInterval
-  ) -> RunnerInteractionOutcome {
+  ) throws -> RunnerInteractionOutcome {
 #if os(tvOS)
     return .unsupported(
       message: "coordinate drag is not supported on tvOS",
       hint: "tvOS has no coordinate input; use remote-driven swipe/scroll to move focus instead."
     )
 #else
-    let start = interactionCoordinate(app: app, x: x, y: y)
-    let end = interactionCoordinate(app: app, x: x2, y: y2)
+    let start = try interactionCoordinate(app: app, x: x, y: y)
+    let end = try interactionCoordinate(app: app, x: x2, y: y2, treeProven: true)
     start.press(forDuration: holdDuration, thenDragTo: end)
     return .performed
 #endif
   }
 
 #if !os(tvOS)
-  private func interactionCoordinate(app: XCUIApplication, x: Double, y: Double) -> XCUICoordinate {
+  /// The element a normalized-offset XCTest gesture anchors on: the resolved window, which on iOS
+  /// must come from a tree that answers.
+  private func normalizedOffsetAnchor(app: XCUIApplication) throws -> XCUIElement {
 #if os(iOS)
-    let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
-    return origin.withOffset(CGVector(dx: x, dy: y))
+    return try requireReadableTreeAnchor(app: app)
 #else
-    let root = interactionRoot(app: app)
+    return try resolveCoordinateWindow(app: app).window ?? app
+#endif
+  }
+
+  /// `treeProven` is set by a caller whose own windows read already showed the tree answers.
+  private func interactionCoordinate(
+    app: XCUIApplication,
+    x: Double,
+    y: Double,
+    treeProven: Bool = false
+  ) throws -> XCUICoordinate {
+#if os(iOS)
+    if !treeProven {
+      _ = try requireReadableTreeAnchor(app: app)
+    }
+    // Coordinate taps, double taps, long presses, and drags anchor at the app origin, not the
+    // resolved window: callers pass screen points, and `app.frame` starts at the screen origin even
+    // for a placed iPad window (#3899). The first qualifying
+    // window is not always the one under the finger — a SpringBoard `alert accept` can live in an
+    // alert window while the wallpaper or status-bar window qualifies first, so a window-relative
+    // anchor misses the button. Reference frames and the synthesized display ID still resolve
+    // through `resolveRunnerWindow`. A foldable anchors at the lit panel's window instead, because
+    // the app origin names the outer panel whichever one is lit.
+    if requestLitPanel == nil {
+      let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+      return origin.withOffset(CGVector(dx: x, dy: y))
+    }
+    let booked = try requireRequestLitPanelSurface(app: app)
+    let origin = booked.window.coordinate(withNormalizedOffset: .zero)
+    let point = booked.geometry.contentPoint(from: SurfacePoint(CGPoint(x: x, y: y))).point
+    return origin.withOffset(CGVector(dx: point.x, dy: point.y))
+#else
+    let resolved = try resolveCoordinateWindow(app: app)
+    let root = resolved.window ?? app
     let origin = root.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
-    let rootFrame = root.frame
-    let offsetX = x - Double(rootFrame.origin.x)
-    let offsetY = y - Double(rootFrame.origin.y)
+    let offsetX = x - Double(resolved.frame.origin.x)
+    let offsetY = y - Double(resolved.frame.origin.y)
     return origin.withOffset(CGVector(dx: offsetX, dy: offsetY))
 #endif
-  }
-#endif
-
-#if AGENT_DEVICE_RUNNER_UNIT_TESTS
-  // Identity in portrait/unknown, 90° per landscape, 180° upside-down.
-  func testNativeSynthesizedPointRotatesByInterfaceOrientation() {
-    let portrait = CGRect(x: 0, y: 0, width: 834, height: 1210)
-    let landscape = CGRect(x: 0, y: 0, width: 1210, height: 834)
-    let offsetLandscape = CGRect(x: 10, y: 20, width: 1210, height: 834)
-    // (frame, UIInterfaceOrientation, expected native point) for a tap at (170, 268).
-    let cases: [(CGRect, Int, CGPoint)] = [
-      (portrait, RunnerInterfaceOrientation.portrait, CGPoint(x: 170, y: 268)),
-      (landscape, RunnerInterfaceOrientation.landscapeRight, CGPoint(x: 566, y: 170)),
-      (landscape, RunnerInterfaceOrientation.landscapeLeft, CGPoint(x: 268, y: 1040)),
-      (portrait, RunnerInterfaceOrientation.portraitUpsideDown, CGPoint(x: 664, y: 942)),
-      (portrait, RunnerInterfaceOrientation.unknown, CGPoint(x: 170, y: 268)),
-    ]
-    for (frame, orientation, expected) in cases {
-      XCTAssertEqual(
-        nativeSynthesizedPoint(orientedX: 170, orientedY: 268, in: frame, interfaceOrientation: orientation),
-        expected,
-        "interfaceOrientation \(orientation)"
-      )
-    }
-    XCTAssertEqual(
-      nativeSynthesizedPoint(
-        orientedX: 180,
-        orientedY: 288,
-        in: offsetLandscape,
-        interfaceOrientation: RunnerInterfaceOrientation.landscapeLeft
-      ),
-      CGPoint(x: 268, y: 1040),
-      "non-zero frame origin is localized before rotation"
-    )
-  }
-
-  func testNativeSynthesizedVectorRotatesByInterfaceOrientation() {
-    let cases: [(Int, CGVector)] = [
-      (RunnerInterfaceOrientation.portrait, CGVector(dx: 40, dy: -20)),
-      (RunnerInterfaceOrientation.landscapeRight, CGVector(dx: 20, dy: 40)),
-      (RunnerInterfaceOrientation.landscapeLeft, CGVector(dx: -20, dy: -40)),
-      (RunnerInterfaceOrientation.portraitUpsideDown, CGVector(dx: -40, dy: 20)),
-      (RunnerInterfaceOrientation.unknown, CGVector(dx: 40, dy: -20)),
-    ]
-    for (orientation, expected) in cases {
-      let vector = nativeSynthesizedVector(orientedDx: 40, orientedDy: -20, interfaceOrientation: orientation)
-      XCTAssertEqual(vector.dx, expected.dx, "dx interfaceOrientation \(orientation)")
-      XCTAssertEqual(vector.dy, expected.dy, "dy interfaceOrientation \(orientation)")
-    }
-  }
-
-  func testSynthesizedScreenshotReferenceFrameUsesScreenshotSize() throws {
-    let resolved = try XCTUnwrap(
-      orientedSynthesizedScreenshotReferenceFrame(
-        screenshotSize: CGSize(width: 430, height: 932),
-        interfaceOrientation: RunnerInterfaceOrientation.portrait
-      )
-    )
-
-    XCTAssertEqual(resolved, CGRect(x: 0, y: 0, width: 430, height: 932))
-  }
-
-  func testOrientedSynthesizedScreenshotReferenceFrameUsesLandscapeLogicalDimensions() {
-    let portraitCapture = CGSize(width: 430, height: 932)
-    let landscapeCapture = CGSize(width: 932, height: 430)
-
-    for orientation in [
-      RunnerInterfaceOrientation.landscapeLeft,
-      RunnerInterfaceOrientation.landscapeRight,
-    ] {
-      XCTAssertEqual(
-        orientedSynthesizedScreenshotReferenceFrame(
-          screenshotSize: portraitCapture,
-          interfaceOrientation: orientation
-        ),
-        CGRect(x: 0, y: 0, width: 932, height: 430)
-      )
-      XCTAssertEqual(
-        orientedSynthesizedScreenshotReferenceFrame(
-          screenshotSize: landscapeCapture,
-          interfaceOrientation: orientation
-        ),
-        CGRect(x: 0, y: 0, width: 932, height: 430)
-      )
-    }
-
-    for orientation in [
-      RunnerInterfaceOrientation.portrait,
-      RunnerInterfaceOrientation.portraitUpsideDown,
-    ] {
-      XCTAssertEqual(
-        orientedSynthesizedScreenshotReferenceFrame(
-          screenshotSize: portraitCapture,
-          interfaceOrientation: orientation
-        ),
-        CGRect(x: 0, y: 0, width: 430, height: 932)
-      )
-      XCTAssertEqual(
-        orientedSynthesizedScreenshotReferenceFrame(
-          screenshotSize: landscapeCapture,
-          interfaceOrientation: orientation
-        ),
-        CGRect(x: 0, y: 0, width: 430, height: 932)
-      )
-    }
-
-    XCTAssertEqual(
-      orientedSynthesizedScreenshotReferenceFrame(
-        screenshotSize: landscapeCapture,
-        interfaceOrientation: RunnerInterfaceOrientation.unknown
-      ),
-      CGRect(x: 0, y: 0, width: 932, height: 430)
-    )
-  }
-
-  func testSynthesizedScreenshotReferenceFrameRejectsInvalidSize() {
-    XCTAssertNil(
-      orientedSynthesizedScreenshotReferenceFrame(
-        screenshotSize: CGSize(width: CGFloat.infinity, height: 932),
-        interfaceOrientation: RunnerInterfaceOrientation.portrait
-      )
-    )
-  }
-
-  func testPlannedMultiTouchGestureAcceptsMatchingInBoundsTrajectories() throws {
-    let plan = try JSONDecoder().decode(
-      RunnerGesturePlan.self,
-      from: Data(
-        #"{"topology":"two","intent":"pan","durationMs":32,"viewport":{"x":0,"y":0,"width":200,"height":300},"pointers":[{"pointerId":0,"samples":[{"offsetMs":0,"point":{"x":80,"y":80}},{"offsetMs":16,"point":{"x":90,"y":85}},{"offsetMs":32,"point":{"x":100,"y":90}}]},{"pointerId":1,"samples":[{"offsetMs":0,"point":{"x":80,"y":120}},{"offsetMs":16,"point":{"x":90,"y":125}},{"offsetMs":32,"point":{"x":100,"y":130}}]}]}"#.utf8
-      )
-    )
-
-    XCTAssertNil(plannedGestureValidationError(plan))
-    XCTAssertEqual(plannedGestureExecution(for: plan), .sampled)
-  }
-
-  func testPlannedMultiTouchGestureRejectsMismatchedOffsets() throws {
-    let plan = try JSONDecoder().decode(
-      RunnerGesturePlan.self,
-      from: Data(
-        #"{"topology":"two","intent":"transform","durationMs":32,"viewport":{"x":0,"y":0,"width":200,"height":300},"pointers":[{"pointerId":0,"samples":[{"offsetMs":0,"point":{"x":80,"y":80}},{"offsetMs":32,"point":{"x":100,"y":90}}]},{"pointerId":1,"samples":[{"offsetMs":0,"point":{"x":80,"y":120}},{"offsetMs":31,"point":{"x":100,"y":130}}]}]}"#.utf8
-      )
-    )
-
-    XCTAssertEqual(
-      plannedGestureValidationError(plan),
-      "planned pointer sample offsets must match and strictly increase"
-    )
-  }
-
-  func testSinglePointerFlingUsesFastSwipeExecution() throws {
-    let plan = try JSONDecoder().decode(
-      RunnerGesturePlan.self,
-      from: Data(
-        #"{"topology":"single","intent":"fling","executionProfile":"endpoint-hold","durationMs":100,"viewport":{"x":0,"y":0,"width":200,"height":300},"pointers":[{"pointerId":0,"samples":[{"offsetMs":0,"point":{"x":160,"y":150}},{"offsetMs":100,"point":{"x":40,"y":150}}]}]}"#.utf8
-      )
-    )
-
-    XCTAssertEqual(plannedGestureExecution(for: plan), .fastSwipe)
-  }
-
-  func testSinglePointerTimedPanUsesSampledExecution() throws {
-    let plan = try JSONDecoder().decode(
-      RunnerGesturePlan.self,
-      from: Data(
-        #"{"topology":"single","intent":"pan","executionProfile":"timed-pan","durationMs":500,"viewport":{"x":0,"y":0,"width":200,"height":300},"pointers":[{"pointerId":0,"samples":[{"offsetMs":0,"point":{"x":160,"y":150}},{"offsetMs":250,"point":{"x":100,"y":150}},{"offsetMs":500,"point":{"x":40,"y":150}}]}]}"#.utf8
-      )
-    )
-
-    XCTAssertEqual(plannedGestureExecution(for: plan), .sampled)
-  }
-
-  func testSinglePointerEndpointHoldUsesFastSwipeExecution() throws {
-    let plan = try JSONDecoder().decode(
-      RunnerGesturePlan.self,
-      from: Data(
-        #"{"topology":"single","intent":"pan","executionProfile":"endpoint-hold","durationMs":500,"viewport":{"x":0,"y":0,"width":200,"height":300},"pointers":[{"pointerId":0,"samples":[{"offsetMs":0,"point":{"x":160,"y":150}},{"offsetMs":500,"point":{"x":40,"y":150}}]}]}"#.utf8
-      )
-    )
-
-    XCTAssertNil(plannedGestureValidationError(plan))
-    XCTAssertEqual(plannedGestureExecution(for: plan), .fastSwipe)
-  }
-
-  func testSinglePointerGestureRejectsMissingExecutionProfile() throws {
-    let plan = try JSONDecoder().decode(
-      RunnerGesturePlan.self,
-      from: Data(
-        #"{"topology":"single","intent":"pan","durationMs":500,"viewport":{"x":0,"y":0,"width":200,"height":300},"pointers":[{"pointerId":0,"samples":[{"offsetMs":0,"point":{"x":160,"y":150}},{"offsetMs":500,"point":{"x":40,"y":150}}]}]}"#.utf8
-      )
-    )
-
-    XCTAssertEqual(
-      plannedGestureValidationError(plan),
-      "single-pointer gesture requires a supported execution profile"
-    )
-  }
-
-  func testDesktopScrollWheelDeltasMapDirections() {
-    XCTAssertEqual(desktopScrollWheelDeltas(direction: .up, pixels: 120).vertical, 120)
-    XCTAssertEqual(desktopScrollWheelDeltas(direction: .down, pixels: 120).vertical, -120)
-    XCTAssertEqual(desktopScrollWheelDeltas(direction: .left, pixels: 120).horizontal, 120)
-    XCTAssertEqual(desktopScrollWheelDeltas(direction: .right, pixels: 120).horizontal, -120)
-  }
-
-  func testDesktopScrollWheelDeltaEventsHonorDurationAndPreservePixels() {
-    let events = desktopScrollWheelDeltaEvents(direction: .down, pixels: 200, durationMs: 50)
-    XCTAssertEqual(events.count, 4)
-    XCTAssertEqual(events.map(\.vertical).reduce(0, +), -200)
-    XCTAssertEqual(events.map(\.horizontal).reduce(0, +), 0)
-    XCTAssertEqual(desktopScrollEventIntervalSeconds(durationMs: 50, eventCount: events.count), 0.05 / 3.0)
-  }
-
-  func testDesktopScrollWheelDeltaEventsKeepInstantScrollSingleEvent() {
-    let events = desktopScrollWheelDeltaEvents(direction: .down, pixels: 200, durationMs: 0)
-    XCTAssertEqual(events.count, 1)
-    XCTAssertEqual(events.first?.vertical, -200)
   }
 #endif
 }

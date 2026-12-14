@@ -15,11 +15,23 @@ export type CloudWebDriverOperation =
   | 'scroll'
   | 'fill'
   | 'type'
+  | 'keyboard'
   | 'back'
   | 'home'
   | 'orientation'
   | 'appSwitcher'
   | 'tvRemote'
+  | 'volumeUp'
+  | 'volumeDown'
+  | 'power'
+  | 'mute'
+  | 'sleep'
+  | 'wake'
+  | 'mediaPlayPause'
+  | 'mediaNext'
+  | 'mediaPrevious'
+  | 'mediaRewind'
+  | 'mediaFastForward'
   | 'clipboard.read'
   | 'clipboard.write'
   | 'settings'
@@ -27,6 +39,7 @@ export type CloudWebDriverOperation =
   | 'pinch'
   | 'rotateGesture'
   | 'transformGesture'
+  | 'tapGesture'
   | 'logs'
   | 'record'
   | 'artifacts'
@@ -59,6 +72,10 @@ export type CloudWebDriverCapabilityOverrides = Partial<
 
 const supported: CloudWebDriverOperationCapability = { support: 'supported' };
 const unsupported: CloudWebDriverOperationCapability = { support: 'unsupported' };
+const androidHardwareButton: CloudWebDriverOperationCapability = {
+  support: 'partial',
+  note: 'Uses provider/Appium mobile pressKey support where available.',
+};
 
 const BASE_WEBDRIVER_CAPABILITIES: CloudWebDriverCapabilityMap = {
   lease: supported,
@@ -89,19 +106,40 @@ const BASE_WEBDRIVER_CAPABILITIES: CloudWebDriverCapabilityMap = {
   },
   fill: supported,
   type: supported,
+  keyboard: {
+    support: 'partial',
+    note: 'Enter presses Android keycode 66 through `mobile: pressKey` and types a newline into the focused iOS field; dismiss uses the Appium hide-keyboard route, and Android status uses the Appium keyboard probe.',
+  },
   back: supported,
   home: {
     support: 'partial',
-    note: 'Uses provider/Appium mobile pressButton support where available.',
+    note: 'Presses the XCUITest `mobile: pressButton` home button on iOS and KEYCODE_HOME through `mobile: pressKey` on Android.',
   },
   orientation: {
     support: 'partial',
     note: 'Uses the WebDriver rotation/orientation endpoints; four-way rotation collapses to portrait/landscape on drivers that only accept the two-way endpoint. Rotates the current display, so an activity that does not pin its orientation may need rotating again once it is foreground.',
   },
   appSwitcher: {
-    support: 'partial',
-    note: 'Uses provider/Appium mobile pressButton support where available.',
+    support: 'unsupported',
+    note: 'XCUITest `mobile: pressButton` has no app-switcher button.',
   },
+  volumeUp: {
+    support: 'partial',
+    note: 'Uses provider/Appium mobile pressButton volumeup support where available; real devices only.',
+  },
+  volumeDown: {
+    support: 'partial',
+    note: 'Uses provider/Appium mobile pressButton volumedown support where available; real devices only.',
+  },
+  power: unsupported,
+  mute: unsupported,
+  sleep: unsupported,
+  wake: unsupported,
+  mediaPlayPause: unsupported,
+  mediaNext: unsupported,
+  mediaPrevious: unsupported,
+  mediaRewind: unsupported,
+  mediaFastForward: unsupported,
   tvRemote: unsupported,
   'clipboard.read': {
     support: 'partial',
@@ -116,6 +154,7 @@ const BASE_WEBDRIVER_CAPABILITIES: CloudWebDriverCapabilityMap = {
   pinch: unsupported,
   rotateGesture: unsupported,
   transformGesture: unsupported,
+  tapGesture: unsupported,
   logs: unsupported,
   record: unsupported,
   artifacts: unsupported,
@@ -131,12 +170,33 @@ export function createCloudWebDriverCapabilities(options: {
   platform: CloudWebDriverPlatform;
   overrides?: CloudWebDriverCapabilityOverrides;
 }): CloudWebDriverProviderCapabilities {
+  const base: CloudWebDriverCapabilityMap =
+    options.platform === 'android'
+      ? {
+          ...BASE_WEBDRIVER_CAPABILITIES,
+          appSwitcher: {
+            support: 'partial',
+            note: 'Presses KEYCODE_APP_SWITCH through `mobile: pressKey`.',
+          },
+          volumeUp: androidHardwareButton,
+          volumeDown: androidHardwareButton,
+          power: androidHardwareButton,
+          mute: androidHardwareButton,
+          sleep: androidHardwareButton,
+          wake: androidHardwareButton,
+          mediaPlayPause: androidHardwareButton,
+          mediaNext: androidHardwareButton,
+          mediaPrevious: androidHardwareButton,
+          mediaRewind: androidHardwareButton,
+          mediaFastForward: androidHardwareButton,
+        }
+      : BASE_WEBDRIVER_CAPABILITIES;
   return {
     provider: options.provider,
     platform: options.platform,
     snapshotBackend: options.platform === 'ios' ? 'xctest' : 'android',
     snapshotSource: 'appium-page-source',
-    operations: applyCapabilityOverrides(BASE_WEBDRIVER_CAPABILITIES, options.overrides),
+    operations: applyCapabilityOverrides(base, options.overrides),
   };
 }
 
@@ -170,4 +230,16 @@ function applyCapabilityOverrides(
         : { ...base[operation], ...override };
   }
   return next;
+}
+
+export function buildCloudWebDriverBaseCapabilities(
+  platform: CloudWebDriverPlatform,
+  deviceName: string,
+  configured: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    platformName: platform === 'ios' ? 'iOS' : 'Android',
+    'appium:deviceName': deviceName,
+    ...configured,
+  };
 }

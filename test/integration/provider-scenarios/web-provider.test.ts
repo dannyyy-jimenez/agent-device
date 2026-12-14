@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
-import { WEB_DESKTOP_DEVICE } from '../../../src/__tests__/test-utils/device-fixtures.ts';
-import { createAgentBrowserWebProvider, type WebProvider } from '@agent-device/platform-web';
-import { withCommandExecutorOverride } from '@agent-device/host-kit/command';
-import { mkdtempForTestSync } from '../../../src/__tests__/test-utils/tmp-dir.ts';
 import {
   installFakeManagedAgentBrowser,
+  mkdtempForTestSync,
+  WEB_DESKTOP_DEVICE,
   withNodeRuntime,
-} from '../../../src/__tests__/test-utils/web-managed-agent-browser.ts';
+} from '@agent-device/test-kit';
+import { webSelectionFixture } from '../../../src/platform-runtime-web-provider.fixtures.ts';
+import type { WebProvider } from '@agent-device/contracts/web-provider';
+import { withCommandExecutorOverride } from '@agent-device/host-kit/command';
 import { createProviderScenarioHarness } from './harness.ts';
 
 test('web provider is scoped through the request router and dispatch path', async () => {
@@ -25,6 +26,9 @@ test('web provider is scoped through the request router and dispatch path', asyn
         nodes: [
           {
             index: 0,
+            // Refs the way agent-browser issues them: a web capture publishes its producer's refs
+            // and mints no replacement for a node it left unaddressed.
+            ref: 'e1',
             type: 'section',
             role: 'main',
             label: 'main',
@@ -33,6 +37,7 @@ test('web provider is scoped through the request router and dispatch path', asyn
           },
           {
             index: 1,
+            ref: 'e2',
             type: 'button',
             role: 'button',
             label: 'Launch',
@@ -104,7 +109,6 @@ test('web provider is scoped through the request router and dispatch path', asyn
 
   const harness = await createProviderScenarioHarness({
     deviceInventoryProvider: async () => [WEB_DESKTOP_DEVICE],
-    platformRuntime: true,
     webProvider: ({ device, session }) => {
       calls.push(`scope:${session?.name ?? 'none'}:${device.id}`);
       return webProvider;
@@ -135,8 +139,8 @@ test('web provider is scoped through the request router and dispatch path', asyn
         label: 'main',
         rect: { x: 0, y: 0, width: 320, height: 240 },
         depth: 0,
-        parentIndex: undefined,
         ref: 'e1',
+        kind: 'section',
       },
       {
         index: 1,
@@ -148,6 +152,7 @@ test('web provider is scoped through the request router and dispatch path', asyn
         depth: 1,
         parentIndex: 0,
         ref: 'e2',
+        kind: 'button',
       },
     ]);
 
@@ -214,11 +219,23 @@ test('non-dense browser refs survive snapshot storage and routed fill and click'
   const stateDir = mkdtempForTestSync('web-ref-route-');
   installFakeManagedAgentBrowser(stateDir);
   await withNodeRuntime({ version: '24.0.0' }, async () => {
-    const provider = await createAgentBrowserWebProvider({ stateDir });
+    const web = webSelectionFixture({ env: process.env, cwd: process.cwd() }, stateDir);
+    const provider = await web.get().operations.createProvider('default');
     await withCommandExecutorOverride(
-      async (_command, args) => {
-        const [command, ref, text] = args.slice(1);
+      async (_command, args, options) => {
+        const [command, ref] = args.slice(1);
         let data: unknown = {};
+        if (command === 'batch') {
+          // Typed text arrives on stdin as a one-entry batch, never in argv.
+          const entries = JSON.parse(String(options.stdin)) as string[][];
+          const results = entries.map((entry) => {
+            assert.equal(entry[0], 'fill', `Unexpected batch entry: ${entry}`);
+            calls.push(entry);
+            values[entry[1]!] = entry[2]!;
+            return { command: entry, error: null, result: {}, success: true };
+          });
+          return { stdout: JSON.stringify(results), stderr: '', exitCode: 0 };
+        }
         if (command === 'snapshot') {
           data = {
             snapshot: [
@@ -232,9 +249,6 @@ test('non-dense browser refs survive snapshot storage and routed fill and click'
               e4: { role: 'button', name: 'Sign in' },
             },
           };
-        } else if (command === 'fill') {
-          calls.push(['fill', ref!, text!]);
-          values[ref!] = text!;
         } else if (command === 'click') {
           calls.push(['click', ref!]);
           signedIn = ref === '@e4';
@@ -246,7 +260,6 @@ test('non-dense browser refs survive snapshot storage and routed fill and click'
       async () => {
         const harness = await createProviderScenarioHarness({
           deviceInventoryProvider: async () => [WEB_DESKTOP_DEVICE],
-          platformRuntime: true,
           webProvider: () => provider,
         });
         try {

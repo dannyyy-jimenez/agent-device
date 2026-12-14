@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+// oxlint-disable-next-line no-restricted-imports -- sets the run's TMPDIR; must read the real tmpdir
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach } from 'vitest';
@@ -8,11 +9,13 @@ import { afterEach } from 'vitest';
 // own remote dev containers — exports AGENT_DEVICE_DAEMON_BASE_URL and
 // AGENT_DEVICE_DAEMON_AUTH_TOKEN pointing at a live daemon. Production
 // flag-default resolution folds those into every command's input and connection
-// config (resolveConfigBackedFlagDefaults -> readEnvFlagDefaults, and the daemon
+// config (resolveConfigDefaults -> readEnvFlagDefaults, and the daemon
 // client's own env fallbacks), so a configured host silently diverges from CI:
 // tests that assert an exact command input/config shape gain phantom
 // daemonBaseUrl/daemonAuthToken keys, and daemon-client tests take the remote
 // path ("Remote daemon is unavailable") instead of the local one they exercise.
+//
+// An HTTP auth hook likewise makes a local daemon treat every HTTP caller as remote.
 //
 // CI runs with these unset. Delete them here so a configured host matches CI.
 // Tests that genuinely need them assign their own value or pass an explicit env
@@ -21,6 +24,8 @@ import { afterEach } from 'vitest';
 const AMBIENT_DAEMON_ENV_VARS = [
   'AGENT_DEVICE_DAEMON_BASE_URL',
   'AGENT_DEVICE_DAEMON_AUTH_TOKEN',
+  'AGENT_DEVICE_HTTP_AUTH_HOOK',
+  'AGENT_DEVICE_HTTP_AUTH_EXPORT',
 ] as const;
 
 for (const name of AMBIENT_DAEMON_ENV_VARS) {

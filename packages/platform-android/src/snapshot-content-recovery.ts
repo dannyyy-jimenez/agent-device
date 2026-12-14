@@ -4,8 +4,9 @@ import { hasAndroidSystemChromeProvenance } from '@agent-device/contracts/androi
 import { classifyAndroidAlertIdentifier } from './alert-detection.ts';
 import type { AndroidSnapshotBackendMetadata } from './snapshot-types.ts';
 import { androidUiNodes, type AndroidUiNodeMetadata } from './ui-hierarchy.ts';
+import { ANDROID_WINDOW_TYPE_APPLICATION } from './ui-hierarchy-node.ts';
+import { isAndroidForegroundWindow } from './ui-hierarchy-visibility.ts';
 
-const ANDROID_WINDOW_TYPE_APPLICATION = 1;
 const MAX_REPORTED_WINDOW_TYPES = 8;
 const MIN_FOREGROUND_APP_MEANINGFUL_NODES = 2;
 const MIN_INPUT_METHOD_MEANINGFUL_NODES = 2;
@@ -44,10 +45,19 @@ export function classifyAndroidHelperContent(
   xml: string,
   metadata: AndroidSnapshotBackendMetadata,
   options: { foregroundAppPackage?: string } = {},
-): AndroidHelperContentClassification {
+): AndroidHelperContentClassification & { foregroundWindowPackage?: string } {
   if (metadata.backend !== 'android-helper') return { outcome: 'ok' };
-
   const summary = summarizeAndroidHelperXml(xml, options.foregroundAppPackage);
+  const content = classifyAndroidHelperSummary(summary, metadata);
+  return summary.foregroundWindow
+    ? { ...content, foregroundWindowPackage: summary.foregroundWindow.packageName }
+    : content;
+}
+
+function classifyAndroidHelperSummary(
+  summary: AndroidHelperXmlSummary,
+  metadata: AndroidSnapshotBackendMetadata,
+): AndroidHelperContentClassification {
   if (isEmptyHelperOutput(summary, metadata)) {
     return unusable(
       summary,
@@ -107,7 +117,7 @@ function unusable(
 function isScreenOwnedByMeaningfulSystemSurface(summary: AndroidHelperXmlSummary): boolean {
   return (
     summary.windowRootCount > 0 &&
-    summary.applicationWindowRootCount === 0 &&
+    summary.applicationWindowRootCount === summary.systemApplicationWindowRootCount &&
     summary.activeSystemSurfaceMeaningfulNodeCount >= MIN_SYSTEM_SURFACE_MEANINGFUL_NODES
   );
 }
@@ -189,6 +199,8 @@ type AndroidHelperXmlSummary = {
   systemUiNodeCount: number;
   windowRootCount: number;
   applicationWindowRootCount: number;
+  /** Application windows owned by the framework, such as ResolverActivity and ChooserActivity. */
+  systemApplicationWindowRootCount: number;
   activeSystemSurfaceMeaningfulNodeCount: number;
   meaningfulNodeCount: number;
   applicationMeaningfulNodeCount: number;
@@ -199,11 +211,17 @@ type AndroidHelperXmlSummary = {
   foregroundAppPackage?: string;
   foregroundAppMeaningfulNodeCount?: number;
   windowTypes: number[];
+  /**
+   * The non-system application window the presentation keeps as foreground: active or focused, at
+   * the highest layer. A stale application window under it is not foreground.
+   */
+  foregroundWindow?: { packageName: string; layer: number };
 };
 
 type AndroidHelperXmlSummaryState = Omit<AndroidHelperXmlSummary, 'windowTypes'> & {
   currentWindowType?: number;
   currentWindowActiveOrFocused?: boolean;
+  currentWindowSystemOwned?: boolean;
   windowTypes: Set<number>;
 };
 
@@ -228,6 +246,7 @@ function createAndroidHelperXmlSummaryState(
     systemUiNodeCount: 0,
     windowRootCount: 0,
     applicationWindowRootCount: 0,
+    systemApplicationWindowRootCount: 0,
     activeSystemSurfaceMeaningfulNodeCount: 0,
     meaningfulNodeCount: 0,
     applicationMeaningfulNodeCount: 0,
@@ -270,11 +289,24 @@ function recordAndroidHelperWindowNode(
 
   summary.currentWindowType = node.windowType;
   summary.currentWindowActiveOrFocused = node.windowActive === true || node.windowFocused === true;
+  summary.currentWindowSystemOwned = isExplicitAndroidSystemPackage(node.packageName);
   summary.windowRootCount += 1;
   summary.windowTypes.add(node.windowType);
   if (node.windowType === ANDROID_WINDOW_TYPE_APPLICATION) {
     summary.applicationWindowRootCount += 1;
+    if (summary.currentWindowSystemOwned) summary.systemApplicationWindowRootCount += 1;
+    else recordAndroidForegroundWindow(summary, node);
   }
+}
+
+function recordAndroidForegroundWindow(
+  summary: AndroidHelperXmlSummaryState,
+  node: AndroidUiNodeMetadata,
+): void {
+  if (node.packageName === null || !isAndroidForegroundWindow(node)) return;
+  const layer = node.windowLayer ?? -1;
+  if (summary.foregroundWindow && summary.foregroundWindow.layer >= layer) return;
+  summary.foregroundWindow = { packageName: node.packageName, layer };
 }
 
 function recordAndroidHelperMeaningfulNode(
@@ -306,10 +338,14 @@ function recordMeaningfulWindowOwnership(
   }
 }
 
+// Framework activities such as the share sheet's ChooserActivity and ResolverActivity run in an
+// application window owned by the `android` package (Android 13 and older, and some AOSP builds),
+// so they count as a system surface rather than as missing app content.
 function isInActiveSystemSurfaceWindow(summary: AndroidHelperXmlSummaryState): boolean {
   return (
     summary.currentWindowType !== undefined &&
-    summary.currentWindowType !== ANDROID_WINDOW_TYPE_APPLICATION &&
+    (summary.currentWindowType !== ANDROID_WINDOW_TYPE_APPLICATION ||
+      summary.currentWindowSystemOwned === true) &&
     summary.currentWindowActiveOrFocused === true
   );
 }
@@ -345,6 +381,7 @@ function finalizeAndroidHelperXmlSummary(
     systemUiNodeCount: summary.systemUiNodeCount,
     windowRootCount: summary.windowRootCount,
     applicationWindowRootCount: summary.applicationWindowRootCount,
+    systemApplicationWindowRootCount: summary.systemApplicationWindowRootCount,
     activeSystemSurfaceMeaningfulNodeCount: summary.activeSystemSurfaceMeaningfulNodeCount,
     meaningfulNodeCount: summary.meaningfulNodeCount,
     applicationMeaningfulNodeCount: summary.applicationMeaningfulNodeCount,
@@ -359,6 +396,7 @@ function finalizeAndroidHelperXmlSummary(
         }
       : {}),
     windowTypes: [...summary.windowTypes].sort((a, b) => a - b).slice(0, MAX_REPORTED_WINDOW_TYPES),
+    ...(summary.foregroundWindow ? { foregroundWindow: summary.foregroundWindow } : {}),
   };
 }
 

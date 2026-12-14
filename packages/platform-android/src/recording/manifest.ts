@@ -21,7 +21,19 @@ export type AndroidRecordingDescriptor = Readonly<{
   recordOnlySession: boolean;
   activeSessionApp?: ScreenRecordingStartInput['activeSessionApp'];
   exportQuality?: ScreenRecordingStartInput['exportQuality'];
+  fps?: number;
   transportMode: 'local' | 'transport-composed';
+  /**
+   * The kernel boot id read once the first recorder was confirmed running. A device that answers
+   * for another completed boot no longer runs that recorder (ADR 0040). A descriptor without it
+   * proves no boot, so its recording stays retryable.
+   */
+  recorderBootId?: string;
+  /**
+   * When the recording started, as its marker states it. A stop that has only its record's journal
+   * left reads it here to serve the same timeline.
+   */
+  startedAt?: number;
 }>;
 
 export type NativeChunk = Readonly<{
@@ -46,6 +58,7 @@ export type NativeManifest = Readonly<{
   recordOnlySession: boolean;
   activeSessionApp?: ScreenRecordingStartInput['activeSessionApp'];
   exportQuality?: ScreenRecordingStartInput['exportQuality'];
+  fps?: number;
   transportMode: 'local' | 'transport-composed';
   chunks: readonly NativeChunk[];
   pendingRemotePath?: string;
@@ -82,10 +95,30 @@ export const androidScreenRecordingDescriptorCodec = Object.freeze({
               : {
                   exportQuality: body.exportQuality as AndroidRecordingDescriptor['exportQuality'],
                 }),
+            ...(body.fps === undefined ? {} : { fps: body.fps }),
+            ...(body.recorderBootId === undefined ? {} : { recorderBootId: body.recorderBootId }),
+            ...(body.startedAt === undefined ? {} : { startedAt: body.startedAt }),
           }),
         } as const)
       : ({ status: 'invalid', message: 'Invalid Android screen-recording descriptor' } as const),
 });
+
+/**
+ * The requested recording options, carried unchanged by every durable record of the recording: an
+ * option recorded in one place and not another would make that record disagree about what was asked.
+ */
+export function recordingRequestFields(input: ScreenRecordingStartInput) {
+  return {
+    outputPath: input.outputPath,
+    ...(input.clientOutputPath === undefined ? {} : { clientOutputPath: input.clientOutputPath }),
+    scope: input.scope,
+    showTouches: input.showTouches,
+    recordOnlySession: input.recordOnlySession,
+    ...(input.activeSessionApp === undefined ? {} : { activeSessionApp: input.activeSessionApp }),
+    ...(input.exportQuality === undefined ? {} : { exportQuality: input.exportQuality }),
+    ...(input.fps === undefined ? {} : { fps: input.fps }),
+  };
+}
 
 export function createNativeManifest(
   device: DeviceInfo,
@@ -103,13 +136,7 @@ export function createNativeManifest(
     sessionId: input.sessionId,
     deviceId: device.id,
     startedAt,
-    outputPath: input.outputPath,
-    ...(input.clientOutputPath === undefined ? {} : { clientOutputPath: input.clientOutputPath }),
-    scope: input.scope,
-    showTouches: input.showTouches,
-    recordOnlySession: input.recordOnlySession,
-    ...(input.activeSessionApp === undefined ? {} : { activeSessionApp: input.activeSessionApp }),
-    ...(input.exportQuality === undefined ? {} : { exportQuality: input.exportQuality }),
+    ...recordingRequestFields(input),
     chunks,
     ...(pendingRemotePath === undefined ? {} : { pendingRemotePath }),
     transportMode,
@@ -163,6 +190,7 @@ export function nativeManifestMatchesDescriptor(
     manifest.recordOnlySession === descriptor.recordOnlySession &&
     JSON.stringify(manifest.activeSessionApp) === JSON.stringify(descriptor.activeSessionApp) &&
     manifest.exportQuality === descriptor.exportQuality &&
+    manifest.fps === descriptor.fps &&
     manifest.transportMode === descriptor.transportMode &&
     (manifest.completion === undefined ||
       completionMatchesDescriptor(manifest.completion, descriptor))

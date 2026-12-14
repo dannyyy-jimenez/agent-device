@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { PUBLIC_COMMANDS } from '@agent-device/command-registry/catalog';
-import { readDaemonInfo } from '../../../src/daemon-client/daemon-client-metadata.ts';
-import { resolveDaemonPaths } from '../../../src/daemon/config.ts';
+import { readRegisteredDaemon } from '@agent-device/daemon-client';
+import { resolveDaemonPaths } from '@agent-device/daemon-contracts/daemon-resolution';
 import {
   collectPagedEventTimeline,
   type EventTimelinePage,
@@ -44,6 +44,7 @@ async function assertMetrics(context: LiveContext): Promise<void> {
 async function assertLogs(context: LiveContext): Promise<void> {
   const started = await runStep(context, 'start Android fixture logcat stream', ['logs', 'start']);
   assert.equal(started.json?.data?.started, true, JSON.stringify(started.json));
+  assert.equal(started.json?.data?.relaunched, undefined, JSON.stringify(started.json));
   assert.ok(fs.existsSync(String(started.json?.data?.path)), JSON.stringify(started.json));
   const inspected = await runStep(context, 'inspect Android fixture logcat stream', [
     'logs',
@@ -110,7 +111,7 @@ async function assertBatchAndEvents(context: LiveContext): Promise<void> {
     JSON.stringify([
       {
         command: 'get',
-        input: { format: 'text', target: { kind: 'selector', selector: 'id="dismiss-notice"' } },
+        input: { format: 'text', selector: 'id="dismiss-notice"' },
       },
       {
         command: 'is',
@@ -203,7 +204,7 @@ async function downloadDaemonArtifact(
     env: context.env,
     projectRoot: process.cwd(),
   });
-  const daemon = readDaemonInfo(daemonPaths.infoPath);
+  const daemon = await readRegisteredDaemon(daemonPaths);
   assert.ok(daemon?.httpPort, `daemon HTTP metadata unavailable at ${daemonPaths.infoPath}`);
   const response = await fetch(
     `http://127.0.0.1:${daemon.httpPort}/artifacts/${encodeURIComponent(artifactId)}`,

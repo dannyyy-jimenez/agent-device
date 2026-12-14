@@ -9,24 +9,32 @@ import {
   assertElementText,
   assertElementTextAfterScrolling,
   assertJsonContains,
+  assertWaitSelector,
   assertWaitText,
 } from './live-assertions.ts';
+import { waitForDeepLinkDestination } from './live-deep-link-destination.ts';
 import { clearStateLaunchUrlMaestroFlow } from './live-fixtures.ts';
 import { type LiveContext, runStep, verifyBehavior, verifyCommand } from './live-harness.ts';
 
 const C = PUBLIC_COMMANDS;
 const ALERT_WAIT_TIMEOUT = String(DEFAULT_ALERT_TIMEOUT_MS);
 const FIXTURE_HOME_TITLE = 'Agent Device Tester';
+// The first wait may pay the runner's 45 s startup budget before its first capture.
+const COLD_RUNNER_WAIT_TIMEOUT_MS = 60_000;
 const AUTOMATION_DEEP_LINK =
   'agent-device-test-app:///automation?event=cold.start&payload=%7B%22source%22%3A%22deep-link%22%7D';
 
 async function observeFixtureHome(context: LiveContext) {
-  await assertWaitText(context, FIXTURE_HOME_TITLE);
+  await assertWaitText(context, FIXTURE_HOME_TITLE, {
+    debug: true,
+    timeoutMs: COLD_RUNNER_WAIT_TIMEOUT_MS,
+  });
   const snapshot = await runStep(context, 'capture fixture home', [
     'snapshot',
     '-i',
     '-s',
     FIXTURE_HOME_TITLE,
+    '--debug',
   ]);
   const nodes = Array.isArray(snapshot.json?.data?.nodes) ? snapshot.json.data.nodes : [];
   assert.ok(
@@ -57,6 +65,7 @@ export async function assertAutomationInput(context: LiveContext): Promise<void>
     'open',
     context.appId,
     '--relaunch',
+    '--debug',
   ]);
   assertJsonContains(opened, context.appId, 'open response should retain fixture identity');
   const runnerLogPath = opened.json?.data?.runnerLogPath;
@@ -75,36 +84,19 @@ export async function assertAutomationInput(context: LiveContext): Promise<void>
   verifyCommand(context, C.snapshot, 'interactive fixture tree exposes its stable title');
   verifyCommand(context, C.open, 'cold launch exposes the fixture UI through snapshot and wait');
 
-  await openAutomationDeepLink(context, 'cold launch fixture through a deep link');
-  await acceptDeepLinkConfirmationIfPresent(context);
-  await assertWaitText(context, 'Automation lab');
-  await assertElementText(context, 'id="automation-event-name"', 'cold.start');
-  await assertElementText(context, 'id="automation-event-payload"', '{"source":"deep-link"}');
-  await assertClearStateLaunchUrl(context);
-  await runStep(context, 'navigate onward from cold deep link', [
-    'click',
-    'id="automation-continue-catalog"',
-  ]);
-  await runStep(context, 'wait for exact catalog destination', [
-    'wait',
-    'id="catalog-title"',
-    '10000',
-  ]);
-  verifyBehavior(
-    context,
-    'cold-start-deep-link-navigation',
-    'launchApp(clearState) removed a seeded data canary, rendered the stored deep route and payload, and continued into the fixture catalog',
-  );
-
   await runStep(context, 'wait for settings tab target', ['wait', 'label="Settings"', '10000']);
   await runStep(context, 'open settings tab', ['click', 'label="Settings"']);
-  await assertWaitText(context, 'Settings');
+  // The tab label and the "Open automation lab" button satisfy text waits before navigation lands.
+  await assertWaitSelector(context, 'id="settings-title"');
   await runStep(context, 'open automation route', ['click', 'id="open-automation-lab"']);
-  await assertWaitText(context, 'Automation lab');
+  await assertWaitSelector(context, 'id="automation-title"');
   verifyCommand(context, C.click, 'selector click opens the automation route');
 
+  await assertWaitSelector(context, 'id="automation-open-sheet" visible=true');
   await runStep(context, 'open fixture sheet', ['click', 'id="automation-open-sheet"']);
-  await assertWaitText(context, 'Automation sheet');
+  // The lab's "Open automation sheet" label satisfies a text wait, and the sheet's own controls
+  // exist while it still slides in. Only the marker that onShow renders proves the presentation ended.
+  await assertWaitSelector(context, 'id="automation-sheet-presented"');
   await runStep(context, 'close fixture sheet', ['click', 'id="automation-close-sheet"']);
   await assertWaitText(context, 'Automation lab');
   const absentSheet = await runStep(context, 'assert closed fixture sheet is absent', [
@@ -206,8 +198,30 @@ export async function assertAutomationInput(context: LiveContext): Promise<void>
   verifyCommand(context, C.alert, 'alert wait/get/dismiss/accept produce both fixture outcomes');
 
   await runStep(context, 'return from automation route', ['back']);
-  await assertWaitText(context, 'Settings');
+  await assertWaitSelector(context, 'id="settings-title"');
   verifyCommand(context, C.back, 'back returns from automation route to Settings');
+}
+
+export async function assertColdDeepLinkNavigation(context: LiveContext): Promise<void> {
+  await openAutomationDeepLink(context, 'cold launch fixture through a deep link');
+  await waitForDeepLinkDestination(context, ['text', 'Automation lab']);
+  await assertElementText(context, 'id="automation-event-name"', 'cold.start');
+  await assertElementText(context, 'id="automation-event-payload"', '{"source":"deep-link"}');
+  await assertClearStateLaunchUrl(context);
+  await runStep(context, 'navigate onward from cold deep link', [
+    'click',
+    'id="automation-continue-catalog"',
+  ]);
+  await runStep(context, 'wait for exact catalog destination', [
+    'wait',
+    'id="catalog-title"',
+    '10000',
+  ]);
+  verifyBehavior(
+    context,
+    'cold-start-deep-link-navigation',
+    'launchApp(clearState) removed a seeded data canary, rendered the stored deep route and payload, and continued into the fixture catalog',
+  );
 }
 
 async function assertClearStateLaunchUrl(context: LiveContext): Promise<void> {
@@ -244,34 +258,15 @@ async function assertClearStateLaunchUrl(context: LiveContext): Promise<void> {
   await assertElementText(context, 'id="automation-event-payload"', '{"source":"deep-link"}');
 }
 
-export async function acceptDeepLinkConfirmationIfPresent(context: LiveContext): Promise<void> {
-  const destination = await runStep(
-    context,
-    'wait for deep-link destination before inspecting system UI',
-    ['wait', 'text', 'Automation lab', '2500'],
-    { allowFailure: true },
-  );
-  if (destination.status === 0) return;
-
-  const alert = await runStep(context, 'inspect delayed deep-link system alert', ['alert', 'get'], {
-    allowFailure: true,
-  });
-  if (alert.status !== 0) return;
-  const alertInfo = alert.json?.data;
-  assert.match(String(alertInfo?.message), /^Open in\b/, JSON.stringify(alert.json));
-  assert.ok(
-    Array.isArray(alertInfo?.items) && alertInfo.items.includes('Open'),
-    JSON.stringify(alert.json),
-  );
-  await runStep(context, 'accept deep-link confirmation', ['alert', 'accept']);
-}
-
 async function openAutomationDeepLink(context: LiveContext, step: string): Promise<void> {
+  // --debug keeps the open's own request log, which is where a held launch URL's alert read, the
+  // post-open observation verdict and any re-hand-off are visible when this step fails.
   await runStep(context, step, [
     'open',
     context.appId,
     '--relaunch',
     '--launch-url',
     AUTOMATION_DEEP_LINK,
+    '--debug',
   ]);
 }

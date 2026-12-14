@@ -1,0 +1,258 @@
+import { SessionCoordinator } from '../../../../core/session-store.ts';
+import assert from 'node:assert/strict';
+import { test } from 'vitest';
+import { publishOpenSession } from '../session-open-state.ts';
+import { makeSessionStore } from './session-open-runtime.fixtures.ts';
+import { NO_BOOT_PROOF } from '../../../../__tests__/support/boot-ownership-fixtures.ts';
+import type { CloseBootOwnership } from '../../../../core/session-state.ts';
+import {
+  authoringPublication,
+  makeIosSession,
+} from '../../../../__tests__/support/session-factories.ts';
+import { IOS_SIMULATOR } from '@agent-device/test-kit';
+import { isSessionRecording } from '../../../../core/session-script-publication-capability.ts';
+
+// --- #1533: a re-open cannot resurrect a terminal authoring lifecycle ---
+//
+// This surface used to decide recording on its own (`existingSession.recordSession || saveScript`),
+// which is how an ABORTED lifecycle came back to life on a third `open --save-script`. Recording is
+// now derived from the lifecycle, so the only thing left to pin here is that a re-open carries the
+// publication state through untouched — it has no arming decision to get wrong.
+
+function reopen(existingSession: ReturnType<typeof makeIosSession>) {
+  const store = makeSessionStore();
+  const ref = store.publish(existingSession.name, existingSession);
+  return store.requireCurrent(
+    publishOpenSession({
+      req: { token: 't', command: 'open', positionals: [], session: existingSession.name },
+      sessionStore: store,
+      sessionName: existingSession.name,
+      existingRef: ref,
+      device: IOS_SIMULATOR,
+      surface: 'app',
+      appBundleId: 'com.example.other',
+      bootOwnership: NO_BOOT_PROOF,
+    }),
+  );
+}
+
+test('#1533: a re-open leaves an aborted authoring lifecycle aborted, and not recording', () => {
+  const aborted = makeIosSession('s', { scriptPublication: authoringPublication('aborted') });
+
+  const next = reopen(aborted);
+
+  assert.deepEqual(next.scriptPublication, authoringPublication('aborted'));
+  assert.equal(isSessionRecording(next), false);
+});
+
+test('a re-open carries an armed authoring lifecycle through unchanged', () => {
+  const armed = makeIosSession('s', { scriptPublication: authoringPublication('armed') });
+
+  const next = reopen(armed);
+
+  assert.deepEqual(next.scriptPublication, authoringPublication('armed'));
+  assert.equal(isSessionRecording(next), true);
+});
+
+test('a re-open of a session that never armed records nothing', () => {
+  const next = reopen(makeIosSession('s'));
+
+  assert.equal(next.scriptPublication, undefined);
+  assert.equal(isSessionRecording(next), false);
+});
+
+test('a targeted re-open of an attached app takes ownership, so close terminates it again', () => {
+  const attached = makeIosSession('s', {
+    appBundleId: 'com.example.app',
+    appProvenance: 'attached',
+  });
+
+  const next = reopen(attached);
+
+  assert.equal(next.appBundleId, 'com.example.other');
+  assert.equal(next.appProvenance, undefined);
+});
+
+// --- #4162: the boot-ownership fact belongs to the open that published it ---
+//
+// Ownership survives reopens of the same target. A replacement owns only its own boot.
+
+/** One open of a fresh session under the given ownership answer. */
+function firstOpen(bootOwnership: CloseBootOwnership) {
+  const store = makeSessionStore();
+  return publishOpenSession({
+    req: firstOpenRequest(store),
+    sessionStore: store,
+    sessionName: 's',
+    device: IOS_SIMULATOR,
+    surface: 'app',
+    bootOwnership,
+  }).session;
+}
+
+test('#4162: an open whose selection reported the boot records it on the new session', () => {
+  assert.equal(firstOpen('inferred').bootedByOpen, true);
+});
+
+test('an open whose boot step proved the boot records it on the new session', () => {
+  assert.equal(firstOpen('proved').bootedByOpen, true);
+});
+
+test.each(['none', 'disproved'] as const)(
+  '#4162: an open whose selection reported no boot records nothing: %s',
+  (bootOwnership) => {
+    assert.equal(firstOpen(bootOwnership).bootedByOpen, undefined);
+  },
+);
+
+const bootOwnershipFacts: readonly (true | undefined)[] = [true, undefined];
+
+test.each([false, true])('replacement target owns only its own boot: %s', (replacementBooted) => {
+  const store = makeSessionStore();
+  const existing = makeIosSession('s', { bootedByOpen: true });
+  const ref = store.publish(existing.name, existing);
+  const next = store.requireCurrent(
+    publishOpenSession({
+      req: { token: 't', command: 'open', positionals: [], session: existing.name },
+      sessionStore: store,
+      sessionName: existing.name,
+      existingRef: ref,
+      device: { ...IOS_SIMULATOR, id: 'replacement-simulator' },
+      surface: 'app',
+      bootOwnership: replacementBooted ? 'inferred' : 'none',
+    }),
+  );
+  assert.equal(next.bootedByOpen, replacementBooted ? true : undefined);
+});
+
+test.each(bootOwnershipFacts)(
+  '#4162: a re-open that reports a boot owns the device from then on',
+  (bootedByOpen) => {
+    const store = makeSessionStore();
+    const existing = makeIosSession('s', bootedByOpen === undefined ? {} : { bootedByOpen });
+    const ref = store.publish(existing.name, existing);
+
+    const next = store.requireCurrent(
+      publishOpenSession({
+        req: { token: 't', command: 'open', positionals: [], session: existing.name },
+        sessionStore: store,
+        sessionName: existing.name,
+        existingRef: ref,
+        device: IOS_SIMULATOR,
+        surface: 'app',
+        bootOwnership: 'inferred',
+      }),
+    );
+
+    assert.equal(next.bootedByOpen, true);
+  },
+);
+
+test.each(bootOwnershipFacts)(
+  '#4162: a re-open that reports no boot leaves the ownership unchanged',
+  (bootedByOpen) => {
+    const store = makeSessionStore();
+    const existing = makeIosSession('s', bootedByOpen === undefined ? {} : { bootedByOpen });
+    const ref = store.publish(existing.name, existing);
+
+    const next = store.requireCurrent(
+      publishOpenSession({
+        req: { token: 't', command: 'open', positionals: [], session: existing.name },
+        sessionStore: store,
+        sessionName: existing.name,
+        existingRef: ref,
+        device: IOS_SIMULATOR,
+        surface: 'app',
+        bootOwnership: NO_BOOT_PROOF,
+      }),
+    );
+
+    assert.equal(next.bootedByOpen, bootedByOpen);
+  },
+);
+
+test('#4791: an open the platform disproved records no boot and the reason close reports', () => {
+  const store = makeSessionStore();
+  const next = publishOpenSession({
+    req: firstOpenRequest(store),
+    sessionStore: store,
+    sessionName: 's',
+    device: IOS_SIMULATOR,
+    surface: 'app',
+    bootOwnership: 'disproved',
+  }).session;
+
+  assert.equal(next.bootedByOpen, undefined);
+  assert.equal(next.bootOwnerUnverified, true);
+});
+
+test('#4791: a re-open that proves its own boot clears the earlier disproved one', () => {
+  const store = makeSessionStore();
+  const existing = makeIosSession('s', { bootOwnerUnverified: true });
+  const ref = store.publish(existing.name, existing);
+
+  const next = store.requireCurrent(
+    publishOpenSession({
+      req: { token: 't', command: 'open', positionals: [], session: existing.name },
+      sessionStore: store,
+      sessionName: existing.name,
+      existingRef: ref,
+      device: IOS_SIMULATOR,
+      surface: 'app',
+      bootOwnership: 'proved',
+    }),
+  );
+
+  // The device went down and this open really brought it up: close owes the stop, not the warning.
+  assert.equal(next.bootedByOpen, true);
+  assert.equal(next.bootOwnerUnverified, undefined);
+});
+
+test('#4791: a re-open that proves nothing keeps the disproved boot on record', () => {
+  // The same foreign boot is still running — readiness finds it up and answers nothing new — so a
+  // later plain close must keep warning about it, whether this re-open then succeeds or fails.
+  const store = makeSessionStore();
+  const existing = makeIosSession('s', { bootOwnerUnverified: true });
+  const ref = store.publish(existing.name, existing);
+
+  const next = store.requireCurrent(
+    publishOpenSession({
+      req: { token: 't', command: 'open', positionals: [], session: existing.name },
+      sessionStore: store,
+      sessionName: existing.name,
+      existingRef: ref,
+      device: IOS_SIMULATOR,
+      surface: 'app',
+      bootOwnership: NO_BOOT_PROOF,
+    }),
+  );
+
+  assert.equal(next.bootOwnerUnverified, true);
+});
+
+test('#4791: a disproved re-open cannot take back a boot an earlier open of the same device proved', () => {
+  const store = makeSessionStore();
+  const existing = makeIosSession('s', { bootedByOpen: true });
+  const ref = store.publish(existing.name, existing);
+
+  const next = store.requireCurrent(
+    publishOpenSession({
+      req: { token: 't', command: 'open', positionals: [], session: existing.name },
+      sessionStore: store,
+      sessionName: existing.name,
+      existingRef: ref,
+      device: IOS_SIMULATOR,
+      surface: 'app',
+      bootOwnership: 'disproved',
+    }),
+  );
+
+  // Close stops on the preserved proof, so it must not also report a stop it withheld.
+  assert.equal(next.bootedByOpen, true);
+  assert.equal(next.bootOwnerUnverified, undefined);
+});
+
+function firstOpenRequest(store: ReturnType<typeof makeSessionStore>) {
+  const req = { token: 't', command: 'open', positionals: [], session: 's' };
+  return { ...req, internal: { openSlot: new SessionCoordinator(store).reserve(req, 's') } };
+}

@@ -3,15 +3,31 @@ import { AppError } from '@agent-device/kernel/errors';
 import type { DoctorCheck } from '@agent-device/contracts/observability';
 import type { HostDiagnosticsContext } from '@agent-device/contracts/host-diagnostics';
 import { firstOutputLine, TOOLCHAIN_TIMEOUT_MS } from '@agent-device/provision-kit/toolchain-probe';
-import { resolveVegaToolProvider } from './tool-provider.ts';
+import {
+  createVegaToolProvider,
+  hasScopedVegaToolProvider,
+  resolveVegaToolProvider,
+} from './tool-provider.ts';
+import type { VegaCommandRunner } from './command-host.ts';
+import type { VegaToolProvider } from '@agent-device/contracts/vega-tool-provider';
 
 type VegaInventoryProbe = Readonly<{
   devices: readonly DeviceInfo[];
   listedSerials: readonly string[];
 }>;
 
-export async function vegaToolchainCheck(context: HostDiagnosticsContext): Promise<DoctorCheck> {
-  const provider = resolveVegaToolProvider();
+/**
+ * The toolchain row `doctor --platform vega` reports. The probe runs over the plugin's own command
+ * route, so the version it reads is the CLI the plugin would spawn, and a CLI outside the host `PATH`
+ * still answers its own version. A provider the request scoped wins, as it does everywhere else.
+ */
+export async function vegaToolchainCheck(
+  context: HostDiagnosticsContext,
+  commands: VegaCommandRunner,
+): Promise<DoctorCheck> {
+  const provider: VegaToolProvider = hasScopedVegaToolProvider()
+    ? resolveVegaToolProvider()
+    : createVegaToolProvider(commands);
   if (!(await provider.isAvailable())) {
     return {
       id: 'toolchain',

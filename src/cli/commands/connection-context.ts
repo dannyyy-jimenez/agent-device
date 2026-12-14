@@ -5,7 +5,7 @@ import {
   hashRemoteConfigFile,
   readRemoteConnectionState,
   type RemoteConnectionState,
-} from '../../remote/remote-connection-state.ts';
+} from '@agent-device/remote/remote-connection-state';
 
 export type ConnectContext = {
   session: string;
@@ -24,7 +24,8 @@ export function resolveConnectContext(options: {
   // here lets an unrelated process adopt and overwrite another process's provider connection.
   // Unscoped connects therefore mint a new identity; deliberate reconnects name their session.
   const session = flags.session ?? createRemoteSessionName();
-  const previous = flags.session ? readRemoteConnectionState({ stateDir, session }) : null;
+  const previous =
+    flags.session !== undefined ? readRemoteConnectionState({ stateDir, session }) : null;
   return {
     session,
     previous,

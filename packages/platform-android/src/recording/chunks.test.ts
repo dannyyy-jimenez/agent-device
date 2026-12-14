@@ -4,9 +4,17 @@ import {
   androidRecordingDevice,
   recordingHost,
   recordingInput,
+  noVideoContainerRefusal,
   recordingProcess,
 } from './fixtures.ts';
-import { cleanupChunks, pullChunks, startChunkAt, stopChunk, stopOwnedChunks } from './chunks.ts';
+import {
+  AndroidRecordingArtifactLost,
+  cleanupChunks,
+  pullChunks,
+  startChunkAt,
+  stopChunk,
+  stopOwnedChunks,
+} from './chunks.ts';
 import { bindAndroidScreenRecordingRuntime } from './runtime.ts';
 
 const start = async (overrides: Record<string, unknown>) =>
@@ -64,6 +72,52 @@ test('returns secondary client paths, split/180s warnings, and skips chunked tou
   } finally {
     vi.useRealTimers();
   }
+});
+
+async function finishedWarning(params: {
+  rotate: boolean;
+  exitedBeforeStop: readonly string[];
+}): Promise<string | undefined> {
+  vi.useFakeTimers();
+  try {
+    let nextPid = 41;
+    const exited = new Set(params.exitedBeforeStop);
+    const runtime = await start({
+      start: async () => recordingProcess(String(++nextPid)),
+      inspect: async ({ pid }: { pid: string }) => (exited.has(pid) ? 'missing' : 'owned-alive'),
+      stop: async ({ pid }: { pid: string }) => {
+        if (exited.has(pid)) return 'already-missing' as const;
+        exited.add(pid);
+        return 'stopped' as const;
+      },
+    });
+    const started = await runtime.screenRecordingStart(recordingInput());
+    const handle = started.pendingHandle.transfer();
+    if (params.rotate) await vi.advanceTimersByTimeAsync(170_000);
+    const finishing = handle.finish();
+    await vi.advanceTimersByTimeAsync(1_000);
+    const outcome = await finishing;
+    expect(outcome.status).toBe('completed');
+    return outcome.status === 'completed' ? outcome.result.warning : undefined;
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+test('omits the 180s limit warning when only a rotated-out chunk exited before record stop', async () => {
+  // Rotation stops chunk 42, so it is already missing at record stop; chunk 43 is still recording.
+  const warning = await finishedWarning({ rotate: true, exitedBeforeStop: [] });
+  expect(warning).toContain('split into multiple MP4 chunks');
+  expect(warning).not.toContain('likely after reaching the 180s platform limit');
+});
+
+test('warns about the 180s limit when the last chunk exited before record stop', async () => {
+  await expect(finishedWarning({ rotate: false, exitedBeforeStop: ['42'] })).resolves.toContain(
+    'likely after reaching the 180s platform limit',
+  );
+  await expect(finishedWarning({ rotate: true, exitedBeforeStop: ['43'] })).resolves.toContain(
+    'likely after reaching the 180s platform limit',
+  );
 });
 
 test('continues through every owned chunk after a stop or removal failure', async () => {
@@ -131,6 +185,8 @@ test('rejects an invalid start identity without attempting a numeric PID stop', 
       return 'stopped' as const;
     },
     remove: async () => true,
+    readStartupFailure: async () => undefined,
+    discardStartupCapture: async () => {},
   } as never;
   await expect(
     startChunkAt(
@@ -219,28 +275,47 @@ test('retries a pulled MP4 until its moov is playable and retains remote evidenc
       } as never,
       chunk,
       '/tmp/capture.mp4',
+      async () => {},
     );
     await vi.advanceTimersByTimeAsync(2_000);
-    await expect(becomingPlayable).resolves.toEqual([{ index: 1, path: '/tmp/capture.mp4' }]);
+    await expect(becomingPlayable).resolves.toBeUndefined();
     expect(pulls).toBe(3);
 
-    pulls = 0;
-    const exhausted = pullChunks(
-      {
-        pullPlayable: async () => ({
-          stdout: '',
-          stderr: '',
-          exitCode: 0,
-          playable: (++pulls, false),
-        }),
-      } as never,
-      chunk,
-      '/tmp/capture.mp4',
-    );
-    const rejected = expect(exhausted).rejects.toThrow('playable Android recording');
-    await vi.advanceTimersByTimeAsync(2_000);
-    await rejected;
-    expect(pulls).toBe(3);
+    // A copy the validator could not confirm in time may still be a video, so it is not a loss; a
+    // copy the container check refuses on every pull is one.
+    const sniffs = {
+      'a validator timeout': async () => {},
+      'no video container': async () => {
+        throw noVideoContainerRefusal('/tmp/capture.collected.mp4');
+      },
+    };
+    for (const [answer, sniff] of Object.entries(sniffs)) {
+      pulls = 0;
+      const exhausted = pullChunks(
+        {
+          pullPlayable: async () => ({
+            stdout: '',
+            stderr: '',
+            exitCode: 0,
+            playable: (++pulls, false),
+          }),
+        } as never,
+        chunk,
+        '/tmp/capture.mp4',
+        sniff,
+      );
+      const rejected = exhausted.then(
+        () => 'resolved',
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(2_000);
+      const error = await rejected;
+      expect(error, answer).toBeInstanceOf(Error);
+      expect(error instanceof AndroidRecordingArtifactLost, answer).toBe(
+        answer === 'no video container',
+      );
+      expect(pulls).toBe(3);
+    }
   } finally {
     vi.useRealTimers();
   }

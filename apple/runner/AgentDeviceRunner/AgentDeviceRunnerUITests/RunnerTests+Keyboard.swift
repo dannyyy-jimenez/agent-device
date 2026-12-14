@@ -1,135 +1,355 @@
 import XCTest
+import AgentDeviceSnapshotPresentation
 
-private enum KeyboardDismissObservationTiming {
-  static let timeout: TimeInterval = 2
-  // #1542: dismissing the keyboard can trigger the host app's own content-offset
-  // adjustment (e.g. a ScrollView correcting the inset it grew to keep a focused
-  // field above the keyboard). That adjustment is a separate, unsynchronized
-  // animation the keyboard's own `waitForNonExistence` above knows nothing about:
-  // the keyboard AX element can vanish well before the app settles. The very next
-  // command is frequently a synthesized, AX-free drag (scroll/gesture — kept
-  // AX-free so it still works under #1105-family AX degradation), which has no
-  // XCTest quiescence wait of its own, so it can land mid-animation and net to
-  // zero. These bounds cap the settle wait this trades in.
-  // A spring-driven content-offset correction can pass through a near-zero-
-  // velocity inflection (the top of an overshoot) that two adjacent samples
-  // alone cannot distinguish from true rest. Requiring 3 consecutive matching
-  // samples demands ~2 full sample intervals of actual stillness before
-  // stopping early, so a momentary pause mid-animation cannot look settled.
-  static let settleTimeout: TimeInterval = 2.0
-  static let settleSampleInterval: TimeInterval = 0.15
-  static let settleRequiredConsecutiveMatches: Int = 3
+struct RunnerKeyboardPress: Codable {
+  let key: String
+  let modifiers: [String]
+
+#if os(iOS)
+  private static let namedKeys: [String: XCUIKeyboardKey] = [
+    "escape": .escape, "tab": .tab, "return": .return, "space": .space,
+    "delete": .delete, "forward-delete": .forwardDelete,
+    "left": .leftArrow, "right": .rightArrow, "up": .upArrow, "down": .downArrow,
+    "home": .home, "end": .end, "page-up": .pageUp, "page-down": .pageDown,
+  ]
+  private static let modifierFlags: [String: XCUIElement.KeyModifierFlags] = [
+    "command": .command, "shift": .shift, "control": .control, "option": .option,
+  ]
+
+  var xctestInput: (key: String, modifiers: XCUIElement.KeyModifierFlags)? {
+    let resolvedKey: String
+    if let namedKey = Self.namedKeys[key] {
+      resolvedKey = namedKey.rawValue
+    } else if key.utf8.count == 1, let byte = key.utf8.first, (33...126).contains(byte) {
+      resolvedKey = key
+    } else {
+      return nil
+    }
+    var flags: XCUIElement.KeyModifierFlags = []
+    for modifier in modifiers {
+      guard let flag = Self.modifierFlags[modifier], flags.insert(flag).inserted else {
+        return nil
+      }
+    }
+    return (resolvedKey, flags)
+  }
+#endif
 }
 
-// The mechanism that actually resigned the keyboard, disclosed to the caller
-// (#1598) so a response never claims "dismissed" without saying how — a
-// safe-area tap has a very different reliability/side-effect profile than
-// tapping the keyboard's own Done key, and callers need to know which one
-// fired.
-enum RunnerKeyboardDismissMechanism: String {
-  case dismissKey
+/// Keyboard coverage read from the capture's complete pre-projection root snapshot on iOS XCTest.
+/// Visible frames include the input assistant and share the nodes' normalized coordinate space.
+/// A complete scan with no keyboard establishes absence; projected or partial trees never do.
+enum RunnerKeyboardBandFact: Equatable {
+  case visible(CGRect)
+  case absent
+  case unmeasurable(String)
+
+  var payload: KeyboardBandFactPayload {
+    switch self {
+    case .visible(let frame):
+      return KeyboardBandFactPayload(
+        kind: "visible",
+        frame: SnapshotRect(
+          x: Double(frame.origin.x),
+          y: Double(frame.origin.y),
+          width: Double(frame.size.width),
+          height: Double(frame.size.height)
+        ),
+        reason: nil,
+        treeBound: true
+      )
+    case .absent:
+      return KeyboardBandFactPayload(kind: "absent", frame: nil, reason: nil, treeBound: true)
+    case .unmeasurable(let reason):
+      return KeyboardBandFactPayload(kind: "unmeasurable", frame: nil, reason: reason)
+    }
+  }
+
+  var logKind: String {
+    switch self {
+    case .visible: return "visible"
+    case .absent: return "absent"
+    case .unmeasurable: return "unmeasurable"
+    }
+  }
+
+  var logReason: String {
+    switch self {
+    case .visible, .absent: return "-"
+    case .unmeasurable(let reason): return reason
+    }
+  }
+}
+
+/// The reason codes a capture publishes beside `unmeasurable`. Key behavior travels on these, never
+/// on prose: a daemon log line and a `snapshot --json` reader have to agree on what `unmeasurable`
+/// meant without parsing a sentence.
+enum RunnerKeyboardBandReason {
+  /// The keyboard exists and reports no usable box. It is on screen — only its band is unknown, which
+  /// is not the same claim as `absent`.
+  static let unusableFrame = "keyboard-frame-unusable"
+  /// The captured-tree scan did not finish within its slice of the snapshot budget.
+  static let queryTimeout = "keyboard-frame-query-timeout"
+  /// No slice was left at all, so the read was never dispatched.
+  static let budgetExhausted = "capture-plan-budget-exhausted"
+}
+
+/// Classifies a complete capture's keyboard observation; failed or timed-out captures never call it.
+func runnerKeyboardBandFact(
+  exists: Bool,
+  frame: CGRect
+) -> RunnerKeyboardBandFact {
+  guard exists else { return .absent }
+  guard SnapshotGeometry.isPositiveFinite(frame) else {
+    return .unmeasurable(RunnerKeyboardBandReason.unusableFrame)
+  }
+  return .visible(frame)
+}
+
+private struct KeyboardBandProbeTimeout: Error {}
+
+extension RunnerTests {
+  /// The band the visible keyboard owns in the captured tree.
+  ///
+  /// Returns nil only where there is no iOS keyboard to look for. Every other outcome is stated,
+  /// including the ones where looking failed: a missing field would leave the daemon guessing which
+  /// tier answered, while a published `unmeasurable` names the reason where the band would have been.
+  ///
+  /// The tree and keyboard band describe the same capture, even if the live keyboard disappears.
+  /// Its own bounded main-thread hop preserves the existing budget and timeout evidence.
+  func captureKeyboardBandFact(snapshot: XCUIElementSnapshot, viewport: SnapshotViewport, deadline: Date) -> RunnerKeyboardBandFact? {
+#if os(iOS)
+    let slice = min(Self.keyboardBandProbeBudget, max(0, deadline.timeIntervalSinceNow))
+    guard slice > 0 else {
+      NSLog(
+        "AGENT_DEVICE_RUNNER_KEYBOARD_BAND_FACT kind=unmeasurable reason=%@ elapsedMs=0",
+        RunnerKeyboardBandReason.budgetExhausted
+      )
+      return .unmeasurable(RunnerKeyboardBandReason.budgetExhausted)
+    }
+    let startedAt = Date()
+    let fact: RunnerKeyboardBandFact
+    do {
+      fact = try runMainThreadWork(
+        "keyboard_band",
+        timeout: slice,
+        timeoutError: { KeyboardBandProbeTimeout() }
+      ) {
+        self.keyboardBandFact(snapshot: snapshot, viewport: viewport)
+      }
+    } catch {
+      fact = .unmeasurable(RunnerKeyboardBandReason.queryTimeout)
+    }
+    NSLog(
+      "AGENT_DEVICE_RUNNER_KEYBOARD_BAND_FACT kind=%@ reason=%@ elapsedMs=%d",
+      fact.logKind,
+      fact.logReason,
+      Int(Date().timeIntervalSince(startedAt) * 1000)
+    )
+    return fact
+#else
+    return nil
+#endif
+  }
+
+  private func keyboardBandFact(snapshot: XCUIElementSnapshot, viewport: SnapshotViewport) -> RunnerKeyboardBandFact {
+    // A live exists/frame pair can race keyboard dismissal after the tree was captured.
+    var pending: [(XCUIElementSnapshot, SnapshotGeometrySpace, String?)] = [(snapshot, .appOrientation, nil)]
+    var keyboardFrame: CGRect?
+    var assistantFrame = CGRect.null
+    var sawKeyboard = false
+    while let (node, inheritedSpace, parentType) = pending.popLast() {
+      let type = elementTypeName(node.elementType)
+      let space = SnapshotGeometrySpace.space(
+        reportedType: type,
+        parentType: parentType,
+        reportedFrame: node.frame,
+        inheritedFrom: inheritedSpace,
+        viewport: viewport
+      )
+      let frame = space.orientedFrame(of: node.frame)
+      if node.elementType == .keyboard {
+        sawKeyboard = true
+        // A stale keyboard in another window must not hide a valid captured keyboard.
+        if SnapshotGeometry.isPositiveFinite(node.frame), SnapshotGeometry.isPositiveFinite(frame) {
+          keyboardFrame = keyboardFrame.map { $0.union(frame) } ?? frame
+        }
+      } else if SnapshotKeyboardSurface.isInputAssistant(type: type, identifier: node.identifier),
+        SnapshotGeometry.isPositiveFinite(node.frame), SnapshotGeometry.isPositiveFinite(frame) {
+        assistantFrame = assistantFrame.union(frame)
+      }
+      pending.append(contentsOf: node.children.map { ($0, space, type) })
+    }
+    guard let keyboardFrame else {
+      return sawKeyboard
+        ? .unmeasurable(RunnerKeyboardBandReason.unusableFrame)
+        : runnerKeyboardBandFact(exists: false, frame: .zero)
+    }
+    return runnerKeyboardBandFact(exists: true, frame: keyboardFrame.union(assistantFrame))
+  }
 }
 
 extension RunnerTests {
   func isKeyboardVisible(app: XCUIApplication) -> Bool {
-    return visibleKeyboardFrame(app: app) != nil
+    visibleKeyboardFrame(app: app) != nil
   }
 
-  func dismissKeyboard(
-    app: XCUIApplication
-  ) -> (wasVisible: Bool, dismissed: Bool, visible: Bool, mechanism: RunnerKeyboardDismissMechanism?) {
-    let keyboard = app.keyboards.firstMatch
-    let wasVisible = isKeyboardVisible(app: app)
-    guard wasVisible else {
-      return (wasVisible: false, dismissed: false, visible: false, mechanism: nil)
-    }
-
-#if os(tvOS)
-    _ = pressTvRemote(.menu)
-    sleepFor(0.2)
-    let visible = isKeyboardVisible(app: app)
-    return (wasVisible: true, dismissed: !visible, visible: visible, mechanism: visible ? nil : .dismissKey)
-#else
-    if tapKeyboardDismissControl(app: app) {
-      _ = keyboard.waitForNonExistence(timeout: KeyboardDismissObservationTiming.timeout)
-      waitForScreenshotStability(
-        timeout: KeyboardDismissObservationTiming.settleTimeout,
-        sampleInterval: KeyboardDismissObservationTiming.settleSampleInterval,
-        requiredConsecutiveMatches: KeyboardDismissObservationTiming.settleRequiredConsecutiveMatches
+  @MainActor
+  func keyboardStatus(app: XCUIApplication) -> RunnerKeyboardStatus? {
+#if os(iOS)
+    var result: RunnerKeyboardStatus?
+    let (issues, exception) = holdingRecordedIssues {
+      let keyboard = app.keyboards.firstMatch
+      guard keyboard.exists else {
+        result = .hidden
+        return
+      }
+      guard let snapshot = try? keyboard.snapshot() else { return }
+      let displaySize: CGSize?
+      let orientation: Int
+      if requestLitPanel != nil {
+        guard let panel = try? requireRequestLitPanelSurface(app: app) else { return }
+        displaySize = panel.geometry.panelNativeSize
+        orientation = panel.geometry.orientation
+      } else {
+        displaySize = soleDisplayPortraitSize()
+        orientation = capturedInterfaceOrientation(app: app)
+      }
+      let keys = observedKeyboardKeys(in: snapshot)
+      result = RunnerKeyboardStatus.observed(
+        keyboardFrame: snapshot.frame,
+        keys: keys,
+        nativeDisplaySize: displaySize,
+        interfaceOrientation: orientation
       )
-      let visible = isKeyboardVisible(app: app)
-      return (wasVisible: true, dismissed: !visible, visible: visible, mechanism: visible ? nil : .dismissKey)
     }
-
-    // #1606 review P1 (twice): generic background-tap dismissal is
-    // deliberately UNSUPPORTED. No geometry or role query can prove a
-    // coordinate is side-effect-free — a full-screen unlabeled Pressable is
-    // indistinguishable from an inert backdrop, so a "safe-area" tap can
-    // navigate or submit while reporting a successful dismiss. The dismiss
-    // key is the only mechanism the runner can vouch for.
-    return (wasVisible: true, dismissed: false, visible: isKeyboardVisible(app: app), mechanism: nil)
+    for issue in issues {
+      NSLog("AGENT_DEVICE_RUNNER_KEYBOARD_STATUS_ISSUE=%@", issue.compactDescription)
+    }
+    if let exception { NSLog("AGENT_DEVICE_RUNNER_KEYBOARD_STATUS_EXCEPTION=%@", exception) }
+    return issues.isEmpty && exception == nil ? result : nil
+#else
+    return .hidden
 #endif
   }
 
+#if os(iOS)
+  private func observedKeyboardKeys(in keyboard: XCUIElementSnapshot) -> [RunnerKeyboardStatus.ObservedKeyboardKey] {
+    var keys: [RunnerKeyboardStatus.ObservedKeyboardKey] = []
+    var pending = keyboard.children
+    while let node = pending.popLast() {
+      pending.append(contentsOf: node.children)
+      guard node.elementType == .key || node.elementType == .button else { continue }
+      keys.append(.init(label: node.label, identifier: node.identifier, frame: node.frame, isKey: node.elementType == .key))
+    }
+    return keys
+  }
+#endif
 
-  // AX-free on purpose (screenshot bytes, not the accessibility tree) so it holds
-  // under the same AX degradation the synthesized gesture lane is built to survive.
-  // Bounded and self-terminating: returns as soon as `requiredConsecutiveMatches`
-  // consecutive samples match, so an already-settled screen (the common case)
-  // pays close to nothing. The stopping decision itself
-  // (`runnerScreenshotStabilitySettled`) is a pure function of the samples taken
-  // so far, so it is unit-testable without a real screenshot pipeline; this loop
-  // is the thin, untestable I/O shell around it.
-  private func waitForScreenshotStability(
-    timeout: TimeInterval,
-    sampleInterval: TimeInterval,
-    requiredConsecutiveMatches: Int
-  ) {
-    let deadline = Date().addingTimeInterval(timeout)
-    var samples: [Data?] = [screenshotFingerprintForStabilityCheck()]
-    while Date() < deadline {
-      sleepFor(sampleInterval)
-      samples.append(screenshotFingerprintForStabilityCheck())
-      if runnerScreenshotStabilitySettled(samples, requiredConsecutiveMatches: requiredConsecutiveMatches) {
-        return
-      }
+  /// `returnKey` is the Return key the refusing status observed: where Return itself ends the edit,
+  /// the hint names `keyboard enter` and what it will do. Dismiss never presses Return (#4644).
+  func keyboardDismissRefusal(returnKey: RunnerKeyboardReturnKey?) -> ErrorPayload {
+    let dismissal = "Inspect the screen and press the visible Hide Keyboard key or an app control that ends editing. If the app supports interactive dismissal, use gesture pan to drag a finger down from inside its scrollable content and check the keyboard state again."
+    return ErrorPayload(
+      code: RunnerWireErrorCode.keyboardDismissUnavailable,
+      message: "The Apple runner cannot dismiss this keyboard automatically",
+      hint: [Self.keyboardReturnEndsEditingHint(returnKey), dismissal].compactMap { $0 }.joined(separator: " ")
+    )
+  }
+
+  static func keyboardReturnEndsEditingHint(_ returnKey: RunnerKeyboardReturnKey?) -> String? {
+    switch returnKey {
+    case .search: return "To submit this search, run keyboard enter."
+    case .go: return "To submit this field, run keyboard enter (Return is Go)."
+    case .done: return "To finish editing, run keyboard enter (Return is Done)."
+    case .send: return "keyboard enter would send this message (Return is Send); run it only to send."
+    default: return nil
     }
   }
 
-  private func screenshotFingerprintForStabilityCheck() -> Data? {
-    guard let image = captureRunnerFrame() else { return nil }
-    return runnerPngData(for: image)
+  var keyboardPressUnsupported: Response {
+    unsupportedResponse(message: "Hardware key presses require iOS or iPadOS", hint: nil)
   }
 
-  func pressKeyboardReturn(app: XCUIApplication) -> (wasVisible: Bool, pressed: Bool, visible: Bool) {
-#if os(tvOS)
-    return (wasVisible: false, pressed: pressTvRemote(.select), visible: false)
-#elseif os(iOS)
-    let wasVisible = isKeyboardVisible(app: app)
-    if tapKeyboardReturnControl(app: app) {
-      sleepFor(0.2)
-      return (wasVisible: wasVisible, pressed: true, visible: isKeyboardVisible(app: app))
-    }
+  var keyboardPressInvalidArgs: Response {
+    Response(ok: false, error: ErrorPayload(
+      code: RunnerWireErrorCode.invalidArgs,
+      message: "keyboardPress requires a supported key and distinct supported modifiers"
+    ))
+  }
 
-    var typed = false
-    let exceptionMessage = RunnerObjCExceptionCatcher.catchException({
-      app.typeText(XCUIKeyboardKey.return.rawValue)
-      typed = true
-    })
-    if let exceptionMessage {
-      NSLog(
-        "AGENT_DEVICE_RUNNER_KEYBOARD_RETURN_IGNORED_EXCEPTION=%@",
-        exceptionMessage
-      )
-      if let singleTarget = singleTextEntryElement(app: app) {
-        return pressKeyboardReturn(on: singleTarget, app: app, wasVisible: wasVisible)
-      }
-      return (wasVisible: wasVisible, pressed: false, visible: isKeyboardVisible(app: app))
+  var keyboardPressAppUnavailable: Response {
+    Response(ok: false, error: ErrorPayload(
+      code: RunnerWireErrorCode.keyboardPressAppUnavailable,
+      message: "Could not confirm the session app can receive the key",
+      hint: "Check for a system prompt and bring the session app to the foreground before retrying."
+    ))
+  }
+
+  @MainActor
+  func executeKeyboardPress(
+    command: Command,
+    app: XCUIApplication,
+    appBundleId: String?
+  ) -> Response {
+#if os(iOS)
+    guard let input = command.keyboardPress?.xctestInput else { return keyboardPressInvalidArgs }
+    guard let requestedApp = command.appBundleId?.trimmedNonEmpty,
+      requestedApp == appBundleId, app.state == .runningForeground
+    else {
+      return keyboardPressAppUnavailable
     }
-    sleepFor(0.2)
-    return (wasVisible: wasVisible, pressed: typed, visible: isKeyboardVisible(app: app))
+    var verified = false
+    withBoundedInteractionIdleTimeoutIfSupported(app, waits: .bothSkipped) {
+      // A prompt may appear after the probe. XCTest must not answer it on our behalf.
+      withUIInterruptionHandlingDisabledIfSupported(app) {
+        let (issues, exception) = holdingRecordedIssues {
+          app.typeKey(input.key, modifierFlags: input.modifiers)
+        }
+        if let exception { NSLog("AGENT_DEVICE_RUNNER_KEYBOARD_PRESS_EXCEPTION=%@", exception) }
+        for issue in issues {
+          NSLog("AGENT_DEVICE_RUNNER_KEYBOARD_PRESS_ISSUE=%@", issue.compactDescription)
+        }
+        verified = issues.isEmpty && exception == nil
+      }
+    }
+    guard verified else {
+      return Response(ok: false, error: ErrorPayload(
+        code: RunnerWireErrorCode.keyboardPressUnverified,
+        message: "Could not confirm the key reached the app",
+        hint: "Check the app before retrying."
+      ))
+    }
+    return Response(ok: true, data: DataPayload(message: "keyboardPress"))
 #else
-    return (wasVisible: false, pressed: false, visible: false)
+    return keyboardPressUnsupported
+#endif
+  }
+
+  var keyboardReturnRefusal: ErrorPayload {
+    ErrorPayload(
+      code: RunnerWireErrorCode.keyboardReturnUnavailable,
+      message: "Could not confirm Return was sent to the focused input",
+      hint: "Check the screen before retrying. Focus the intended input before sending Return, or press the app's submit control explicitly."
+    )
+  }
+
+  func pressKeyboardReturn(app: XCUIApplication) -> Bool {
+#if os(tvOS)
+    return pressTvRemote(.select)
+#elseif os(iOS)
+    // XCTest reports absent focus through an issue. Any issue leaves dispatch uncertain,
+    // so report failure without invalidating the session the caller needs to observe the app.
+    let (issues, exception) = holdingRecordedIssues {
+      app.typeText(XCUIKeyboardKey.return.rawValue)
+    }
+    if let exception { NSLog("AGENT_DEVICE_RUNNER_KEYBOARD_RETURN_EXCEPTION=%@", exception) }
+    for issue in issues {
+      NSLog("AGENT_DEVICE_RUNNER_KEYBOARD_RETURN_ISSUE=%@", issue.compactDescription)
+    }
+    return issues.isEmpty && exception == nil
+#else
+    return false
 #endif
   }
 
@@ -146,189 +366,4 @@ extension RunnerTests {
     return nil
 #endif
   }
-
-  private func pressKeyboardReturn(
-    on element: XCUIElement,
-    app: XCUIApplication,
-    wasVisible: Bool
-  ) -> (wasVisible: Bool, pressed: Bool, visible: Bool) {
-#if os(iOS)
-    let exceptionMessage = RunnerObjCExceptionCatcher.catchException({
-      element.tap()
-      element.typeText(XCUIKeyboardKey.return.rawValue)
-    })
-    if let exceptionMessage {
-      NSLog(
-        "AGENT_DEVICE_RUNNER_KEYBOARD_RETURN_TARGET_IGNORED_EXCEPTION=%@",
-        exceptionMessage
-      )
-      return (wasVisible: wasVisible, pressed: false, visible: isKeyboardVisible(app: app))
-    }
-    sleepFor(0.2)
-    return (wasVisible: wasVisible, pressed: true, visible: isKeyboardVisible(app: app))
-#else
-    return (wasVisible: wasVisible, pressed: false, visible: false)
-#endif
-  }
-
-  private func singleTextEntryElement(app: XCUIApplication) -> XCUIElement? {
-#if os(iOS)
-    let matches = safely("KEYBOARD_RETURN_TEXT_ENTRY_QUERY", []) {
-      app.descendants(matching: .any).allElementsBoundByIndex.filter { element in
-        guard element.exists else { return false }
-        switch element.elementType {
-        case .textField, .secureTextField, .searchField, .textView:
-          return true
-        default:
-          return false
-        }
-      }
-    }
-    return matches.count == 1 ? matches[0] : nil
-#else
-    return nil
-#endif
-  }
-
-  private func tapKeyboardDismissControl(app: XCUIApplication) -> Bool {
-#if os(tvOS)
-    return false
-#else
-    guard let keyboardFrame = visibleKeyboardFrame(app: app) else {
-      return false
-    }
-    for label in ["Hide keyboard", "Dismiss keyboard", "Done"] {
-      let candidates = [
-        app.keyboards.buttons[label],
-        app.keyboards.keys[label],
-        app.keyboards.toolbars.buttons[label],
-      ]
-      if let hittable = candidates.first(where: { $0.exists && $0.isHittable }) {
-        hittable.tap()
-        return true
-      }
-
-      let toolbarButtonPredicate = NSPredicate(
-        format: "label == %@ OR identifier == %@",
-        label,
-        label
-      )
-      let toolbarButtons = app.descendants(matching: .button)
-        .matching(toolbarButtonPredicate)
-        .allElementsBoundByIndex
-      if let hittable = toolbarButtons.first(where: {
-        $0.exists && $0.isHittable && isKeyboardAccessoryControl($0, keyboardFrame: keyboardFrame)
-      }) {
-        hittable.tap()
-        return true
-      }
-    }
-    return false
-#endif
-  }
-
-  private func tapKeyboardReturnControl(app: XCUIApplication) -> Bool {
-#if os(iOS)
-    for label in ["return", "Return", "Enter", "Go", "Search", "Next", "Done", "Send", "Join"] {
-      let candidates = [
-        app.keyboards.buttons[label],
-        app.keyboards.keys[label],
-      ]
-      if let hittable = candidates.first(where: { $0.exists && $0.isHittable }) {
-        hittable.tap()
-        return true
-      }
-    }
-#endif
-    return false
-  }
-
-  private func isKeyboardAccessoryControl(_ element: XCUIElement, keyboardFrame: CGRect) -> Bool {
-    let frame = element.frame
-    guard !frame.isEmpty && !keyboardFrame.isEmpty else {
-      return false
-    }
-    return frame.intersects(keyboardFrame) || abs(frame.maxY - keyboardFrame.minY) <= 80
-  }
 }
-
-/// True once the `requiredConsecutiveMatches` most recent samples are all present
-/// and byte-identical — i.e. the screen held still across that whole run of
-/// polls, not just the last two. A spring-driven content-offset correction can
-/// pass through a near-zero-velocity inflection that two adjacent samples alone
-/// cannot distinguish from true rest; requiring a longer run of matches demands
-/// real elapsed stillness before stopping early. `nil` entries (a screenshot
-/// capture that failed) never count toward a match, so a flaky capture cannot
-/// look like stability; the caller's bounded loop still terminates on its
-/// deadline regardless.
-func runnerScreenshotStabilitySettled(
-  _ samples: [Data?],
-  requiredConsecutiveMatches: Int
-) -> Bool {
-  guard requiredConsecutiveMatches >= 2, samples.count >= requiredConsecutiveMatches else {
-    return false
-  }
-  let window = samples.suffix(requiredConsecutiveMatches)
-  guard let first = window.first, let firstData = first else { return false }
-  return window.allSatisfy { $0 == firstData }
-}
-
-#if AGENT_DEVICE_RUNNER_UNIT_TESTS
-extension RunnerTests {
-  func testRunnerScreenshotStabilitySettledNeedsEnoughSamples() {
-    XCTAssertFalse(runnerScreenshotStabilitySettled([], requiredConsecutiveMatches: 3))
-    XCTAssertFalse(runnerScreenshotStabilitySettled([Data([1])], requiredConsecutiveMatches: 3))
-    let frame = Data([1, 2, 3])
-    XCTAssertFalse(
-      runnerScreenshotStabilitySettled([frame, frame], requiredConsecutiveMatches: 3)
-    )
-  }
-
-  func testRunnerScreenshotStabilitySettledTrueWhenWindowMatches() {
-    let frame = Data([1, 2, 3])
-    XCTAssertTrue(
-      runnerScreenshotStabilitySettled([Data([9]), frame, frame, frame], requiredConsecutiveMatches: 3)
-    )
-  }
-
-  func testRunnerScreenshotStabilitySettledFalseOnMidWindowMismatch() {
-    // A momentary pause (two matching samples) followed by resumed movement
-    // must not read as settled: the 3-sample window still spans the mismatch.
-    let frame = Data([1, 2, 3])
-    let moved = Data([4, 5, 6])
-    XCTAssertFalse(
-      runnerScreenshotStabilitySettled([frame, frame, moved], requiredConsecutiveMatches: 3)
-    )
-  }
-
-  func testRunnerScreenshotStabilitySettledFalseOnFailedCapture() {
-    // A nil sample (failed screenshot) never counts as a match, even against
-    // other nils — an unverifiable run must not look "stable".
-    XCTAssertFalse(runnerScreenshotStabilitySettled([nil, nil, nil], requiredConsecutiveMatches: 3))
-    let frame = Data([1, 2, 3])
-    XCTAssertFalse(
-      runnerScreenshotStabilitySettled([frame, frame, nil], requiredConsecutiveMatches: 3)
-    )
-  }
-
-  func testRunnerScreenshotStabilitySettledOnlyLooksAtTheTrailingWindow() {
-    // An older mismatch before the trailing window must not block settlement
-    // once the required run of most-recent samples agrees.
-    let frame = Data([9])
-    XCTAssertTrue(
-      runnerScreenshotStabilitySettled(
-        [Data([1]), Data([2]), frame, frame, frame],
-        requiredConsecutiveMatches: 3
-      )
-    )
-  }
-
-  func testRunnerScreenshotStabilitySettledRejectsDegenerateRequirement() {
-    // Fewer than 2 required matches would make any single sample "settled" —
-    // guard against a misconfigured caller rather than silently no-op the wait.
-    XCTAssertFalse(
-      runnerScreenshotStabilitySettled([Data([1])], requiredConsecutiveMatches: 1)
-    )
-  }
-}
-#endif

@@ -21,9 +21,22 @@
 		20EA2EDD2F2CFC7C001CF0EF /* AgentDeviceRunnerUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AgentDeviceRunnerUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		20EA2EF02F2CFC7C001CF0EF /* Exceptions for "AgentDeviceRunner" folder in "AgentDeviceRunner" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = 20EA2EC52F2CFC7B001CF0EF /* AgentDeviceRunner */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		20EA2EC82F2CFC7B001CF0EF /* AgentDeviceRunner */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				20EA2EF02F2CFC7C001CF0EF /* Exceptions for "AgentDeviceRunner" folder in "AgentDeviceRunner" target */,
+			);
 			path = AgentDeviceRunner;
 			sourceTree = "<group>";
 		};
@@ -352,6 +365,14 @@
 				DEVELOPMENT_TEAM = 2S799L9W4M;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = AgentDeviceRunner/Info.plist;
+				"INFOPLIST_FILE[sdk=macosx*]" = "";
+				"INFOPLIST_FILE[sdk=watchsimulator*]" = "";
+				"INFOPLIST_KEY_WKApplication[sdk=watchsimulator*]" = YES;
+				"INFOPLIST_KEY_WKWatchOnly[sdk=watchsimulator*]" = YES;
+				// The SwiftUI watch host replaces the Objective-C UIKit host on watchOS only.
+				EXCLUDED_SOURCE_FILE_NAMES = AgentDeviceRunnerWatchApp.swift;
+				"EXCLUDED_SOURCE_FILE_NAMES[sdk=watchsimulator*]" = "";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = NO;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -372,9 +393,10 @@
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
 				SWIFT_VERSION = 5.0;
-					SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator appletvos appletvsimulator xros xrsimulator";
-					TARGETED_DEVICE_FAMILY = "1,2,3,7";
+					SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator appletvos appletvsimulator xros xrsimulator watchsimulator";
+					TARGETED_DEVICE_FAMILY = "1,2,3,4,7";
 					TVOS_DEPLOYMENT_TARGET = 15.6;
+					WATCHOS_DEPLOYMENT_TARGET = 10.0;
 			};
 			name = Debug;
 		};
@@ -386,6 +408,14 @@
 				DEVELOPMENT_TEAM = 2S799L9W4M;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = AgentDeviceRunner/Info.plist;
+				"INFOPLIST_FILE[sdk=macosx*]" = "";
+				"INFOPLIST_FILE[sdk=watchsimulator*]" = "";
+				"INFOPLIST_KEY_WKApplication[sdk=watchsimulator*]" = YES;
+				"INFOPLIST_KEY_WKWatchOnly[sdk=watchsimulator*]" = YES;
+				// The SwiftUI watch host replaces the Objective-C UIKit host on watchOS only.
+				EXCLUDED_SOURCE_FILE_NAMES = AgentDeviceRunnerWatchApp.swift;
+				"EXCLUDED_SOURCE_FILE_NAMES[sdk=watchsimulator*]" = "";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = NO;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -406,9 +436,10 @@
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
 				SWIFT_VERSION = 5.0;
-					SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator appletvos appletvsimulator xros xrsimulator";
-					TARGETED_DEVICE_FAMILY = "1,2,3,7";
+					SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator appletvos appletvsimulator xros xrsimulator watchsimulator";
+					TARGETED_DEVICE_FAMILY = "1,2,3,4,7";
 					TVOS_DEPLOYMENT_TARGET = 15.6;
+					WATCHOS_DEPLOYMENT_TARGET = 10.0;
 			};
 			name = Release;
 		};
@@ -419,6 +450,14 @@
 					CODE_SIGN_STYLE = Automatic;
 					CURRENT_PROJECT_VERSION = 1;
 					DEVELOPMENT_TEAM = 2S799L9W4M;
+					// The shared full-screen rule lives in apple/snapshot-bridge beside the runner
+					// project. The first path resolves it in a checkout; the second resolves it in
+					// an installed npm package, where the project sits under dist/ and the header
+					// ships at the package root. The unused entry is inert.
+					HEADER_SEARCH_PATHS = (
+						"$(SRCROOT)/../../snapshot-bridge",
+						"$(SRCROOT)/../../../../apple/snapshot-bridge",
+					);
 					GENERATE_INFOPLIST_FILE = YES;
 					IPHONEOS_DEPLOYMENT_TARGET = 15.6;
 					MACOSX_DEPLOYMENT_TARGET = 13.0;
@@ -431,9 +470,10 @@
 				SWIFT_OBJC_BRIDGING_HEADER = "AgentDeviceRunnerUITests/AgentDeviceRunnerUITests-Bridging-Header.h";
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
 				SWIFT_VERSION = 5.0;
-					SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator appletvos appletvsimulator xros xrsimulator";
-					TARGETED_DEVICE_FAMILY = "1,2,3,7";
+					SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator appletvos appletvsimulator xros xrsimulator watchsimulator";
+					TARGETED_DEVICE_FAMILY = "1,2,3,4,7";
 					TVOS_DEPLOYMENT_TARGET = 15.6;
+					WATCHOS_DEPLOYMENT_TARGET = 10.0;
 				TEST_TARGET_NAME = AgentDeviceRunner;
 			};
 			name = Debug;
@@ -445,6 +485,11 @@
 					CODE_SIGN_STYLE = Automatic;
 					CURRENT_PROJECT_VERSION = 1;
 					DEVELOPMENT_TEAM = 2S799L9W4M;
+					// Keep HEADER_SEARCH_PATHS in step with the Debug configuration above.
+					HEADER_SEARCH_PATHS = (
+						"$(SRCROOT)/../../snapshot-bridge",
+						"$(SRCROOT)/../../../../apple/snapshot-bridge",
+					);
 					GENERATE_INFOPLIST_FILE = YES;
 					IPHONEOS_DEPLOYMENT_TARGET = 15.6;
 					MACOSX_DEPLOYMENT_TARGET = 13.0;
@@ -457,9 +502,10 @@
 				SWIFT_OBJC_BRIDGING_HEADER = "AgentDeviceRunnerUITests/AgentDeviceRunnerUITests-Bridging-Header.h";
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
 				SWIFT_VERSION = 5.0;
-					SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator appletvos appletvsimulator xros xrsimulator";
-					TARGETED_DEVICE_FAMILY = "1,2,3,7";
+					SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator appletvos appletvsimulator xros xrsimulator watchsimulator";
+					TARGETED_DEVICE_FAMILY = "1,2,3,4,7";
 					TVOS_DEPLOYMENT_TARGET = 15.6;
+					WATCHOS_DEPLOYMENT_TARGET = 10.0;
 				TEST_TARGET_NAME = AgentDeviceRunner;
 			};
 			name = Release;

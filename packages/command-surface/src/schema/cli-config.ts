@@ -1,0 +1,341 @@
+import type { CliFlags } from '@agent-device/contracts/command';
+import { parseDevicePinSelector, type DevicePin } from '@agent-device/contracts/device';
+import fs from 'node:fs';
+import path from 'node:path';
+import { AppError } from '@agent-device/kernel/errors';
+import { isRecord } from '@agent-device/kernel/record';
+import { mergeDefinedFlags } from './merge-flags.ts';
+import { type FlagKey } from '@agent-device/command-registry/flag-types';
+import { projectConfigFlagKeys } from '@agent-device/command-registry/flag-registry';
+import { resolveUserConfigPath, resolveUserPath } from '@agent-device/host-kit/path-resolution';
+import {
+  getConfigurableOptionSpecs,
+  getOptionSpec,
+  parseOptionValueFromSource,
+} from './option-schema.ts';
+import { RETIRED_SCREENSHOT_MAX_SIZE } from '@agent-device/contracts/capture';
+import { type EnvMap } from '@agent-device/kernel/source-value';
+import type { DaemonLockPolicy } from '@agent-device/kernel/contracts';
+import { PLATFORM_SELECTORS, type PlatformSelector } from '@agent-device/kernel/device';
+
+type ConfigDefaults = {
+  flags: Partial<CliFlags>;
+  devicePin?: DevicePin;
+};
+
+export function resolveConfigDefaults(options: {
+  command: string | null;
+  cwd: string;
+  cliFlags: CliFlags;
+  env: EnvMap;
+}): ConfigDefaults & { configFileFlags: Partial<CliFlags> } {
+  const configFileFlags: Partial<CliFlags> = {};
+  let devicePin: DevicePin | undefined;
+  for (const entry of resolveConfigPaths(options.cwd, options.cliFlags.config, options.env)) {
+    const parsed = loadSingleConfigFile(entry, options.command);
+    mergeDefinedFlags(configFileFlags, parsed.flags);
+    if (parsed.devicePin) devicePin = parsed.devicePin;
+  }
+  const flags = { ...configFileFlags };
+  if (options.command !== 'help' && !options.cliFlags.help) {
+    mergeDefinedFlags(flags, readEnvFlagDefaults(options.env, options.command));
+  }
+  if (devicePin) mergeDefinedFlags(flags, devicePin.selector);
+  return { flags, configFileFlags, ...(devicePin && { devicePin }) };
+}
+
+type ConfigFileSource = DevicePin['source']['kind'];
+
+type ConfigPath = { path: string; required: boolean; source: ConfigFileSource };
+
+// Project config is repository-controlled, so a flag stays operator-only unless its
+// own declaration sets `projectConfig: true`. This set derives from those declarations;
+// admitting a new key to ./agent-device.json edits the declaration, not this file.
+const PROJECT_CONFIG_FLAG_KEYS = projectConfigFlagKeys();
+
+function resolveConfigPaths(
+  cwd: string,
+  explicitCliConfigPath: string | undefined,
+  env: EnvMap,
+): ConfigPath[] {
+  const explicitConfig = explicitCliConfigPath ?? env.AGENT_DEVICE_CONFIG;
+  if (explicitConfig) {
+    return [
+      { path: resolveInputPath(explicitConfig, cwd, env), required: true, source: 'explicit' },
+    ];
+  }
+  return [
+    { path: resolveUserConfigPath(env), required: false, source: 'user' },
+    { path: path.resolve(cwd, 'agent-device.json'), required: false, source: 'project' },
+  ];
+}
+
+function resolveInputPath(inputPath: string, cwd: string, env: EnvMap): string {
+  return resolveUserPath(inputPath, { cwd, env });
+}
+
+function loadSingleConfigFile(entry: ConfigPath, command: string | null): ConfigDefaults {
+  const { path: filePath, required } = entry;
+  if (!fs.existsSync(filePath)) {
+    if (required) {
+      throw new AppError('INVALID_ARGS', `Config file not found: ${filePath}`);
+    }
+    return { flags: {} };
+  }
+
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (error) {
+    throw new AppError('INVALID_ARGS', `Failed to read config file: ${filePath}`, {
+      cause: error instanceof Error ? error.message : String(error),
+    });
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new AppError('INVALID_ARGS', `Invalid JSON in config file: ${filePath}`, {
+      cause: error instanceof Error ? error.message : String(error),
+    });
+  }
+
+  if (!isRecord(parsed)) {
+    throw new AppError('INVALID_ARGS', `Config file must contain a JSON object: ${filePath}`);
+  }
+
+  const { devicePin, ...flagDefaults } = parsed;
+  if (command === 'connect') delete flagDefaults.target;
+  const defaults: ConfigDefaults = {
+    flags: parseConfigObject(flagDefaults, { source: entry.source, label: configFileLabel(entry) }),
+  };
+  if (devicePin !== undefined) {
+    defaults.devicePin = {
+      selector: parseDevicePinSelector(devicePin, configFileLabel(entry)),
+      source: { kind: entry.source, path: entry.path },
+    };
+  }
+  return defaults;
+}
+
+function configFileLabel(entry: ConfigPath): string {
+  return `${entry.source === 'project' ? 'project ' : ''}config file ${entry.path}`;
+}
+
+// The `record` config key was released (v0.21.10) as a project/user-config default, but
+// the repair-segment exclusion it feeds needs per-invocation provenance a config default
+// cannot carry. The key is retired: `--record` stays a per-invocation flag, and a config
+// file or environment still naming the key fails with this migration guidance rather
+// than silently doing nothing.
+const RETIRED_RECORD_CONFIG_KEY = {
+  flagKey: 'record',
+  envVar: 'AGENT_DEVICE_RECORD',
+  migration:
+    '--record is per-invocation only: pass --record on the command, or record: true in the SDK/MCP call, to keep a corrective read in a healed script',
+} as const;
+
+// Removed config keys, each with the guidance that replaces it.
+const RETIRED_CONFIG_KEY_MIGRATIONS: Readonly<Record<string, string>> = {
+  [RETIRED_RECORD_CONFIG_KEY.flagKey]: `${RETIRED_RECORD_CONFIG_KEY.migration}.`,
+  [RETIRED_SCREENSHOT_MAX_SIZE.flagKey]:
+    'use "screenshotScale" (0.01-1) to downscale screenshots. Recordings capture at native resolution.',
+  installSource:
+    'pass a download URL to install-from-source <url>. For a GitHub Actions artifact, see agent-device help remote.',
+};
+
+function parseConfigObject(
+  source: Record<string, unknown>,
+  origin: { source: ConfigFileSource; label: string },
+): Partial<CliFlags> {
+  const flags: Partial<CliFlags> = {};
+  const entries = Object.entries(source).filter(
+    ([key]) => key !== 'plugins' || origin.source !== 'user',
+  );
+  for (const [rawKey, rawValue] of entries) {
+    const migration = Object.hasOwn(RETIRED_CONFIG_KEY_MIGRATIONS, rawKey)
+      ? RETIRED_CONFIG_KEY_MIGRATIONS[rawKey]
+      : undefined;
+    if (migration) {
+      throw new AppError(
+        'INVALID_ARGS',
+        `Config key "${rawKey}" in ${origin.label} was removed; ${migration}`,
+      );
+    }
+    const key = rawKey as FlagKey;
+    const spec = getOptionSpec(key);
+    if (!spec) {
+      throw new AppError('INVALID_ARGS', `Unknown config key "${rawKey}" in ${origin.label}.`);
+    }
+    if (!spec.configurable) {
+      throw new AppError(
+        'INVALID_ARGS',
+        `Config key "${rawKey}" is not allowed in ${origin.label}. This key is not supported in config files.`,
+      );
+    }
+    if (origin.source === 'project' && !PROJECT_CONFIG_FLAG_KEYS.has(key)) {
+      throw new AppError(
+        'INVALID_ARGS',
+        `Config key "${rawKey}" is not allowed in ${origin.label}. Move it to ~/.agent-device/config.json, pass it with --config or AGENT_DEVICE_CONFIG, or provide it through CLI flags/environment variables.`,
+      );
+    }
+    (flags as Record<string, unknown>)[key] = parseOptionValueFromSource(
+      spec,
+      rawValue,
+      origin.label,
+      rawKey,
+    );
+  }
+  return flags;
+}
+
+// Commands that honored AGENT_DEVICE_SCREENSHOT_MAX_SIZE in released versions.
+// A stale env var must fail closed for them (sizing must not silently vanish)
+// while every other command keeps working.
+const RETIRED_MAX_SIZE_ENV_COMMANDS = new Set(['screenshot', 'record']);
+
+function readEnvFlagDefaults(env: EnvMap, command: string | null): Partial<CliFlags> {
+  if (
+    command !== null &&
+    getOptionSpec(RETIRED_RECORD_CONFIG_KEY.flagKey)?.supportsCommand(command) === true &&
+    typeof env[RETIRED_RECORD_CONFIG_KEY.envVar] === 'string' &&
+    env[RETIRED_RECORD_CONFIG_KEY.envVar]!.trim().length > 0
+  ) {
+    throw new AppError(
+      'INVALID_ARGS',
+      `${RETIRED_RECORD_CONFIG_KEY.envVar} was removed; ${RETIRED_RECORD_CONFIG_KEY.migration}.`,
+    );
+  }
+  const retiredEnvValue = env[RETIRED_SCREENSHOT_MAX_SIZE.envVar];
+  if (
+    command !== null &&
+    RETIRED_MAX_SIZE_ENV_COMMANDS.has(command) &&
+    typeof retiredEnvValue === 'string' &&
+    retiredEnvValue.trim().length > 0
+  ) {
+    throw new AppError(
+      'INVALID_ARGS',
+      `${RETIRED_SCREENSHOT_MAX_SIZE.envVar} was removed. ${RETIRED_SCREENSHOT_MAX_SIZE.migration[command === 'record' ? 'record' : 'screenshot']}`,
+    );
+  }
+  const flags: Partial<CliFlags> = {};
+  for (const spec of getConfigurableOptionSpecs(command)) {
+    if (command === 'connect' && spec.key === 'target') continue;
+    const envValue = spec.env.names
+      .map((name) => ({ name, value: env[name] }))
+      .find((entry) => typeof entry.value === 'string' && entry.value.trim().length > 0);
+    if (!envValue) continue;
+    (flags as Record<string, unknown>)[spec.key] = parseOptionValueFromSource(
+      spec,
+      envValue.value as string,
+      `environment variable ${envValue.name}`,
+      envValue.name,
+    );
+  }
+  return flags;
+}
+
+/**
+ * The session lock and default platform a request carries (`meta.lockPolicy`, `meta.lockPlatform`).
+ * One policy for every caller: the CLI passes its parsed flags, and the MCP and AI SDK executor
+ * passes only the operator's environment and config defaults, never a value from tool input.
+ */
+export type BindingSettings = {
+  defaultPlatform?: CliFlags['platform'];
+  lockPolicy?: DaemonLockPolicy;
+};
+
+type BindingPolicyOverrides = Pick<Partial<CliFlags>, 'sessionLock'>;
+
+type LockableFlags = Pick<
+  Partial<CliFlags>,
+  | 'platform'
+  | 'target'
+  | 'device'
+  | 'udid'
+  | 'serial'
+  | 'iosSimulatorDeviceSet'
+  | 'androidDeviceAllowlist'
+>;
+
+type BindingOptions = {
+  env: EnvMap;
+  policyOverrides?: BindingPolicyOverrides;
+  configuredPlatform?: CliFlags['platform'];
+  configuredSession?: string;
+  inheritedPlatform?: CliFlags['platform'];
+};
+
+export function applyDefaultPlatformBinding<T extends LockableFlags>(
+  flags: T,
+  options: BindingOptions,
+): T {
+  const settings = resolveBindingSettings(options);
+  const nextFlags = { ...flags };
+
+  if (settings.defaultPlatform && nextFlags.platform === undefined) {
+    nextFlags.platform = settings.defaultPlatform as T['platform'];
+  }
+
+  return nextFlags;
+}
+
+export function resolveBindingSettings(options: BindingOptions): BindingSettings {
+  const { env } = options;
+  const defaultPlatform =
+    options.inheritedPlatform ??
+    options.configuredPlatform ??
+    readConfiguredPlatform(env.AGENT_DEVICE_PLATFORM);
+  const defaultSessionConfigured = hasConfiguredSession(
+    options.configuredSession ?? env.AGENT_DEVICE_SESSION,
+  );
+  const lockMode = resolveLockMode(options.policyOverrides, env, defaultSessionConfigured);
+  return {
+    defaultPlatform,
+    lockPolicy: lockMode,
+  };
+}
+
+function resolveLockMode(
+  overrides: BindingPolicyOverrides | undefined,
+  env: EnvMap,
+  defaultSessionConfigured: boolean,
+): DaemonLockPolicy | undefined {
+  const explicitPolicy = overrides?.sessionLock ?? readConflictMode(env.AGENT_DEVICE_SESSION_LOCK);
+  if (explicitPolicy) {
+    return explicitPolicy;
+  }
+  if (defaultSessionConfigured) {
+    return 'reject';
+  }
+  return undefined;
+}
+
+function readConfiguredPlatform(raw: string | undefined): CliFlags['platform'] | undefined {
+  if (raw === undefined) return undefined;
+  const value = raw.trim().toLowerCase();
+  if (!value) return undefined;
+  if (isPlatformSelector(value)) return value;
+  throw new AppError(
+    'INVALID_ARGS',
+    `Invalid AGENT_DEVICE_PLATFORM: ${raw}. Use one of: ${PLATFORM_SELECTORS.join(', ')}.`,
+  );
+}
+
+function isPlatformSelector(value: string): value is PlatformSelector {
+  return (PLATFORM_SELECTORS as readonly string[]).includes(value);
+}
+
+function readConflictMode(raw: string | undefined): DaemonLockPolicy | undefined {
+  if (raw === undefined) return undefined;
+  const value = raw.trim().toLowerCase();
+  if (!value) return undefined;
+  if (value === 'reject' || value === 'strip') {
+    return value;
+  }
+  throw new AppError('INVALID_ARGS', `Invalid session lock mode: ${raw}. Use reject or strip.`);
+}
+
+function hasConfiguredSession(raw: string | undefined): boolean {
+  return typeof raw === 'string' && raw.trim().length > 0;
+}

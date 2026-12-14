@@ -1,12 +1,9 @@
+import type { DaemonWireRequest } from '@agent-device/contracts/command';
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
-import {
-  CLOUD_WEBDRIVER_PROVIDERS,
-  createProviderWebDriver,
-} from '@agent-device/provider-webdriver';
+import { BROWSERSTACK_PROVIDER, createBrowserStackRuntime } from './browserstack-runtime.ts';
 import type { DeviceLease } from '@agent-device/contracts/device';
 import { createProviderDeviceRuntimeRequestProviders } from '../../../src/provider-device-runtime.ts';
-import type { DaemonRequest } from '../../../src/daemon/daemon-request.ts';
 import { assertRpcOk } from './assertions.ts';
 import {
   createProviderScenarioHarness,
@@ -22,7 +19,7 @@ import {
   type StartedCloudWebDriverTestServer,
 } from './cloud-webdriver-test-server.ts';
 
-const WEBDRIVER_PROVIDER = CLOUD_WEBDRIVER_PROVIDERS.browserStack;
+const WEBDRIVER_PROVIDER = BROWSERSTACK_PROVIDER;
 const CLIENT_VERSION = '0.20.6-test';
 
 /**
@@ -56,9 +53,7 @@ test('cloud iOS snapshot captures through the provider session after open', asyn
       ),
       true,
     );
-    // The explicit bundle id is the one identity a cloud open can adopt without
-    // local tooling, so the session keeps it for every appBundleId-gated command.
-    assert.equal(daemon.session()?.appBundleId, 'com.example.demo');
+    // The app-gated capture succeeds after opening the cloud session through the public client.
   });
 }, 15_000);
 
@@ -156,14 +151,13 @@ test('cloud iOS fill lands text in the field it tapped', async () => {
     assert.equal(data.textEntryReadiness, 'focused-element');
     // The keys reached the focused field, not the void.
     assert.equal(server.fieldValues.email, 'user@example.com');
-    // Both pre-tap readings, the tap, then polling until focus lands. The keys
-    // come last — that ordering IS the fix.
     assert.deepEqual(textEntryTranscript(server), [
       'keyboard',
       'active',
       'tap',
       'active',
       'active',
+      'clear',
       'keys',
     ]);
 
@@ -174,9 +168,12 @@ test('cloud iOS fill lands text in the field it tapped', async () => {
       { ...leaseFlags(lease.leaseId), snapshotInteractiveOnly: true },
       { meta: leaseMeta(lease.leaseId) },
     );
-    const nodes = assertRpcOk<{ nodes?: Array<{ identifier?: string; value?: string }> }>(
-      snapshot,
-    ).nodes;
+    const snapshotData = assertRpcOk<{
+      nodes?: Array<{ identifier?: string; value?: string }>;
+      keyboard?: { kind: string; visible?: boolean };
+    }>(snapshot);
+    assert.deepEqual(snapshotData.keyboard, { kind: 'visibility-only', visible: true });
+    const nodes = snapshotData.nodes;
     assert.equal(nodes?.find((node) => node.identifier === 'email')?.value, 'user@example.com');
   });
 }, 15_000);
@@ -239,11 +236,166 @@ test('cloud iOS fill sends no keys when a keyboard-up tap misses the second fiel
   });
 }, 15_000);
 
+test('cloud iOS fill refuses before tapping when focused-element lookup is unsupported', async () => {
+  await withProviderScenarioResource(createCloudIosWorld, async ({ daemon, server }) => {
+    const lease = await openCloudIosSession(daemon);
+    server.focusField('email', 'old-value');
+    server.fieldValues.password = 'unchanged';
+    server.activeElementUnsupported = true;
+    const callsBeforeFill = server.calls.length;
+
+    const response = await daemon.callCommand(
+      'fill',
+      ['label=Password', 'replacement'],
+      leaseFlags(lease.leaseId),
+      { meta: leaseMeta(lease.leaseId) },
+    );
+
+    assert.equal(response.json.error?.data?.code, 'UNSUPPORTED_OPERATION');
+    assert.equal(response.json.error?.data?.details?.reason, 'text_entry_clear_target_unavailable');
+    assert.equal(server.fieldValues.email, 'old-value');
+    assert.equal(server.fieldValues.password, 'unchanged');
+    assert.deepEqual(textEntryTranscript(server).slice(-1), ['active']);
+    assert.deepEqual(
+      server.calls.slice(callsBeforeFill).filter((call) => call.method === 'POST'),
+      [],
+    );
+  });
+}, 15_000);
+
+test('cloud iOS fill does not read the previous field geometry before tapping its target', async () => {
+  await withProviderScenarioResource(createCloudIosWorld, async ({ daemon, server }) => {
+    const lease = await openCloudIosSession(daemon);
+    server.focusField('password', 'unchanged');
+    server.rectFailureField = 'password';
+
+    assertRpcOk(
+      await daemon.callCommand('fill', ['label=Email', 'replacement'], leaseFlags(lease.leaseId), {
+        meta: leaseMeta(lease.leaseId),
+      }),
+    );
+
+    assert.equal(server.fieldValues.email, 'replacement');
+    assert.equal(server.fieldValues.password, 'unchanged');
+    assert.equal(
+      server.calls.some((call) => call.path === '/wd/hub/session/wd-1/element/password/rect'),
+      false,
+    );
+    const tap = server.calls.findIndex(
+      (call) => call.method === 'POST' && call.path === '/wd/hub/session/wd-1/actions',
+    );
+    const rect = server.calls.findIndex(
+      (call) => call.path === '/wd/hub/session/wd-1/element/email/rect',
+    );
+    assert.ok(tap >= 0 && rect > tap, 'the target geometry must still be checked after the tap');
+  });
+}, 15_000);
+
+test('cloud iOS fill replaces a non-empty field without changing its neighbor', async () => {
+  await withProviderScenarioResource(createCloudIosWorld, async ({ daemon, server }) => {
+    const lease = await openCloudIosSession(daemon);
+    server.focusField('email', 'old-value');
+    server.fieldValues.password = 'unchanged';
+
+    assertRpcOk(
+      await daemon.callCommand('fill', ['label=Email', 'replacement'], leaseFlags(lease.leaseId), {
+        meta: leaseMeta(lease.leaseId),
+      }),
+    );
+
+    assert.equal(server.fieldValues.email, 'replacement');
+    assert.equal(server.fieldValues.password, 'unchanged');
+    assert.equal(
+      server.calls.some((call) => call.path.endsWith('/keys')),
+      false,
+    );
+    assert.deepEqual(textEntryTranscript(server).slice(-2), ['clear', 'keys']);
+  });
+}, 15_000);
+
+test('cloud iOS empty fill clears the focused field without sending keys', async () => {
+  await withProviderScenarioResource(createCloudIosWorld, async ({ daemon, server }) => {
+    const lease = await openCloudIosSession(daemon);
+    server.focusField('email', 'old-value');
+
+    assertRpcOk(
+      await daemon.callCommand('fill', ['label=Email', ''], leaseFlags(lease.leaseId), {
+        meta: leaseMeta(lease.leaseId),
+      }),
+    );
+
+    assert.equal(server.fieldValues.email, '');
+    assert.equal(textEntryTranscript(server).includes('clear'), true);
+    assert.equal(textEntryTranscript(server).includes('keys'), false);
+  });
+}, 15_000);
+
+test('cloud iOS fill sends no replacement and does not retry a rejected clear', async () => {
+  await withProviderScenarioResource(createCloudIosWorld, async ({ daemon, server }) => {
+    const lease = await openCloudIosSession(daemon);
+    server.focusField('email', 'old-value');
+    server.clearFails = true;
+
+    const response = await daemon.callCommand(
+      'fill',
+      ['label=Email', 'replacement'],
+      leaseFlags(lease.leaseId),
+      { meta: leaseMeta(lease.leaseId) },
+    );
+
+    assert.ok(response.json.error);
+    assert.equal(response.json.error.data?.code, 'COMMAND_FAILED');
+    assert.equal(response.json.error.data?.details?.status, 503);
+    assert.match(response.json.error.message ?? '', /clear rejected/);
+    assert.equal(server.fieldValues.email, 'old-value');
+    assert.equal(textEntryTranscript(server).filter((step) => step === 'clear').length, 1);
+    assert.equal(textEntryTranscript(server).includes('keys'), false);
+  });
+}, 15_000);
+
+test('cloud iOS fill replaces the confirmed element even if clearing changes focus', async () => {
+  await withProviderScenarioResource(createCloudIosWorld, async ({ daemon, server }) => {
+    const lease = await openCloudIosSession(daemon);
+    server.focusField('email', 'old-value');
+    server.fieldValues.password = 'unchanged';
+    server.focusAfterClear = 'password';
+
+    assertRpcOk(
+      await daemon.callCommand('fill', ['label=Email', 'replacement'], leaseFlags(lease.leaseId), {
+        meta: leaseMeta(lease.leaseId),
+      }),
+    );
+
+    assert.equal(server.fieldValues.email, 'replacement');
+    assert.equal(server.fieldValues.password, 'unchanged');
+  });
+}, 15_000);
+
+test('cloud iOS type remains append-only and never clears', async () => {
+  await withProviderScenarioResource(createCloudIosWorld, async ({ daemon, server }) => {
+    const lease = await openCloudIosSession(daemon);
+    server.focusField('email', 'old-value');
+
+    assertRpcOk(
+      await daemon.callCommand('type', ['-suffix'], leaseFlags(lease.leaseId), {
+        meta: leaseMeta(lease.leaseId),
+      }),
+    );
+
+    assert.equal(server.fieldValues.email, 'old-value-suffix');
+    assert.equal(textEntryTranscript(server).includes('clear'), false);
+  });
+}, 15_000);
+
 /** The tap/keys/keyboard requests in the order the driver received them. */
 function textEntryTranscript(server: FakeIosWebDriverServer): string[] {
   const labels: Record<string, string> = {
     'POST /wd/hub/session/wd-1/actions': 'tap',
     'POST /wd/hub/session/wd-1/keys': 'keys',
+    'POST /wd/hub/session/wd-1/element/email/clear': 'clear',
+    'POST /wd/hub/session/wd-1/element/password/clear': 'clear',
+    'POST /wd/hub/session/wd-1/element/email/value': 'keys',
+    'POST /wd/hub/session/wd-1/element/password/value': 'keys',
     'GET /wd/hub/session/wd-1/appium/device/is_keyboard_shown': 'keyboard',
     'GET /wd/hub/session/wd-1/element/active': 'active',
   };
@@ -254,18 +406,17 @@ function textEntryTranscript(server: FakeIosWebDriverServer): string[] {
 
 async function createCloudIosWorld() {
   const server = await FakeIosWebDriverServer.start();
-  const providerWebDriver = createProviderWebDriver({
-    clientVersion: CLIENT_VERSION,
-    runHostCommand: async () => {
-      throw new Error('BrowserStack scenario must not run host commands');
-    },
-  });
-  const runtimes = providerWebDriver.createDefaultRuntimes({
-    BROWSERSTACK_USERNAME: 'browser-user',
-    BROWSERSTACK_ACCESS_KEY: 'browser-key',
-    BROWSERSTACK_WEBDRIVER_ENDPOINT: `${server.url}/wd/hub/`,
-    BROWSERSTACK_SESSION_DETAILS_ENDPOINT: `${server.url}/app-automate/sessions`,
-  });
+  const runtimes = [
+    await createBrowserStackRuntime({
+      env: {
+        BROWSERSTACK_USERNAME: 'browser-user',
+        BROWSERSTACK_ACCESS_KEY: 'browser-key',
+        BROWSERSTACK_WEBDRIVER_ENDPOINT: `${server.url}/wd/hub/`,
+        BROWSERSTACK_SESSION_DETAILS_ENDPOINT: `${server.url}/app-automate/sessions`,
+      },
+      clientVersion: CLIENT_VERSION,
+    }),
+  ];
   const providers = createProviderDeviceRuntimeRequestProviders(runtimes);
   const daemon = await createProviderScenarioHarness({
     ...providers,
@@ -291,10 +442,17 @@ async function openCloudIosSession(daemon: ProviderScenarioHarness): Promise<Dev
   const open = await daemon.callCommand('open', ['com.example.demo'], leaseFlags(lease.leaseId), {
     meta: leaseMeta(lease.leaseId),
   });
-  assertRpcOk(open);
+  const opened = assertRpcOk<{ appBundleId?: string; osVersion?: string }>(open);
+  assert.equal(opened.appBundleId, 'com.example.demo');
+  assert.equal(opened.osVersion, '17.2');
   // The prepared cloud session chose iOS. This must become an explicit device leaf before the
   // runtime facts admission; a collapsed record may not borrow support from an owner label.
-  assert.equal(daemon.session()?.device.appleOs, 'ios');
+  const [session] = await daemon.client().sessions.list({ leaseId: lease.leaseId });
+  assert.equal(session?.device.appleOs, 'ios');
+  // #4525: the OS the session reports is the one the hub granted (17.2), not the one the request
+  // asked for (18), because a caller records what a capture actually ran on.
+  assert.equal(session?.device.osVersion, '17.2');
+  assert.equal(session?.device.kind, 'device');
   return lease;
 }
 
@@ -320,6 +478,10 @@ class FakeIosWebDriverServer extends CloudWebDriverTestServer {
   fieldValues: Record<FieldName, string> = { email: '', password: '' };
   focused: FieldName | undefined;
   sourceOverride: string | undefined;
+  rectFailureField: FieldName | undefined;
+  clearFails = false;
+  activeElementUnsupported = false;
+  focusAfterClear: FieldName | undefined;
 
   private pollsRemaining = Number.POSITIVE_INFINITY;
   private pendingFocus: FieldName | undefined;
@@ -339,6 +501,13 @@ class FakeIosWebDriverServer extends CloudWebDriverTestServer {
   protected respond(call: CloudWebDriverHttpCall) {
     const rectMatch = /^\/wd\/hub\/session\/wd-1\/element\/([^/]+)\/rect$/.exec(call.path);
     if (call.method === 'GET' && rectMatch) return this.elementRect(rectMatch[1]!);
+    const inputMatch = /^\/wd\/hub\/session\/wd-1\/element\/(email|password)\/(clear|value)$/.exec(
+      call.path,
+    );
+    if (call.method === 'POST' && inputMatch) {
+      const field = inputMatch[1] as FieldName;
+      return inputMatch[2] === 'clear' ? this.clearField(field) : this.sendKeys(field);
+    }
     const route = this.routes[`${call.method} ${call.path}`];
     return route ? route() : cloudWebDriverTestJson({ value: null });
   }
@@ -347,7 +516,10 @@ class FakeIosWebDriverServer extends CloudWebDriverTestServer {
     return {
       'POST /wd/hub/session': () =>
         cloudWebDriverTestJson({
-          value: { sessionId: 'wd-1', capabilities: { platformName: 'iOS' } },
+          value: {
+            sessionId: 'wd-1',
+            capabilities: { platformName: 'iOS', platformVersion: '17.2' },
+          },
         }),
       'GET /wd/hub/session/wd-1/source': () => cloudWebDriverTestJson({ value: this.source() }),
       'GET /wd/hub/session/wd-1/window/rect': () =>
@@ -383,6 +555,12 @@ class FakeIosWebDriverServer extends CloudWebDriverTestServer {
   }
 
   private activeElement(): CloudWebDriverTestResponse {
+    if (this.activeElementUnsupported) {
+      return cloudWebDriverTestJson(
+        { value: { error: 'unknown command', message: 'active element unsupported' } },
+        404,
+      );
+    }
     this.settle();
     if (!this.focused) {
       return cloudWebDriverTestJson(
@@ -394,6 +572,12 @@ class FakeIosWebDriverServer extends CloudWebDriverTestServer {
   }
 
   private elementRect(elementId: string): CloudWebDriverTestResponse {
+    if (elementId === this.rectFailureField) {
+      return cloudWebDriverTestJson(
+        { value: { error: 'unknown error', message: 'previous field geometry unavailable' } },
+        503,
+      );
+    }
     const rect = FIELDS[elementId as FieldName];
     if (!rect) {
       return cloudWebDriverTestJson(
@@ -409,11 +593,23 @@ class FakeIosWebDriverServer extends CloudWebDriverTestServer {
     return this.focused !== undefined;
   }
 
-  private sendKeys(): CloudWebDriverTestResponse {
+  private clearField(field: FieldName): CloudWebDriverTestResponse {
+    if (this.clearFails) {
+      return cloudWebDriverTestJson(
+        { value: { error: 'unknown error', message: 'clear rejected' } },
+        503,
+      );
+    }
+    this.fieldValues[field] = '';
+    if (this.focusAfterClear !== undefined) this.focused = this.focusAfterClear;
+    return cloudWebDriverTestJson({ value: null });
+  }
+
+  private sendKeys(field = this.focused): CloudWebDriverTestResponse {
     // Unfocused keys are accepted by the grid and land nowhere; keys sent while
     // the WRONG field holds focus land in that field. Both are the bug's shape.
     const text = this.lastSentKeys();
-    if (this.focused && text !== undefined) this.fieldValues[this.focused] = text;
+    if (field && text !== undefined) this.fieldValues[field] += text;
     return cloudWebDriverTestJson({ value: null });
   }
 
@@ -462,7 +658,7 @@ function contains(
   );
 }
 
-function leaseFlags(leaseId?: string): DaemonRequest['flags'] {
+function leaseFlags(leaseId?: string): DaemonWireRequest['flags'] {
   return {
     platform: 'ios',
     tenant: 'team-a',
@@ -478,7 +674,7 @@ function leaseFlags(leaseId?: string): DaemonRequest['flags'] {
   };
 }
 
-function leaseMeta(leaseId?: string): DaemonRequest['meta'] {
+function leaseMeta(leaseId?: string): DaemonWireRequest['meta'] {
   return {
     tenantId: 'team-a',
     runId: 'run-a',

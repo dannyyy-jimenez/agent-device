@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
-import os from 'node:os';
+
 import path from 'node:path';
 import { test } from 'vitest';
 import type {
@@ -19,6 +19,7 @@ import {
   createDurableResourceEnvelope,
   encodeDurableDescriptor,
 } from './durable-resource-envelope.ts';
+import { mkdtempForTest } from './tmp-dir.fixtures.ts';
 
 const device: DeviceInfo = {
   id: 'macos-host',
@@ -56,7 +57,7 @@ function envelopeWith(body: object) {
 }
 
 async function withStatusDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'audio-probe-kit-'));
+  const dir = await mkdtempForTest('audio-probe-kit-');
   try {
     return await run(dir);
   } finally {
@@ -80,6 +81,48 @@ function fakeHost(overrides: Partial<HostSystemAudioCaptureHost> = {}): HostSyst
     ...overrides,
   });
 }
+
+test('a host audio handle retries failed termination and disposes only once after confirmation', async () => {
+  await withStatusDir(async (dir) => {
+    const statusPath = path.join(dir, 'audio-probe.json');
+    let attempts = 0;
+    let exit!: (result: HostCommandResult) => void;
+    const wait = new Promise<HostCommandResult>((resolve) => {
+      exit = resolve;
+    });
+    const host = fakeHost({
+      start: async () => {
+        await fs.writeFile(
+          statusPath,
+          JSON.stringify({ state: 'running', rmsDbfs: [], peakDbfs: [], sampleCount: 0 }),
+        );
+        return {
+          marker,
+          wait,
+          terminate: async () => {
+            attempts += 1;
+            if (attempts === 1) throw new Error('Termination unavailable');
+            exit({ stdout: '', stderr: '', exitCode: 0 });
+          },
+        };
+      },
+    });
+    const started = await startHostAudioProbe({
+      host,
+      device,
+      owner,
+      input: { sessionId: 's1', statusPath, durationMs: 1000, bucketMs: 500, fence },
+    });
+    const handle = started.pendingHandle.transfer();
+    await assert.rejects(
+      async () => await handle[Symbol.asyncDispose](),
+      /Termination unavailable/,
+    );
+    await handle[Symbol.asyncDispose]();
+    await handle[Symbol.asyncDispose]();
+    assert.equal(attempts, 2);
+  });
+});
 
 test('descriptor codec round-trips and rejects malformed bodies', () => {
   const encoded = encodeDurableDescriptor(hostAudioProbeDescriptorCodec, descriptorBody);

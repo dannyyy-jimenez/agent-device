@@ -1,201 +1,138 @@
-import type { ClickButton } from '@agent-device/contracts/click-button';
-import type { ScrollDirection } from '@agent-device/contracts/scroll-gesture';
 import { AppError } from '@agent-device/kernel/errors';
-import {
-  runCmd,
-  whichCmd,
-  type ExecOptions,
-  type ExecResult,
-} from '@agent-device/host-kit/command';
-import { emitDiagnostic } from '@agent-device/host-kit/diagnostics';
-import { hostEnvironment } from '@agent-device/host-kit/process';
-import { sleep } from '@agent-device/host-kit/retry';
-
-import { createScopedProvider } from '@agent-device/kernel/scoped-provider';
-
 import type {
-  LinuxAccessibilityTree,
-  LinuxSnapshotSurface,
-  LinuxTraversalOptions,
-} from './accessibility-types.ts';
+  LinuxClipboardProvider,
+  LinuxDesktopProvider,
+  LinuxScreenshotProvider,
+  LinuxToolProvider,
+} from './tool-provider-types.ts';
+import { createLinuxAccessibilityProvider } from './atspi-bridge.ts';
+import type { LinuxToolbox } from './toolbox.ts';
+import { createLinuxDisplayConfig } from './display.ts';
 
-export type LinuxToolCommandExecutor = (
-  cmd: string,
-  args: string[],
-  options?: ExecOptions,
-) => Promise<ExecResult>;
+/** The parts a caller may supply over the family's own tool route, each answering one intent. */
+export type LinuxToolProviderOverrides = Partial<Omit<LinuxToolProvider, 'display'>>;
 
-export type LinuxToolAvailabilityChecker = (cmd: string) => Promise<boolean>;
-
-export type LinuxDesktopProvider = {
-  openTarget(target: string): Promise<void>;
-  closeApp(app: string): Promise<void>;
-};
-
-export type LinuxClipboardProvider = {
-  readText(): Promise<string>;
-  writeText(text: string): Promise<void>;
-};
-
-export type LinuxScreenshotOptions = {
-  fullscreen?: boolean;
-  stabilize?: boolean;
-  surface?: string;
-};
-
-export type LinuxScreenshotProvider = {
-  capture(outPath: string, options?: LinuxScreenshotOptions): Promise<void>;
-};
-
-export type LinuxAccessibilityProvider = {
-  captureTree(
-    surface: LinuxSnapshotSurface,
-    options?: LinuxTraversalOptions,
-  ): Promise<LinuxAccessibilityTree>;
-};
-
-export type LinuxPointerButton = ClickButton;
-
-export type LinuxInputProvider = {
-  click(x: number, y: number, button: LinuxPointerButton): Promise<void>;
-  doubleClick(x: number, y: number): Promise<void>;
-  longPress(x: number, y: number, durationMs: number): Promise<void>;
-  drag(x1: number, y1: number, x2: number, y2: number, durationMs: number): Promise<void>;
-  scroll(
-    direction: ScrollDirection,
-    options?: { amount?: number; pixels?: number; durationMs?: number },
-  ): Promise<void>;
-  typeText(text: string, options?: { delayMs?: number }): Promise<void>;
-  key(combo: string, scancodes: string[]): Promise<void>;
-};
-
-export type LinuxToolProvider = {
-  runCommand: LinuxToolCommandExecutor;
-  whichCommand: LinuxToolAvailabilityChecker;
-  desktop: LinuxDesktopProvider;
-  clipboard?: LinuxClipboardProvider;
-  screenshot?: LinuxScreenshotProvider;
-  accessibility?: LinuxAccessibilityProvider;
-  input?: LinuxInputProvider;
-};
-
-const localLinuxToolProvider: LinuxToolProvider = {
-  runCommand: runCmd,
-  whichCommand: whichCmd,
-  desktop: createLocalLinuxDesktopProvider(runCmd, whichCmd),
-  clipboard: createLocalLinuxClipboardProvider(runCmd, whichCmd),
-  screenshot: createLocalLinuxScreenshotProvider(runCmd, whichCmd),
-};
-
-const linuxToolProviderScope = createScopedProvider(
-  localLinuxToolProvider,
-  createLocalLinuxToolProvider,
-);
-
-export function createLocalLinuxToolProvider(
-  provider: Partial<LinuxToolProvider> = {},
+/**
+ * Builds the local provider for one host: every Linux tool call it makes runs through the toolbox the
+ * plugin was set up with, and the display decision comes from that host's environment, never an
+ * ambient read (#3794).
+ */
+export function createLinuxToolProvider(
+  toolbox: LinuxToolbox,
+  overrides: LinuxToolProviderOverrides = {},
 ): LinuxToolProvider {
-  const merged = {
-    ...localLinuxToolProvider,
-    ...provider,
-  };
-  return {
-    ...merged,
-    desktop:
-      provider.desktop ?? createLocalLinuxDesktopProvider(merged.runCommand, merged.whichCommand),
-    clipboard:
-      provider.clipboard ??
-      createLocalLinuxClipboardProvider(merged.runCommand, merged.whichCommand),
-    screenshot:
-      provider.screenshot ??
-      createLocalLinuxScreenshotProvider(merged.runCommand, merged.whichCommand),
-  };
+  // The command primitives are resolved first, and the family's own semantic parts are built on the
+  // resolved ones: a caller that replaces the command route or the pacing replaces it for the whole
+  // provider, not only for the methods it named. The display decision is never replaced: it is read
+  // from the host this toolbox was set up with, which is what makes it the same decision the tools
+  // this provider spawns were resolved for (#3794).
+  const commands = withCommandOverrides(toolbox.commands, overrides);
+  const display = createLinuxDisplayConfig(() => toolbox.env);
+  return Object.freeze({
+    display,
+    runCommand: commands.run,
+    whichCommand: commands.which,
+    launchDetached: commands.launchDetached,
+    sleep: commands.sleep,
+    desktop: overrides.desktop ?? createLinuxDesktopProvider(commands),
+    clipboard: overrides.clipboard ?? createLinuxClipboardProvider(commands, display),
+    screenshot: overrides.screenshot ?? createLinuxScreenshotProvider(commands, display),
+    accessibility: overrides.accessibility ?? createLinuxAccessibilityProvider(commands),
+    ...(overrides.input ? { input: overrides.input } : {}),
+  });
 }
 
-export function resolveLinuxToolProvider(provider?: LinuxToolProvider): LinuxToolProvider {
-  return linuxToolProviderScope.resolve(provider);
+function withCommandOverrides(
+  commands: LinuxToolbox['commands'],
+  overrides: LinuxToolProviderOverrides,
+): LinuxToolbox['commands'] {
+  return Object.freeze({
+    hostOs: commands.hostOs,
+    run: overrides.runCommand ?? commands.run,
+    which: overrides.whichCommand ?? commands.which,
+    isFilePresent: commands.isFilePresent,
+    launchDetached: overrides.launchDetached ?? commands.launchDetached,
+    sleep: overrides.sleep ?? commands.sleep,
+    diagnose: commands.diagnose,
+  });
 }
 
-export async function withLinuxToolProvider<T>(
-  provider: LinuxToolProvider | undefined,
-  fn: () => Promise<T>,
-): Promise<T> {
-  return await linuxToolProviderScope.run(provider, fn);
-}
-
-export async function runLinuxToolCommand(
-  cmd: string,
-  args: string[],
-  options?: ExecOptions,
-): Promise<ExecResult> {
-  return await resolveLinuxToolProvider().runCommand(cmd, args, options);
-}
-
-function createLocalLinuxDesktopProvider(
-  runCommand: LinuxToolCommandExecutor,
-  whichCommand: LinuxToolAvailabilityChecker,
-): LinuxDesktopProvider {
+function createLinuxDesktopProvider(commands: LinuxToolbox['commands']): LinuxDesktopProvider {
   return {
     async openTarget(target) {
       if (target.includes('://') || target.startsWith('/')) {
-        await runCommand('xdg-open', [target]);
+        await commands.run('xdg-open', [target]);
         return;
       }
 
-      if (await whichCommand(target)) {
-        runCommand(target, [], { allowFailure: true }).catch((error) => {
-          emitDiagnostic({
+      if (await commands.which(target)) {
+        // A desktop app outlives the command that opened it. Run detached with its output discarded:
+        // a piped child would keep everything it prints in daemon memory until it exits.
+        void commands.launchDetached(target, []).exited.then((exit) => {
+          const failure = describeLaunchExit(exit);
+          if (failure === undefined) return;
+          commands.diagnose({
             level: 'warn',
             phase: 'linux_app_launch',
-            data: { app: target, error: String(error) },
+            data: { app: target, ...failure },
           });
         });
-        await sleep(500);
+        await commands.sleep(500);
         return;
       }
 
-      await runCommand('xdg-open', [target], { allowFailure: true });
+      await commands.run('xdg-open', [target], { allowFailure: true });
     },
     async closeApp(app) {
-      if (await whichCommand('wmctrl')) {
-        await runCommand('wmctrl', ['-c', app], { allowFailure: true });
-        return;
+      if (!(await commands.which('wmctrl'))) {
+        throw new AppError('TOOL_MISSING', 'wmctrl is required to close apps on Linux.', {
+          hint: 'Install wmctrl.',
+        });
       }
-
-      await runCommand('pkill', ['-x', app], { allowFailure: true });
+      await commands.run('wmctrl', ['-c', app], { allowFailure: true });
     },
   };
 }
 
-function createLocalLinuxClipboardProvider(
-  runCommand: LinuxToolCommandExecutor,
-  whichCommand: LinuxToolAvailabilityChecker,
+function createLinuxClipboardProvider(
+  commands: LinuxToolbox['commands'],
+  display: LinuxToolProvider['display'],
 ): LinuxClipboardProvider {
   return {
     async readText() {
-      const tool = await resolveLocalLinuxTool(whichCommand, LOCAL_CLIPBOARD_TOOLS);
+      const tool = await resolveLocalLinuxTool(commands, display, LOCAL_CLIPBOARD_TOOLS);
       const command = LOCAL_CLIPBOARD_READ_COMMANDS[tool];
-      return (await runCommand(command.cmd, command.args, command.options)).stdout;
+      return (await commands.run(command.cmd, command.args, command.options)).stdout;
     },
     async writeText(text) {
-      const tool = await resolveLocalLinuxTool(whichCommand, LOCAL_CLIPBOARD_TOOLS);
+      const tool = await resolveLocalLinuxTool(commands, display, LOCAL_CLIPBOARD_TOOLS);
       const command = LOCAL_CLIPBOARD_WRITE_COMMANDS[tool](text);
-      await runCommand(command.cmd, command.args, command.options);
+      await commands.run(command.cmd, command.args, command.options);
     },
   };
 }
 
-function createLocalLinuxScreenshotProvider(
-  runCommand: LinuxToolCommandExecutor,
-  whichCommand: LinuxToolAvailabilityChecker,
+function createLinuxScreenshotProvider(
+  commands: LinuxToolbox['commands'],
+  display: LinuxToolProvider['display'],
 ): LinuxScreenshotProvider {
   return {
     async capture(outPath) {
-      const tool = await resolveLocalLinuxTool(whichCommand, LOCAL_SCREENSHOT_TOOLS);
+      const tool = await resolveLocalLinuxTool(commands, display, LOCAL_SCREENSHOT_TOOLS);
       const command = LOCAL_SCREENSHOT_COMMANDS[tool](outPath);
-      await runCommand(command.cmd, command.args, command.options);
+      await commands.run(command.cmd, command.args, command.options);
     },
   };
+}
+
+/** What a launched app's exit says went wrong: a start failure, a non-zero exit, or a signal. */
+function describeLaunchExit(
+  exit: Awaited<ReturnType<LinuxToolbox['commands']['launchDetached']>['exited']>,
+): Record<string, unknown> | undefined {
+  if (exit.error !== undefined) return { error: exit.error };
+  if (exit.signal !== undefined) return { signal: exit.signal };
+  if (exit.exitCode !== undefined && exit.exitCode !== 0) return { exitCode: exit.exitCode };
+  return undefined;
 }
 
 type LocalLinuxClipboardTool = 'wl-clipboard' | 'xclip' | 'xsel';
@@ -203,7 +140,7 @@ type LocalLinuxScreenshotTool = 'grim' | 'gnome-screenshot' | 'scrot' | 'import'
 type LocalLinuxToolCommand = {
   cmd: string;
   args: string[];
-  options?: ExecOptions;
+  options?: { allowFailure?: boolean; timeoutMs?: number; stdin?: string };
 };
 type LocalLinuxToolCandidate<T extends string> = {
   tool: T;
@@ -245,6 +182,19 @@ const LOCAL_SCREENSHOT_TOOLS = {
   x11Error:
     'scrot, import (ImageMagick), or gnome-screenshot is required for screenshots on X11. Install via your package manager.',
 } satisfies LocalLinuxToolConfig<LocalLinuxScreenshotTool>;
+
+/**
+ * The commands each desktop slot accepts, in the order the provider tries them. `doctor` reads the
+ * same tables, so a host the provider can drive is never reported as missing a tool.
+ */
+export function linuxToolSlotCommands(
+  display: 'wayland' | 'x11',
+): Readonly<{ clipboard: readonly string[]; screenshot: readonly string[] }> {
+  return {
+    clipboard: LOCAL_CLIPBOARD_TOOLS[display].map((candidate) => candidate.command),
+    screenshot: LOCAL_SCREENSHOT_TOOLS[display].map((candidate) => candidate.command),
+  };
+}
 
 const LOCAL_CLIPBOARD_READ_COMMANDS: Record<LocalLinuxClipboardTool, LocalLinuxToolCommand> = {
   'wl-clipboard': {
@@ -296,17 +246,13 @@ const LOCAL_SCREENSHOT_COMMANDS: Record<
 };
 
 async function resolveLocalLinuxTool<T extends string>(
-  whichCommand: LinuxToolAvailabilityChecker,
+  commands: LinuxToolbox['commands'],
+  display: LinuxToolProvider['display'],
   config: LocalLinuxToolConfig<T>,
 ): Promise<T> {
-  const display = isLinuxWayland() ? 'wayland' : 'x11';
-  for (const candidate of config[display]) {
-    if (await whichCommand(candidate.command)) return candidate.tool;
+  const server = display.detectDisplayServer();
+  for (const candidate of config[server]) {
+    if (await commands.which(candidate.command)) return candidate.tool;
   }
-  throw new AppError('TOOL_MISSING', display === 'wayland' ? config.waylandError : config.x11Error);
-}
-
-function isLinuxWayland(): boolean {
-  const environment = hostEnvironment();
-  return Boolean(environment['WAYLAND_DISPLAY']) || environment['XDG_SESSION_TYPE'] === 'wayland';
+  throw new AppError('TOOL_MISSING', server === 'wayland' ? config.waylandError : config.x11Error);
 }

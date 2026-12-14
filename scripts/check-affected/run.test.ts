@@ -10,8 +10,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { runCmdSync } from '@agent-device/host-kit/command';
 import { STALE_NODE_MODULES_MESSAGE } from './lockfile-install-sync.ts';
+import { beginStderrCapture } from '@agent-device/test-kit';
 import { CHECK_CATALOG } from './checks.ts';
-import { DEFAULT_VITEST_MAX_WORKERS } from '../lib/vitest-concurrency.ts';
 import { selectChecks } from './model.ts';
 import { type CommandExecutor, readChangedFiles, runChecks } from './run.ts';
 
@@ -145,36 +145,52 @@ test('runChecks runs local checks in order and stops on the first failure', asyn
   );
 });
 
-test('runChecks passes the selector change set to Vitest related', async () => {
+async function runPassing(changedFiles: string[]): Promise<string[][]> {
   const executed: string[][] = [];
-  const execute: CommandExecutor = async (command) => {
-    executed.push(command);
-    return 0;
-  };
-  const changedFiles = ['packages/selectors/src/index.ts', 'packages/selectors/src/index.test.ts'];
   const plan = selectChecks({ changedFiles, packageEntryFiles: [] });
+  assert.equal(plan.failOpen, false, changedFiles.join(', '));
   const code = await runChecks(plan, { scripts: ALL_SCRIPTS }, ARGS, {
-    execute,
+    execute: async (command) => {
+      executed.push(command);
+      return 0;
+    },
     cwd: '.',
     changedFiles,
   });
   assert.equal(code, 0);
+  return executed;
+}
+
+const RELATED = ['pnpm', 'exec', 'vitest', 'related', '--run', '--passWithNoTests'];
+
+// check:unit runs every test of UNIT_TEST_PROJECTS, so the related run must not repeat them.
+test('a production source change leaves the unit projects to the unit suite it runs', async () => {
+  const changedFiles = ['packages/selectors/src/index.ts', 'packages/selectors/src/index.test.ts'];
+  const executed = await runPassing(changedFiles);
+  assert.ok(executed.some((command) => command.includes('check:unit')));
   assert.deepEqual(
     executed.find((command) => command.includes('related')),
     [
-      'pnpm',
-      'exec',
-      'vitest',
-      'related',
-      '--run',
-      '--passWithNoTests',
-      `--maxWorkers=${DEFAULT_VITEST_MAX_WORKERS}`,
+      ...RELATED,
+      '--project=!unit-core',
+      '--project=!apple-runner',
+      '--project=!fuzz-worker',
       ...changedFiles,
     ],
   );
 });
 
-test('runChecks skips GitHub-authoritative checks and passes when locals succeed', async () => {
+test('a test-only change keeps the unit projects in the related run', async () => {
+  const changedFiles = ['packages/daemon/src/selectors.test.ts'];
+  const executed = await runPassing(changedFiles);
+  assert.ok(!executed.some((command) => command.includes('check:unit')));
+  assert.deepEqual(
+    executed.find((command) => command.includes('related')),
+    [...RELATED, ...changedFiles],
+  );
+});
+
+test('runChecks skips CI checks, runs every local check of a fail-open plan, and preserves local ordering', async () => {
   const executed: string[][] = [];
   const execute: CommandExecutor = async (command) => {
     executed.push(command);
@@ -203,26 +219,22 @@ test('runChecks skips GitHub-authoritative checks and passes when locals succeed
       `${skipped} is GitHub-authoritative and must not run locally`,
     );
   }
-});
-
-test('runChecks leaves coverage to CI and runs capped related tests once', async () => {
-  const executed: string[][] = [];
-  const execute: CommandExecutor = async (command) => {
-    executed.push(command);
-    return 0;
-  };
-  const plan = selectChecks({ changedFiles: ['unknown/path.xyz'], packageEntryFiles: [] });
-
-  const code = await runChecks(plan, { scripts: ALL_SCRIPTS }, ARGS, { execute, cwd: '.' });
-
-  assert.equal(code, 0);
   const related = executed.filter((command) => command.includes('related'));
   assert.equal(related.length, 1);
+  // check:unit runs in this plan too, so the related run leaves the unit projects to it.
+  assert.deepEqual(
+    related[0]?.filter((arg) => arg.startsWith('--project')),
+    ['--project=!unit-core', '--project=!apple-runner', '--project=!fuzz-worker'],
+  );
   assert.ok(
     !related[0]?.includes('--coverage'),
     'coverage instrumentation stays GitHub-authoritative; the local run must not add it',
   );
-  assert.ok(related[0]?.includes(`--maxWorkers=${DEFAULT_VITEST_MAX_WORKERS}`));
+  assert.equal(
+    related[0]?.some((arg) => arg.startsWith('--maxWorkers=')),
+    false,
+    'worker sizing belongs to vitest.config.ts',
+  );
   assert.ok(
     executed.findIndex((command) => command.includes('test:integration:node')) <
       executed.findIndex((command) => command.includes('related')),
@@ -232,21 +244,64 @@ test('runChecks leaves coverage to CI and runs capped related tests once', async
     executed.some((command) => command.includes('test:coverage')),
     false,
   );
-  assert.equal(
-    executed.some((command) => command.includes('check:unit')),
-    false,
-    'related tests cover the selected unit graph without repeating the full suite',
-  );
-  assert.equal(
-    executed.some((command) => command.includes('test:integration:provider')),
-    false,
-    'related tests cover the selected provider graph without repeating the full suite',
-  );
+  // A fail-open plan could not narrow the change, so the related run stands in for nothing.
+  for (const script of ['check:unit', 'test:integration:provider']) {
+    assert.ok(
+      executed.some((command) => command.includes(script)),
+      `${script} must run when the plan fails open`,
+    );
+  }
   assert.equal(
     executed.some((command) => command.includes('check:coverage-changed')),
     false,
     'the coverage gate is GitHub-authoritative and must not run locally',
   );
+});
+
+async function runFailingOn(script: string, changedFiles: string[]): Promise<number> {
+  const plan = selectChecks({ changedFiles, packageEntryFiles: [] });
+  assert.equal(plan.failOpen, false, changedFiles.join(', '));
+  return await runChecks(plan, { scripts: ALL_SCRIPTS }, ARGS, {
+    execute: async (command) => (command.includes(script) ? 23 : 0),
+    cwd: '.',
+    changedFiles,
+  });
+}
+
+// The eager-closure budget and similar unit gates read sources as text, so no related test reaches
+// them; a production change that only they reject must still fail the local run (#3995).
+test('a production source change fails on a unit-suite failure the related run cannot see', async () => {
+  for (const changedFiles of [
+    ['src/cli.ts'],
+    ['packages/selectors/src/index.ts'],
+    ['packages/apple-runner/src/runner-cache-metadata.ts'],
+    ['packages/selectors/src/index.ts', 'contracts/fixtures/tap-point-policy.json'],
+  ]) {
+    assert.equal(await runFailingOn('check:unit', changedFiles), 23, changedFiles.join(', '));
+  }
+});
+
+test('a test-only change leaves the full unit suite to CI', async () => {
+  assert.equal(await runFailingOn('check:unit', ['packages/daemon/src/selectors.test.ts']), 0);
+});
+
+test('the related run still stands in for provider-integration on a narrowed plan', async () => {
+  const changedFiles = ['packages/apple-runner/src/runner-cache-metadata.ts'];
+  const plan = selectChecks({ changedFiles, packageEntryFiles: [] });
+  assert.equal(plan.failOpen, false);
+  assert.ok(plan.checks.includes('provider-integration'));
+  const executed: string[][] = [];
+  const code = await runChecks(plan, { scripts: ALL_SCRIPTS }, ARGS, {
+    execute: async (command) => {
+      executed.push(command);
+      return 0;
+    },
+    cwd: '.',
+    changedFiles,
+  });
+  assert.equal(code, 0);
+  assert.ok(executed.some((command) => command.includes('related')));
+  assert.ok(!executed.some((command) => command.includes('test:integration:provider')));
 });
 
 test('runChecks fails fast on a stale install before running format or any other check', async () => {
@@ -326,12 +381,7 @@ test('runChecks proceeds normally when the install is in sync', async () => {
 });
 
 test('runChecks names the real cause on stderr instead of surfacing as an unrelated failure', async () => {
-  const stderrChunks: string[] = [];
-  const originalWrite = process.stderr.write.bind(process.stderr);
-  process.stderr.write = ((chunk: string | Uint8Array) => {
-    stderrChunks.push(chunk.toString());
-    return true;
-  }) as typeof process.stderr.write;
+  const stderrCapture = beginStderrCapture();
 
   try {
     const plan = selectChecks({
@@ -345,14 +395,14 @@ test('runChecks names the real cause on stderr instead of surfacing as an unrela
     });
     assert.equal(code, 1);
     assert.ok(
-      stderrChunks.some((chunk) => chunk.includes(STALE_NODE_MODULES_MESSAGE)),
-      `expected stderr to name the stale-install cause, got: ${stderrChunks.join('')}`,
+      stderrCapture.read().includes(STALE_NODE_MODULES_MESSAGE),
+      `expected stderr to name the stale-install cause, got: ${stderrCapture.read()}`,
     );
-    const stderr = stderrChunks.join('');
+    const stderr = stderrCapture.read();
     assert.match(stderr, /Worktree: \.\n/);
     assert.match(stderr, /pnpm install --frozen-lockfile/);
     assert.doesNotMatch(stderr, /agent-device doctor/);
   } finally {
-    process.stderr.write = originalWrite;
+    stderrCapture.restore();
   }
 });

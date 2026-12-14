@@ -2,9 +2,9 @@
  * ADR 0012 decision 3: the record/replay-shared local-identity + ancestry-
  * prefix matching over versioned `.ad` target-binding evidence, plus the
  * bounded diagnostic diffs built on top of it. Both the writer (over
- * `SnapshotNode`-derived values, `src/daemon/session-target-evidence.ts`) and
- * replay-time verification (`src/daemon/replay/internal/session-replay-target-classification.ts` and
- * `src/commands/interaction/runtime/selector-wait.ts`) share this verbatim so both
+ * `SnapshotNode`-derived values, `@agent-device/selectors/target-evidence`) and
+ * replay-time verification (`packages/replay-port/src/daemon-port/target-classification.ts` and
+ * `packages/command-runtime/src/commands/interaction/runtime/selector-wait.ts`) share this verbatim so both
  * sides compute the SAME identity/ancestry match by construction (#1478 P5
  * review, "genuinely shared recording vocabulary" relocated to its owner).
  *
@@ -15,7 +15,7 @@
  * here, not through `@agent-device/ad-replay`'s façade (#1555 review).
  */
 
-import type { RawSnapshotNode } from '@agent-device/kernel/snapshot';
+import type { RawSnapshotNode, Rect } from '@agent-device/kernel/snapshot';
 import { normalizeType } from '@agent-device/contracts/snapshot';
 import type {
   LocalIdentity,
@@ -49,10 +49,10 @@ type IdentityTreeNode = Pick<RawSnapshotNode, 'type' | 'identifier' | 'label'>;
  * ADR 0012 decision 3: the ONE snapshot-node local-identity reader —
  * normalized (NFC, label whitespace collapse, `normalizeType` role) AND
  * 256-byte field-capped, on every path. Shared by the record-time writer
- * (`src/daemon/session-target-evidence.ts`), replay-time verification
- * (`src/daemon/replay/internal/session-replay-target-verification.ts`), and the
+ * (`@agent-device/selectors/target-evidence`), replay-time verification
+ * (`packages/replay-port/src/daemon-port/session-replay-target-verification.ts`), and the
  * dispatch-side post-resolution guard
- * (`src/commands/interaction/runtime/resolution.ts`), so all three compute
+ * (`packages/command-runtime/src/commands/interaction/runtime/replay-target-guard.ts`), so all three compute
  * a node's identity with byte-identical semantics.
  */
 export function readNodeLocalIdentity(
@@ -119,6 +119,27 @@ export function demoteNonUniqueLocalIdentity(
   const { role, label } = identity;
   return { role, ...(label !== undefined ? { label } : {}) };
 }
+
+/**
+ * Where `nodes` puts the node carrying `node`'s local identity, or nothing when the list cannot
+ * answer: absent, named by more than one node, or named by a node carrying no rect. Local identity is
+ * role/id/label, NOT element identity, so two sibling rows both reading `label="Item"` are one
+ * identity — and an ambiguous identity answers nothing, the same fail-closed direction
+ * `demoteNonUniqueLocalIdentity` takes for a non-unique id. `#3471`'s moving-target gate pairs this
+ * with `areCapturedRectsAtSamePosition` to ask whether one node held its position between two trees.
+ */
+export function nodeRectByIdentity(
+  nodes: readonly IdentityPositionedNode[],
+  node: IdentityPositionedNode,
+): Rect | undefined {
+  const identity = readNodeLocalIdentity(node);
+  const carriers = nodes.filter((candidate) =>
+    localIdentitiesEqual(identity, readNodeLocalIdentity(candidate)),
+  );
+  return carriers.length === 1 ? carriers[0]?.rect : undefined;
+}
+
+type IdentityPositionedNode = IdentityTreeNode & { rect?: Rect };
 
 type StructuralNode = Pick<RawSnapshotNode, 'index' | 'parentIndex'>;
 
@@ -199,7 +220,7 @@ export function matchesAncestryPrefix(
 // Diagnostic diffs (decision 3): bounded, best-effort mismatch descriptions
 // shared by the record-time classification core and replay-time verification
 // (#1478 P5 stage C2a) — moved here verbatim from
-// `src/daemon/replay/internal/session-replay-target-classification.ts` so both
+// `packages/replay-port/src/daemon-port/target-classification.ts` so both
 // callers depend on one definition instead of two copies.
 // ---------------------------------------------------------------------------
 

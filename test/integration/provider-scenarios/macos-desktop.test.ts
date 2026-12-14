@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from 'vitest';
-import { assertFlatToolCall, assertPngDimensions, assertPngFile } from './assertions.ts';
+import { SCREENSHOT_FULLSCREEN_REASONS } from '@agent-device/contracts/capture';
+import {
+  assertFlatToolCall,
+  assertPngDimensions,
+  assertPngFile,
+  assertRpcError,
+} from './assertions.ts';
 import { PROVIDER_SCENARIO_MACOS } from './fixtures.ts';
 import { createProviderScenarioTempPath, withProviderScenarioResource } from './harness.ts';
 import { createMacOsDesktopWorld } from './macos-world.ts';
 import { createAppleRunnerProviderFromTranscript } from './providers.ts';
 import { runProviderScenario } from './scenario.ts';
 import { createProviderTranscript } from './transcript.ts';
-import type {
-  AppleRunnerPrepareResult,
-  AppleRunnerProvider,
-} from '@agent-device/platform-apple/runner';
+import type { AppleRunnerProvider } from '@agent-device/apple-runner';
 
 test('Provider-backed integration prepare uses the Apple runner lifecycle provider', async () => {
   const lifecycleCalls: string[] = [];
@@ -20,7 +23,7 @@ test('Provider-backed integration prepare uses the Apple runner lifecycle provid
     runCommand: async () => {
       throw new Error('prepare should not be reduced to a raw runner command');
     },
-    prepare: async (device): Promise<AppleRunnerPrepareResult> => {
+    prepare: async (device) => {
       lifecycleCalls.push(`prepare:${device.platform}:${device.target ?? 'unknown'}`);
       return {
         runner: { uptimeMs: 123 },
@@ -258,8 +261,6 @@ test('Provider-backed integration macOS desktop flow uses semantic host and help
                 (node: { label?: string }) => node.label === 'General',
               );
               assert.equal(general?.ref, 'e2', JSON.stringify(snapshot.json));
-              assert.equal(daemon.session()?.snapshot?.backend, 'macos-helper');
-              assert.equal(daemon.session()?.snapshot?.nodes[0]?.surface, 'frontmost-app');
             },
           },
           {
@@ -275,6 +276,55 @@ test('Provider-backed integration macOS desktop flow uses semantic host and help
             expectData: { x: 116, y: 80 },
           },
           {
+            name: 'refresh frontmost refs before the repeat press',
+            command: 'snapshot',
+            flags: { snapshotInteractiveOnly: true },
+            assert: (snapshot) => {
+              const general = snapshot.json?.result?.data?.nodes?.find(
+                (node: { label?: string }) => node.label === 'General',
+              );
+              assert.equal(general?.ref, 'e2', JSON.stringify(snapshot.json));
+            },
+          },
+          {
+            name: 'double tap snapshot ref',
+            command: 'press',
+            positionals: ['@e2'],
+            flags: { doubleTap: true },
+            expectData: { x: 116, y: 80, doubleTap: true },
+          },
+        ]);
+
+        const helperScreenshotCallsBeforeFrontmostRefusal = appleTool.calls.filter(
+          (call) => call[0] === 'macos-helper' && call[1] === 'screenshot',
+        ).length;
+        const frontmostFullscreenRefusal = await daemon.callCommand('screenshot', [], {
+          out: screenshotPath,
+          screenshotFullscreen: true,
+        });
+        const frontmostRefusalErrorData = assertRpcError(
+          frontmostFullscreenRefusal,
+          400,
+          'INVALID_ARGS',
+          /--fullscreen is not accepted on the macOS frontmost-app surface/,
+        );
+        const frontmostRefusalDetails = frontmostRefusalErrorData.details as
+          | Record<string, unknown>
+          | undefined;
+        assert.equal(
+          frontmostRefusalDetails?.reason,
+          SCREENSHOT_FULLSCREEN_REASONS.macOsHelperSurfaceFixedFrame.reason,
+        );
+        assert.equal(frontmostRefusalDetails?.surface, 'frontmost-app');
+        assert.equal(
+          appleTool.calls.filter((call) => call[0] === 'macos-helper' && call[1] === 'screenshot')
+            .length,
+          helperScreenshotCallsBeforeFrontmostRefusal,
+          'A refused --fullscreen frontmost-app screenshot must not reach the macos-helper',
+        );
+
+        await runProviderScenario(daemon, [
+          {
             name: 'switch to desktop surface',
             command: 'open',
             flags: {
@@ -286,6 +336,35 @@ test('Provider-backed integration macOS desktop flow uses semantic host and help
               appBundleId: undefined,
             },
           },
+        ]);
+
+        const helperScreenshotCallsBeforeRefusal = appleTool.calls.filter(
+          (call) => call[0] === 'macos-helper' && call[1] === 'screenshot',
+        ).length;
+        const fullscreenRefusal = await daemon.callCommand('screenshot', [], {
+          out: screenshotPath,
+          screenshotFullscreen: true,
+        });
+        const refusalErrorData = assertRpcError(
+          fullscreenRefusal,
+          400,
+          'INVALID_ARGS',
+          /--fullscreen is not accepted on the macOS desktop surface/,
+        );
+        const refusalDetails = refusalErrorData.details as Record<string, unknown> | undefined;
+        assert.equal(
+          refusalDetails?.reason,
+          SCREENSHOT_FULLSCREEN_REASONS.macOsHelperSurfaceFixedFrame.reason,
+        );
+        assert.equal(refusalDetails?.surface, 'desktop');
+        assert.equal(
+          appleTool.calls.filter((call) => call[0] === 'macos-helper' && call[1] === 'screenshot')
+            .length,
+          helperScreenshotCallsBeforeRefusal,
+          'A refused --fullscreen desktop screenshot must not reach the macos-helper',
+        );
+
+        await runProviderScenario(daemon, [
           {
             name: 'read desktop surface state',
             command: 'appstate',
@@ -298,11 +377,10 @@ test('Provider-backed integration macOS desktop flow uses semantic host and help
             },
           },
           {
-            name: 'capture fullscreen desktop screenshot',
+            name: 'capture desktop screenshot',
             command: 'screenshot',
             flags: {
               out: screenshotPath,
-              screenshotFullscreen: true,
             },
             expectData: { path: screenshotPath },
             assert: () => {
@@ -314,7 +392,6 @@ test('Provider-backed integration macOS desktop flow uses semantic host and help
             command: 'screenshot',
             flags: {
               out: scaledScreenshotPath,
-              screenshotFullscreen: true,
               screenshotScale: 0.5,
             },
             expectData: { path: scaledScreenshotPath },
@@ -330,8 +407,6 @@ test('Provider-backed integration macOS desktop flow uses semantic host and help
                 snapshot.json?.result?.data?.nodes?.map((node: { label?: string }) => node.label),
                 ['Desktop', 'Notes', 'Notes', 'Pinned'],
               );
-              assert.equal(daemon.session()?.snapshot?.backend, 'macos-helper');
-              assert.equal(daemon.session()?.snapshot?.nodes[0]?.surface, 'desktop');
             },
           },
           {
@@ -350,7 +425,6 @@ test('Provider-backed integration macOS desktop flow uses semantic host and help
               assert.equal(nodes[0]?.label, 'Notes', JSON.stringify(snapshot.json));
               assert.equal(nodes[0]?.depth, 0, JSON.stringify(snapshot.json));
               assert.equal(nodes[0]?.parentIndex, undefined, JSON.stringify(snapshot.json));
-              assert.equal(daemon.session()?.snapshot?.backend, 'macos-helper');
             },
           },
           {
@@ -373,8 +447,6 @@ test('Provider-backed integration macOS desktop flow uses semantic host and help
                 snapshot.json?.result?.data?.nodes?.map((node: { label?: string }) => node.label),
                 ['Menu Bar', 'File'],
               );
-              assert.equal(daemon.session()?.snapshot?.backend, 'macos-helper');
-              assert.equal(daemon.session()?.snapshot?.nodes[0]?.surface, 'menubar');
             },
           },
           {
@@ -405,8 +477,7 @@ test('Provider-backed integration macOS desktop flow uses semantic host and help
                 snapshot.json?.result?.data?.nodes?.map((node: { label?: string }) => node.label),
                 ['Menu Bar', 'Demo'],
               );
-              assert.equal(daemon.session()?.snapshot?.backend, 'macos-helper');
-              assert.equal(daemon.session()?.snapshot?.nodes[1]?.bundleId, 'com.example.demo');
+              assert.equal(snapshot.json?.result?.data?.nodes?.[1]?.bundleId, 'com.example.demo');
             },
           },
         ]);
@@ -475,7 +546,6 @@ test('Provider-backed integration macOS desktop flow uses semantic host and help
           screenshotPath,
           '--surface',
           'desktop',
-          '--fullscreen',
         ]);
         assertFlatToolCall(appleTool.calls, [
           'macos-helper',
@@ -484,7 +554,6 @@ test('Provider-backed integration macOS desktop flow uses semantic host and help
           scaledScreenshotPath,
           '--surface',
           'desktop',
-          '--fullscreen',
         ]);
         assertFlatToolCall(appleTool.calls, [
           'macos-helper',
@@ -505,6 +574,19 @@ test('Provider-backed integration macOS desktop flow uses semantic host and help
           '116',
           '--y',
           '80',
+          '--bundle-id',
+          'com.apple.systempreferences',
+          '--surface',
+          'frontmost-app',
+        ]);
+        assertFlatToolCall(appleTool.calls, [
+          'macos-helper',
+          'press',
+          '--x',
+          '116',
+          '--y',
+          '80',
+          '--double-click',
           '--bundle-id',
           'com.apple.systempreferences',
           '--surface',

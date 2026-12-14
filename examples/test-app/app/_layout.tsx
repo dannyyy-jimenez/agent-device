@@ -24,10 +24,17 @@ function RootLayoutContent() {
       >
         <Stack.Screen name="(tabs)" />
         <Stack.Screen name="accessory-setup" />
+        <Stack.Screen name="auth-session-lab" />
         <Stack.Screen name="automation" options={{ headerShown: true, title: 'Automation' }} />
         <Stack.Screen name="inert" options={{ presentation: 'fullScreenModal' }} />
         <Stack.Screen name="snapshot-depth" />
         <Stack.Screen name="deep-tree" />
+        <Stack.Screen name="heavy-feed" options={{ headerShown: true, title: 'Heavy feed' }} />
+        <Stack.Screen name="ticker" />
+        <Stack.Screen name="perf-lab" />
+        <Stack.Screen name="settle-lab" />
+        <Stack.Screen name="settle-lab-result" />
+        <Stack.Screen name="refresh-lab" />
         <Stack.Screen name="product/[productId]" />
         <Stack.Screen name="webview" />
       </Stack>

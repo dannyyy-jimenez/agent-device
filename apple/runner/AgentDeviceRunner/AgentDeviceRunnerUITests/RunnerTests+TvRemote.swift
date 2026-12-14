@@ -5,6 +5,18 @@ enum RunnerInteractionOutcome {
   /// A capability/state gap, surfaced to the caller as an UNSUPPORTED_OPERATION error.
   /// `hint` is an optional actionable next step (mapped to ErrorPayload.hint).
   case unsupported(message: String, hint: String?)
+  /// The iOS event synthesis refused before any of its events reached XCTest, so nothing was sent.
+  /// Only the iOS synthesis produces it (`synthesizedGestureOutcome` and the `nativePlannedGesture`
+  /// refusals); it answers SYNTHESIZED_GESTURE_NOT_DISPATCHED. Platform arms keep `.unsupported`.
+  case notDispatched(message: String, hint: String?)
+
+  /// The message and hint of a refusal; nil for `.performed`.
+  var refusalText: (message: String, hint: String?)? {
+    switch self {
+    case .performed: return nil
+    case .unsupported(let message, let hint), .notDispatched(let message, let hint): return (message, hint)
+    }
+  }
 }
 
 enum TvRemoteButton: String {
@@ -18,28 +30,6 @@ enum TvRemoteButton: String {
 }
 
 extension RunnerTests {
-#if AGENT_DEVICE_RUNNER_UNIT_TESTS
-  func testTvRemoteButtonMappingAcceptsSupportedNamesAndRejectsUnknown() {
-    let supported = [
-      ("select", "select"),
-      ("SELECT", "select"),
-      ("menu", "menu"),
-      ("home", "home"),
-      ("up", "up"),
-      ("down", "down"),
-      ("left", "left"),
-      ("right", "right"),
-    ]
-    for (raw, expected) in supported {
-      XCTAssertEqual(tvRemoteButton(from: raw)?.rawValue, expected)
-    }
-
-    for raw in [String?(nil), "", "volumeUp", "select "] {
-      XCTAssertNil(tvRemoteButton(from: raw))
-    }
-  }
-#endif
-
   func resolveTvRemoteDoublePressDelay() -> TimeInterval {
     guard
       let raw = ProcessInfo.processInfo.environment["AGENT_DEVICE_TV_REMOTE_DOUBLE_PRESS_DELAY_MS"],
@@ -74,28 +64,27 @@ extension RunnerTests {
   }
 
   func elementHasFocus(_ element: XCUIElement) -> Bool {
-    var focused = false
-    _ = RunnerObjCExceptionCatcher.catchException({
-      if let value = (element as NSObject).value(forKey: "hasFocus") as? Bool {
-        focused = value
-      }
-    })
-    return focused
+    return focusBool(element as NSObject)
   }
 
-  func activateElement(app: XCUIApplication, element: XCUIElement, action: String) -> RunnerInteractionOutcome {
+  func activateElement(
+    app: XCUIApplication,
+    element: XCUIElement,
+    action: String,
+    resolvedFrame: CGRect? = nil
+  ) throws -> RunnerInteractionOutcome {
     if let outcome = selectFocusedTvElement(app: app, element: element, action: action) {
       return outcome
     }
 #if os(tvOS)
     return performElementTap(element)
 #else
-    let frame = element.frame
+    let frame = resolvedFrame ?? element.frame
     if !frame.isEmpty {
       // XCUIElement.tap() can fail the whole XCTest after navigation because it
       // re-resolves the tapped element even after the app removed it. Keep the
       // selector target semantic, then activate its resolved stable screen point.
-      return tapAt(app: app, x: frame.midX, y: frame.midY)
+      return try tapAt(app: app, x: frame.midX, y: frame.midY)
     }
     return performElementTap(element)
 #endif

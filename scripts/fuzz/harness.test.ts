@@ -12,9 +12,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { LANE_ENVELOPE_SCHEMA_VERSION } from '../lib/lane-envelope.ts';
+import { LANE_ENVELOPE_SCHEMA_VERSION } from '@agent-device/test-kit';
 import { CASE_GENERATION_INPUTS } from './envelope.ts';
-import { runCases } from './execute.ts';
+import { createCaseRunner, runCases } from './execute.ts';
 import { checkCase } from './invariant.ts';
 import { SELF_CHECK_TARGETS } from './self-check-targets.ts';
 
@@ -211,37 +211,67 @@ describe('run envelope', () => {
 });
 
 describe('artifact promotion', () => {
-  it('promotes a saved failing case into the corpus, once', () => {
+  it.each([false, true])('promotes a saved failing case once (existing corpus: %s)', (existing) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fuzz-promote-'));
     const corpus = path.join(dir, 'regressions.json');
-    fs.writeFileSync(corpus, '[]\n');
+    const entry = { target: 'self-check-untyped-throw', input: 'promote me', note: 'existing' };
+    fs.writeFileSync(corpus, JSON.stringify(existing ? [entry] : []));
     const artifact = path.join(dir, 'case.json');
     fs.writeFileSync(
       artifact,
       JSON.stringify({
         target: 'self-check-untyped-throw',
         input: 'promote me',
-        kind: 'untyped-throw',
-        detail: 'seeded',
+        kind: 'empty-hint',
+        detail: 'artifact-only',
       }),
     );
     const env = { AGENT_DEVICE_FUZZ_CORPUS: corpus };
 
-    const first = runHarness(['--input-file', artifact, '--append-corpus'], env);
-    expect(first.stdout).toContain('Case still violates the invariant');
-    expect(first.stdout).toContain('Appended 1 case(s)');
-    expect(first.status).toBe(1);
+    const { status, stdout } = runHarness(['--input-file', artifact, '--append-corpus'], env);
+    expect(stdout).toContain('Case still violates the invariant');
+    expect(stdout).toContain(
+      existing ? 'already contains every failing case' : 'Appended 1 case(s)',
+    );
+    expect(status).toBe(1);
     expect(JSON.parse(fs.readFileSync(corpus, 'utf8'))).toEqual([
       {
-        target: 'self-check-untyped-throw',
-        input: 'promote me',
-        note: expect.stringContaining('untyped-throw'),
+        ...entry,
+        note: existing
+          ? entry.note
+          : expect.stringContaining('untyped-throw: Error: self-check untyped throw'),
       },
     ]);
 
-    const second = runHarness(['--input-file', artifact, '--append-corpus'], env);
-    expect(second.stdout).toContain('already contains every failing case');
-    expect(JSON.parse(fs.readFileSync(corpus, 'utf8'))).toHaveLength(1);
     fs.rmSync(dir, { recursive: true, force: true });
   });
+});
+
+it.each([['--help'], ['--target', 'selector', '--iterations', '1']])(
+  'fuzz entrypoint %j does not require an installed Maestro plugin',
+  (...args) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fuzz-no-plugin-'));
+    try {
+      const result = runHarness([...args, '--artifact-dir', dir], {
+        AGENT_DEVICE_HOME: path.join(dir, 'empty-home'),
+      });
+      expect(result.status).toBe(0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+it('concurrent close waits for the worker cleanup and exit', async () => {
+  const runner = await createCaseRunner(targetNamed('self-check-untyped-throw'), 750);
+  let closed = false;
+  const first = runner.close().then(() => {
+    closed = true;
+  });
+  try {
+    await runner.close();
+    expect(closed).toBe(true);
+  } finally {
+    await first;
+  }
 });

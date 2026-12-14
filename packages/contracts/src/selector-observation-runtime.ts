@@ -1,3 +1,4 @@
+import type { Point, Rect } from '@agent-device/kernel/snapshot';
 import type { ElementSelectorKey } from './interactor-types.ts';
 import type { RuntimeOperationFact } from './platform-runtime.ts';
 import type { SessionSurface } from './session-surface.ts';
@@ -10,36 +11,95 @@ type ObservationInput = Readonly<{
 }>;
 
 export type FindTextInput = ObservationInput & Readonly<{ text: string }>;
-export type FindSelectorInput = ObservationInput &
-  Readonly<{ selector: Readonly<{ key: ElementSelectorKey; value: string }> }>;
+
+export type QuerySelectorInput = ObservationInput &
+  (
+    | Readonly<{
+        selector: Readonly<{ key: ElementSelectorKey; value: string }>;
+        /**
+         * `hittability` swaps the read for the lean one-element probe: no property enumeration, no
+         * hittable preference among matches. The answer is `QuerySelectorResult.hittability`.
+         */
+        probe?: 'hittability';
+      }>
+    | Readonly<{
+        /** The live hit test at `point` before a press. The answer is `touchReceiver`. */
+        probe: 'touchReceiver';
+        point: Point;
+        targetRect: Rect;
+      }>
+  );
 
 /**
  * Positive native observations are authoritative and preserve matches that an advertising owner's
  * bulk capture may omit. A negative observation means only "not proven by this owner"; the caller
- * must still consult its required canonical capture. Owners without either semantic source report
+ * must still consult its required canonical capture. Owners without a native text source report
  * that conditional operation unavailable and rely on their parity-proven capture path.
  */
 export type SelectorObservationResult = Readonly<{ found: boolean }>;
 export type FindTextResult = SelectorObservationResult;
-export type FindSelectorResult = SelectorObservationResult;
+
+/**
+ * The live geometry the owner read for the matched node, projected to the two fields the
+ * off-screen rescue consumes. Owners without a node-scoped live read report the operation
+ * unavailable; the caller then refuses on its bulk-tree verdict unchanged.
+ */
+export type QuerySelectorNodeReading = Readonly<{
+  rect: Rect;
+  hittable: boolean;
+}>;
+
+/**
+ * What the lean probe read: how many elements the selector matched (every match, hittable or not)
+ * and, when exactly one matched, its live frame and `isHittable`.
+ */
+export type HittabilityProbeReading = Readonly<{
+  matchCount: number;
+  hittable?: boolean;
+  rect?: Rect;
+}>;
+
+/**
+ * What the live hit test read. `measured`: the element hit at the point, then its ancestors,
+ * nearest first, up to the first one larger than the target that holds it. `windowed`: the app
+ * does not fill the screen, so the hit test and snapshot rects are in different spaces. `failed`:
+ * the hit test or a read failed.
+ */
+export type TouchReceiverReading =
+  | Readonly<{ kind: 'measured'; chain: readonly TouchReceiverElement[] }>
+  | Readonly<{ kind: 'windowed' }>
+  | Readonly<{ kind: 'failed' }>;
+
+/** One element a touch receiver read found, in the space of snapshot rects. */
+export type TouchReceiverElement = Readonly<{ identifier?: string; label?: string; rect: Rect }>;
+
+export type QuerySelectorResult = SelectorObservationResult &
+  Readonly<{
+    node?: QuerySelectorNodeReading;
+    hittability?: HittabilityProbeReading;
+    touchReceiver?: TouchReceiverReading;
+  }>;
 
 export type SelectorObservationRuntimeOperations = Readonly<{
   findText(input: FindTextInput): Promise<FindTextResult>;
-  findSelector(input: FindSelectorInput): Promise<FindSelectorResult>;
+  querySelector(input: QuerySelectorInput): Promise<QuerySelectorResult>;
 }>;
 export type FindTextRuntimeOperations = Pick<SelectorObservationRuntimeOperations, 'findText'>;
-export type FindSelectorRuntimeOperations = Pick<
+export type QuerySelectorRuntimeOperations = Pick<
   SelectorObservationRuntimeOperations,
-  'findSelector'
+  'querySelector'
 >;
 
 export type SelectorObservationRuntimeOperationFacts = Readonly<{
   findText: RuntimeOperationFact;
-  findSelector: RuntimeOperationFact;
+  querySelector: RuntimeOperationFact;
 }>;
 
 export function selectorObservationRuntimeOperationFacts(
   input: SelectorObservationRuntimeOperationFacts,
 ): SelectorObservationRuntimeOperationFacts {
-  return Object.freeze({ findText: input.findText, findSelector: input.findSelector });
+  return Object.freeze({
+    findText: input.findText,
+    querySelector: input.querySelector,
+  });
 }

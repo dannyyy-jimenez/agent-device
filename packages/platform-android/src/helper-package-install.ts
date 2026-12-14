@@ -5,13 +5,21 @@ import {
   androidAdbResultError,
   installAndroidAdbPackage,
   pullAndroidAdbFile,
+  runAdbShell,
   type AndroidAdbExecutor,
+  type AndroidAdbExecutorResult,
   type AndroidAdbProvider,
 } from './adb-executor.ts';
+import type { AndroidAdbPackageInstallOptions } from './adb-transfer.ts';
+import {
+  attachAndroidHelperInstallTimeoutHint,
+  hasAndroidAdbInstallSignatureMismatch,
+} from './adb-failure.ts';
 import { requireAndroidAdbHost } from './adb-host.ts';
-import type {
-  AndroidHelperInstallDecision,
-  InstalledAndroidHelperState,
+import {
+  ANDROID_HELPER_INSTALL_STATE_REASONS,
+  type AndroidHelperInstallDecision,
+  type InstalledAndroidHelperState,
 } from './helper-artifacts.ts';
 
 // Shared install/version-check/checksum lifecycle for the three Android helper APKs.
@@ -20,6 +28,66 @@ export type { AndroidHelperInstallDecision, InstalledAndroidHelperState };
 
 const ANDROID_HELPER_IDENTITY_TIMEOUT_MS = 10_000;
 
+/**
+ * The one install seam every Android helper APK crosses, so an install timeout carries the
+ * install-specific hint wherever a helper is pushed on. Non-timeout failures pass through
+ * exactly as the transfer layer classified them; app installs keep their own advice.
+ */
+async function installAndroidHelperPackage(
+  apkPath: string,
+  options?: AndroidAdbPackageInstallOptions,
+): Promise<AndroidAdbExecutorResult> {
+  try {
+    return await installAndroidAdbPackage(apkPath, options);
+  } catch (error) {
+    throw attachAndroidHelperInstallTimeoutHint(error);
+  }
+}
+
+/**
+ * Installs a helper over the installed one. A helper signed with another key cannot be updated
+ * in place, so it is removed and the install runs once more.
+ */
+export async function installAndroidHelperReplacingInstalled(
+  adb: AndroidAdbExecutor,
+  apkPath: string,
+  packageName: string,
+  options: AndroidAdbPackageInstallOptions & { uninstallFirst?: boolean },
+): Promise<AndroidAdbExecutorResult> {
+  const { uninstallFirst, ...installOptions } = options;
+  const uninstall = async () =>
+    await adb(['uninstall', packageName], {
+      allowFailure: true,
+      timeoutMs: options.timeoutMs,
+      signal: options.signal,
+    });
+  if (uninstallFirst) await uninstall();
+  const install = async () =>
+    await installAndroidHelperPackage(apkPath, {
+      ...installOptions,
+      replace: true,
+      allowFailure: true,
+    });
+  const result = await install();
+  if (result.exitCode === 0 || !hasAndroidAdbInstallSignatureMismatch(result)) {
+    return result;
+  }
+  const uninstalled = await uninstall();
+  const retry = await install();
+  if (retry.exitCode === 0 || uninstalled.exitCode === 0) return retry;
+  const uninstallOutput = [uninstalled.stdout, uninstalled.stderr].filter(Boolean).join('\n');
+  if (!uninstallOutput) return retry;
+  return {
+    ...retry,
+    stderr: [
+      retry.stderr,
+      `Previous uninstall output after INSTALL_FAILED_UPDATE_INCOMPATIBLE: ${uninstallOutput}`,
+    ]
+      .filter(Boolean)
+      .join('\n'),
+  };
+}
+
 async function ensureAndroidHelperPackageInstalled(options: {
   adb: AndroidAdbExecutor;
   adbProvider: AndroidAdbProvider;
@@ -27,8 +95,9 @@ async function ensureAndroidHelperPackageInstalled(options: {
   versionCode: number;
   apkPath: string;
   sha256: string;
-  cache: Set<string>;
+  cache: Map<string, string>;
   deviceKey: string;
+  beforeInstall?: () => Promise<void>;
   installTimeoutMs: number;
   helperLabel: string;
 }): Promise<AndroidHelperInstallDecision> {
@@ -45,7 +114,13 @@ async function ensureAndroidHelperPackageInstalled(options: {
     helperLabel,
   } = options;
   const cacheKey = `${deviceKey}\0${packageName}\0${versionCode}\0${sha256}`;
-  if (cache.has(cacheKey)) {
+  const verifiedApkPath = cache.get(cacheKey);
+  // The memo skips the checksums, never the path check: a wiped, restored, or reinstalled helper
+  // no longer lives at the verified path.
+  if (
+    verifiedApkPath !== undefined &&
+    (await readAndroidHelperBaseApkPath(adb, packageName)) === verifiedApkPath
+  ) {
     return {
       packageName,
       versionCode,
@@ -54,6 +129,7 @@ async function ensureAndroidHelperPackageInstalled(options: {
       reason: 'current',
     };
   }
+  cache.delete(cacheKey);
   await verifyAndroidHelperApkChecksum(apkPath, sha256, helperLabel);
   const state = await inspectInstalledAndroidHelper({
     adb,
@@ -64,20 +140,21 @@ async function ensureAndroidHelperPackageInstalled(options: {
   });
 
   if (state.reason === 'current') {
-    cache.add(cacheKey);
+    cache.set(cacheKey, state.apkPath);
     return {
       packageName,
       versionCode,
-      ...state,
+      installedVersionCode: state.installedVersionCode,
+      installedSha256: state.installedSha256,
       installed: false,
+      reason: state.reason,
     };
   }
 
-  const result = await installAndroidAdbPackage(apkPath, {
+  await options.beforeInstall?.();
+  const result = await installAndroidHelperReplacingInstalled(adb, apkPath, packageName, {
+    uninstallFirst: state.reason === ANDROID_HELPER_INSTALL_STATE_REASONS.newer.reason,
     provider: adbProvider,
-    replace: true,
-    allowTestPackages: true,
-    allowFailure: true,
     timeoutMs: installTimeoutMs,
   });
   if (result.exitCode !== 0) {
@@ -87,13 +164,30 @@ async function ensureAndroidHelperPackageInstalled(options: {
       reason: state.reason,
     });
   }
-  cache.add(cacheKey);
   return {
     packageName,
     versionCode,
     ...state,
     installed: true,
   };
+}
+
+/**
+ * The installed helper's base APK path. Android 8.0 and later give each install a new random
+ * directory, so an unchanged path after a verified install names the same APK bytes.
+ */
+export async function readAndroidHelperBaseApkPath(
+  adb: AndroidAdbExecutor,
+  packageName: string,
+  signal?: AbortSignal,
+  timeoutMs = ANDROID_HELPER_IDENTITY_TIMEOUT_MS,
+): Promise<string | undefined> {
+  const result = await runAdbShell(adb, ['pm', 'path', packageName], {
+    allowFailure: true,
+    timeoutMs,
+    signal,
+  });
+  return result.exitCode === 0 ? readBaseApkPath(result.stdout) : undefined;
 }
 
 export async function inspectInstalledAndroidHelper(options: {
@@ -105,30 +199,41 @@ export async function inspectInstalledAndroidHelper(options: {
   signal?: AbortSignal;
 }): Promise<InstalledAndroidHelperState> {
   const { adb, adbProvider, packageName, versionCode, sha256, signal } = options;
-  const installedVersionCode = await readInstalledAndroidPackageVersionCode(
+  const installedVersionCode = await readInstalledAndroidHelperVersionCode(
     adb,
     packageName,
     signal,
   );
-  if (installedVersionCode === undefined) return { reason: 'missing' };
-  if (installedVersionCode < versionCode) return { installedVersionCode, reason: 'outdated' };
-  if (installedVersionCode > versionCode) return { installedVersionCode, reason: 'current' };
+  if (installedVersionCode === undefined)
+    return { reason: ANDROID_HELPER_INSTALL_STATE_REASONS.missing.reason };
+  if (installedVersionCode < versionCode)
+    return {
+      installedVersionCode,
+      reason: ANDROID_HELPER_INSTALL_STATE_REASONS.outdated.reason,
+    };
+  if (installedVersionCode > versionCode)
+    return { installedVersionCode, reason: ANDROID_HELPER_INSTALL_STATE_REASONS.newer.reason };
 
   try {
-    const installedSha256 = await readInstalledAndroidPackageSha256(
+    const { apkPath, installedSha256 } = await readInstalledAndroidPackageApk(
       adb,
       adbProvider,
       packageName,
       signal,
     );
-    return {
-      installedVersionCode,
-      installedSha256,
-      reason: installedSha256 === sha256 ? 'current' : 'mismatched',
-    };
+    return installedSha256 === sha256
+      ? { installedVersionCode, installedSha256, apkPath, reason: 'current' }
+      : {
+          installedVersionCode,
+          installedSha256,
+          reason: ANDROID_HELPER_INSTALL_STATE_REASONS.mismatched.reason,
+        };
   } catch {
     signal?.throwIfAborted();
-    return { installedVersionCode, reason: 'unverifiable' };
+    return {
+      installedVersionCode,
+      reason: ANDROID_HELPER_INSTALL_STATE_REASONS.unverifiable.reason,
+    };
   }
 }
 
@@ -167,7 +272,7 @@ export function makeEnsureAndroidHelperInstalled<
     manifest: { packageName: string; versionCode: number; sha256: string };
   },
 >(params: {
-  cache: Set<string>;
+  cache: Map<string, string>;
   installTimeoutMs: number;
   helperLabel: string;
 }): (options: {
@@ -175,6 +280,7 @@ export function makeEnsureAndroidHelperInstalled<
   adbProvider: AndroidAdbProvider;
   artifact: Artifact;
   deviceKey: string;
+  beforeInstall?: () => Promise<void>;
 }) => Promise<AndroidHelperInstallDecision> {
   return async (options) => {
     return await ensureAndroidHelperPackageInstalled({
@@ -186,44 +292,57 @@ export function makeEnsureAndroidHelperInstalled<
       sha256: options.artifact.manifest.sha256,
       cache: params.cache,
       deviceKey: options.deviceKey,
+      beforeInstall: options.beforeInstall,
       installTimeoutMs: params.installTimeoutMs,
       helperLabel: params.helperLabel,
     });
   };
 }
 
-async function readInstalledAndroidPackageVersionCode(
+/**
+ * The installed versionCode from `dumpsys package`, which every supported Android level answers.
+ * `pm list packages --show-versioncode` is absent before Android 8.0.
+ */
+export async function readInstalledAndroidHelperVersionCode(
   adb: AndroidAdbExecutor,
   packageName: string,
   signal?: AbortSignal,
+  timeoutMs = 5_000,
 ): Promise<number | undefined> {
-  const result = await adb(
-    ['shell', 'cmd', 'package', 'list', 'packages', '--show-versioncode', packageName],
-    { allowFailure: true, timeoutMs: 5_000, signal },
-  );
+  const result = await runAdbShell(adb, ['dumpsys', 'package', packageName], {
+    allowFailure: true,
+    timeoutMs,
+    signal,
+  });
   if (result.exitCode !== 0) return undefined;
   const match = new RegExp(
-    `package:${escapeRegExp(packageName)}(?:\\s|$).*versionCode:(\\d+)`,
-  ).exec(`${result.stdout}\n${result.stderr}`);
+    `Package \\[${escapeRegExp(packageName)}\\][\\s\\S]*?\\bversionCode=(\\d+)`,
+  ).exec(result.stdout);
   return match ? Number(match[1]) : undefined;
 }
 
-async function readInstalledAndroidPackageSha256(
+async function readInstalledAndroidPackageApk(
   adb: AndroidAdbExecutor,
   adbProvider: AndroidAdbProvider,
   packageName: string,
   signal?: AbortSignal,
-): Promise<string> {
-  const pathResult = await adb(['shell', 'pm', 'path', packageName], {
-    allowFailure: true,
-    timeoutMs: ANDROID_HELPER_IDENTITY_TIMEOUT_MS,
-    signal,
-  });
-  const remotePath = readBaseApkPath(`${pathResult.stdout}\n${pathResult.stderr}`);
-  if (pathResult.exitCode !== 0 || !remotePath) {
+): Promise<{ apkPath: string; installedSha256: string }> {
+  const remotePath = await readAndroidHelperBaseApkPath(adb, packageName, signal);
+  if (!remotePath) {
     throw new AppError('COMMAND_FAILED', 'Could not resolve installed Android helper APK');
   }
+  return {
+    apkPath: remotePath,
+    installedSha256: await readAndroidDeviceFileSha256(adbProvider, remotePath, signal),
+  };
+}
 
+/** The SHA-256 of one file on the device, pulled to a private temp directory and hashed there. */
+export async function readAndroidDeviceFileSha256(
+  adbProvider: AndroidAdbProvider,
+  remotePath: string,
+  signal?: AbortSignal,
+): Promise<string> {
   const files = requireAndroidAdbHost().files;
   const tempDirectory = await files.makeTempDirectory('agent-device-helper-');
   const localPath = path.join(tempDirectory, 'base.apk');
@@ -236,7 +355,6 @@ async function readInstalledAndroidPackageSha256(
     });
     if (pull.exitCode !== 0) {
       throw androidAdbResultError('Could not read installed Android helper APK', pull, {
-        packageName,
         remotePath,
       });
     }
@@ -246,7 +364,8 @@ async function readInstalledAndroidPackageSha256(
   }
 }
 
-function readBaseApkPath(output: string): string | undefined {
+/** The base APK path among the `package:` lines `pm path` prints. */
+export function readBaseApkPath(output: string): string | undefined {
   return output
     .split(/\r?\n/)
     .map((line) => (line.startsWith('package:') ? line.slice('package:'.length).trim() : ''))

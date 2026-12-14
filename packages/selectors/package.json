@@ -40,9 +40,17 @@
       "types": "./src/absence-observation-resolution.ts",
       "default": "./src/absence-observation-resolution.ts"
     },
+    "./interaction-action": {
+      "types": "./src/interaction-action.ts",
+      "default": "./src/interaction-action.ts"
+    },
     "./interaction-error": {
       "types": "./src/interaction-error.ts",
       "default": "./src/interaction-error.ts"
+    },
+    "./interaction-offscreen": {
+      "types": "./src/interaction-offscreen.ts",
+      "default": "./src/interaction-offscreen.ts"
     },
     "./interaction-positionals": {
       "types": "./src/interaction-positionals.ts",
@@ -52,13 +60,17 @@
       "types": "./src/interaction-targeting.ts",
       "default": "./src/interaction-targeting.ts"
     },
-    "./interaction-targeting-fixtures": {
-      "types": "./src/interaction-targeting.fixtures.ts",
-      "default": "./src/interaction-targeting.fixtures.ts"
-    },
     "./interaction-touch-point": {
       "types": "./src/interaction-touch-point.ts",
       "default": "./src/interaction-touch-point.ts"
+    },
+    "./node-touch-point": {
+      "types": "./src/node-touch-point.ts",
+      "default": "./src/node-touch-point.ts"
+    },
+    "./keyboard-occlusion": {
+      "types": "./src/keyboard-occlusion.ts",
+      "default": "./src/keyboard-occlusion.ts"
     },
     "./press-retarget": {
       "types": "./src/press-retarget.ts",
@@ -79,9 +91,14 @@
     "./touch-semantics": {
       "types": "./src/touch-semantics.ts",
       "default": "./src/touch-semantics.ts"
+    },
+    "./target-evidence": {
+      "types": "./src/target-evidence.ts",
+      "default": "./src/target-evidence.ts"
     }
   },
   "devDependencies": {
+    "@agent-device/test-kit": "workspace:*",
     "fast-check": "^4.9.0"
   }
 }

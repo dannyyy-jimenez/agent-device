@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, test, vi } from 'vitest';
 import assert from 'node:assert/strict';
-import { mkdtempForTestSync } from './test-utils/tmp-dir.ts';
+import { mkdtempForTestSync } from '@agent-device/test-kit';
 
 vi.mock('../cli/commands/agent-cdp.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../cli/commands/agent-cdp.ts')>();
@@ -18,8 +18,8 @@ import { installIsolatedCliTestEnv } from './cli-test-env.ts';
 import {
   hashRemoteConfigFile,
   writeRemoteConnectionState,
-} from '../remote/remote-connection-state.ts';
-import type { DaemonResponse } from '../daemon-client/daemon-client.ts';
+} from '@agent-device/remote/remote-connection-state';
+import type { DaemonResponse } from '@agent-device/daemon-client';
 
 afterEach(() => {
   vi.clearAllMocks();

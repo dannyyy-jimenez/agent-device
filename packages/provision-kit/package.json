@@ -10,10 +10,6 @@
     "@agent-device/kernel": "workspace:*"
   },
   "exports": {
-    "./managed-device-scope": {
-      "types": "./src/managed-device-scope.ts",
-      "default": "./src/managed-device-scope.ts"
-    },
     "./app-resolution-cache": {
       "types": "./src/app-resolution-cache.ts",
       "default": "./src/app-resolution-cache.ts"
@@ -30,10 +26,6 @@
       "types": "./src/install-source.ts",
       "default": "./src/install-source.ts"
     },
-    "./install-source-config": {
-      "types": "./src/install-source-config.ts",
-      "default": "./src/install-source-config.ts"
-    },
     "./install-source-network": {
       "types": "./src/install-source-network.ts",
       "default": "./src/install-source-network.ts"
@@ -42,13 +34,18 @@
       "types": "./src/install-source-network-transport.ts",
       "default": "./src/install-source-network-transport.ts"
     },
+    "./provider-lease-table": {
+      "types": "./src/provider-lease-table.ts",
+      "default": "./src/provider-lease-table.ts"
+    },
     "./toolchain-probe": {
       "types": "./src/toolchain-probe.ts",
       "default": "./src/toolchain-probe.ts"
     }
   },
   "devDependencies": {
+    "@agent-device/test-kit": "workspace:*",
     "ipaddr.js": "^2.5.0",
-    "undici": "7.29.0"
+    "socks": "^2.8.11"
   }
 }

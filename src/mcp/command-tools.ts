@@ -1,30 +1,39 @@
 import type { AgentDeviceClientConfig } from '@agent-device/contracts/client';
-import type { AgentDeviceClient } from '../client/client-types.ts';
-import type { CommandMetadata, JsonSchema } from '../commands/command-contract.ts';
-import type { CommandExecutionResult } from '../commands/command-surface.ts';
-import { RESPONSE_LEVELS, type ResponseLevel } from '@agent-device/kernel/contracts';
-import { formatCliOutput } from '../commands/cli-output.ts';
+import { suggestClosestKey } from '@agent-device/contracts/command';
 import {
+  aliasInputRefusal,
+  COMMON_INPUT_AUDIENCE,
+  commandInputExample,
   findCommandMetadata,
-  isCommandName,
   listCommandMetadata,
   listMcpCommandMetadata,
+  operatorInputRefusal,
+  type AgentDeviceClient,
+  type BindingSettings,
+  type CommandExecutionResult,
+  type CommandMetadata,
   type CommandName,
-} from '../commands/command-metadata.ts';
-import { mcpBody } from '../commands/command-text.ts';
+  type DevicePin,
+  type InputAudienceMap,
+  type JsonSchema,
+} from '@agent-device/command-surface';
+import {
+  formatCliOutput,
+  responseWarningRoute,
+  type CliOutput,
+} from '@agent-device/command-output';
+import { RESPONSE_LEVELS, type ResponseLevel } from '@agent-device/kernel/contracts';
+import type { EnvMap, HostEnvironment } from '@agent-device/kernel/source-value';
+import { mcpBody } from '@agent-device/command-registry/command-text';
 import { resolveStructuredBatchCommandName } from '@agent-device/command-registry/batch-policy';
 import {
+  resolveCommandFrameworkTier,
   resolveCommandRecordsSessionAction,
   resolveCommandTimeoutPolicy,
 } from '@agent-device/command-registry/registry';
 import { MCP_COMMAND_OUTPUT_SCHEMAS } from './mcp-output-schemas.ts';
-import { COMMON_INPUT_AUDIENCE } from '../commands/common-input-fields.ts';
 import {
-  operatorAudience,
-  operatorInputRefusal,
-  type InputAudienceMap,
-} from '../commands/input-audience.ts';
-import {
+  CONFIG_LOADER_AUDIENCE,
   MCP_TOOL_CONFIG_AUDIENCE,
   MCP_TOOL_CONFIG_KEYS,
   mcpToolConfigProperties,
@@ -45,42 +54,55 @@ export type ToolResult = {
 type CommandToolExecutorDeps = {
   createClient?: (
     config: AgentDeviceClientConfig,
+    devicePin?: DevicePin,
   ) => AgentDeviceClient | Promise<AgentDeviceClient>;
   runCommand?: (
     client: AgentDeviceClient,
     name: CommandName,
     input: Record<string, unknown>,
   ) => Promise<CommandExecutionResult>;
-};
-
-type CommandToolExecutor = {
-  execute: (name: string, input: Record<string, unknown>) => Promise<ToolResult>;
-};
-
-type McpOutputFormat = 'optimized' | 'json';
-
-type McpToolConfig = {
-  client: AgentDeviceClientConfig;
-  outputFormat: McpOutputFormat;
+  structuredContent?: StructuredContentMode;
 };
 
 /**
- * Config-file-loading keys. Not per-command flags but flags the MCP config
- * resolver reads to load an arbitrary file; never model-writable, since that
- * file can carry operator credentials and endpoints. They appear in no tool
- * schema, so admission rejects them like any unadvertised key — with a message
- * that points at the operator path instead of the generic unknown-key text.
+ * When a result carries `structuredContent`. Unset, results are text only: clients that show the
+ * model `structuredContent` instead of the text would otherwise replace the compact text with JSON.
+ * `declared` returns it from every tool that declares an outputSchema, from other tools when the
+ * call asks for machine output, and on every error; `agent-device mcp --structured` sets it.
+ * `always` returns it from every call; a host that reads results as data, such as the AI SDK
+ * adapter, sets it.
  */
-const CONFIG_LOADER_AUDIENCE: InputAudienceMap = {
-  config: operatorAudience({
-    operatorPath:
-      'Point the process serving these tools at a config file with the AGENT_DEVICE_CONFIG environment variable.',
-  }),
-  remoteConfig: operatorAudience({
-    operatorPath:
-      'Configure the remote profile on the process serving these tools, not per tool call.',
-  }),
+type StructuredContentMode = 'declared' | 'always';
+
+export type CommandToolExecutor = {
+  /** `signal` cancels the call: an abort closes its in-flight daemon request and the call settles as an error result. */
+  execute: (
+    name: string,
+    input: Record<string, unknown>,
+    options?: { signal?: AbortSignal },
+  ) => Promise<ToolResult>;
+  /** A failure outside a resolved command call, shaped like this executor's own errors. */
+  errorResult: (error: unknown) => Promise<ToolResult>;
 };
+
+type McpToolConfig = {
+  client: AgentDeviceClientConfig;
+};
+
+const mcpCommandMetadata: ReadonlyMap<string, CommandMetadata<CommandName, unknown>> = new Map(
+  listMcpCommandMetadata().map((metadata) => [metadata.name, metadata]),
+);
+
+/**
+ * A common alias (`target` for `deviceTarget`) yields to a command that declares the same key
+ * itself: `press` retired its own nested `target`, and that migration guidance must still answer.
+ */
+const COMMON_ALIAS_AUDIENCE: InputAudienceMap = Object.fromEntries(
+  Object.entries(COMMON_INPUT_AUDIENCE).filter(([, audience]) => audience.kind === 'alias'),
+);
+const COMMON_INPUT_AUDIENCE_EXCEPT_ALIASES: InputAudienceMap = Object.fromEntries(
+  Object.entries(COMMON_INPUT_AUDIENCE).filter(([, audience]) => audience.kind !== 'alias'),
+);
 
 /**
  * Every `operator` key any command declares. The deny side is deliberately
@@ -102,8 +124,9 @@ const DECLARED_OPERATOR_AUDIENCE: InputAudienceMap = Object.fromEntries(
  * operator key. `listCommandTools` and admission both read this, so a key can
  * never be hidden from the model yet admitted from the wire.
  *
- * The command's own map is spread FIRST so an `operator` classification always
- * outranks it. `retired` keys are admitted (the command's reader answers with
+ * The shared alias map is spread first, so a command that declares a field under an
+ * alias's name (its own `target`, for example) keeps it. The command's own map comes next,
+ * so an `operator` classification spread after it always outranks it. `retired` keys are admitted (the command's reader answers with
  * migration guidance), so a command that retired a key whose name another
  * declaration owns as `operator` must fail closed on the refusal, not open on
  * the guidance. Every operator key a command declares is already in
@@ -111,46 +134,84 @@ const DECLARED_OPERATOR_AUDIENCE: InputAudienceMap = Object.fromEntries(
  */
 function toolInputAudience(metadata: AdmissionMetadata): InputAudienceMap {
   return {
+    ...COMMON_ALIAS_AUDIENCE,
     ...metadata.inputAudience,
-    ...COMMON_INPUT_AUDIENCE,
+    ...COMMON_INPUT_AUDIENCE_EXCEPT_ALIASES,
     ...MCP_TOOL_CONFIG_AUDIENCE,
     ...CONFIG_LOADER_AUDIENCE,
     ...DECLARED_OPERATOR_AUDIENCE,
   };
 }
 
-export function listCommandTools(): Array<{
+/**
+ * Tool-loading hints Claude Code reads from a tool's `_meta`. A client that defers tool schemas
+ * loads an `alwaysLoad` tool up front instead of making the model search for it, and matches
+ * `searchHint` keywords when the model does search.
+ */
+type ToolLoadingMeta = {
+  'anthropic/searchHint'?: string;
+  'anthropic/alwaysLoad'?: true;
+};
+
+/** `outputSchemas` advertises each typed tool's outputSchema; only a structured host returns data that matches it. */
+export function listCommandTools(options: { outputSchemas: boolean }): Array<{
   name: string;
+  title: string;
+  annotations: { readOnlyHint: boolean; destructiveHint: boolean };
   description: string;
   inputSchema: JsonSchema;
   outputSchema?: JsonSchema;
+  _meta: ToolLoadingMeta;
 }> {
-  return listMcpCommandMetadata().map((definition) => {
+  return Array.from(mcpCommandMetadata.values(), (definition) => {
     // The registry is keyed by the typed-result commands only (CommandResultMap),
     // so guard the lookup; untyped tools resolve to no outputSchema.
     const outputSchema =
-      definition.name in MCP_COMMAND_OUTPUT_SCHEMAS
+      options.outputSchemas && definition.name in MCP_COMMAND_OUTPUT_SCHEMAS
         ? MCP_COMMAND_OUTPUT_SCHEMAS[definition.name as keyof typeof MCP_COMMAND_OUTPUT_SCHEMAS]
         : undefined;
     const advertised = advertisedInputSchema(definition.name, definition);
     return {
       name: definition.name,
+      title: definition.title,
+      annotations: {
+        readOnlyHint: definition.effect === 'read',
+        destructiveHint: definition.effect === 'destructive',
+      },
       description: withTimeoutNote(definition.name, mcpBody(definition)),
       inputSchema: advertised,
       // Only typed commands carry an outputSchema; untyped tools stay
       // byte-identical to today (no key at all), additive-only.
       ...(outputSchema ? { outputSchema } : {}),
+      _meta: toolLoadingMeta(definition),
     };
   });
+}
+
+/** The `'loop'` framework tier is the always-loaded set; see `CommandFrameworkTier`. */
+function toolLoadingMeta(definition: CommandMetadata<string, unknown>): ToolLoadingMeta {
+  return {
+    ...(definition.searchHint === undefined
+      ? {}
+      : { 'anthropic/searchHint': definition.searchHint }),
+    ...(resolveCommandFrameworkTier(definition.name) === 'loop'
+      ? { 'anthropic/alwaysLoad': true as const }
+      : {}),
+  };
 }
 
 export function createCommandToolExecutor(deps: CommandToolExecutorDeps = {}): CommandToolExecutor {
   const refPins = createToolRefPinStore();
   return {
-    execute: async (name, input) => {
-      if (!isCommandName(name)) {
-        throw new AppError('INVALID_ARGS', `Unknown command tool: ${name}`);
+    errorResult: async (error) =>
+      await buildErrorToolResult(error, deps.structuredContent, refPins, undefined, undefined),
+
+    execute: async (toolName, input, options = {}) => {
+      const metadata = mcpCommandMetadata.get(toolName);
+      if (!metadata) {
+        throw new AppError('INVALID_ARGS', 'Unknown command tool.');
       }
+      const { name } = metadata;
       // Admission boundary. The MCP router (and the AI SDK adapter) forward raw
       // tools/call arguments verbatim, so this executor is the one place the
       // advertised schema is enforced. Every tool schema is
@@ -168,30 +229,46 @@ export function createCommandToolExecutor(deps: CommandToolExecutorDeps = {}): C
       // value, so `batch` cannot name them and declares that object free-form;
       // the flat scan below then looked straight past it. The second check
       // recurses there — see `findInadmissibleNestedCommandInput`.
-      const metadata = findCommandMetadata(name);
       const rejection =
         findInadmissibleInput(name, metadata, input) ??
         findInadmissibleNestedCommandInput(metadata.inputSchema, input, name);
       if (rejection) {
         return await buildErrorToolResult(
-          new AppError('INVALID_ARGS', rejection),
+          new AppError('INVALID_ARGS', rejection.message, compactHint(rejection.hint)),
+          deps.structuredContent,
           refPins,
           undefined,
           input.session,
         );
       }
+      const { captureHostEnvironment } = await import('@agent-device/host-kit/environment');
+      const host = captureHostEnvironment(process);
       const supportedProperties = withMcpConfigSchema(name, metadata.inputSchema).properties;
-      const resolvedInput = resolveMcpConfigDefaults(name, input, supportedProperties);
-      const config = readMcpToolConfig(resolvedInput);
+      const {
+        input: resolvedInput,
+        binding,
+        devicePin,
+      } = resolveMcpConfigDefaults(name, input, supportedProperties, host);
+      const config = readMcpToolConfig(resolvedInput, binding);
       const commandInput = stripMcpConfigFields(resolvedInput);
       const pinnedInput = refPins.pinInput(name, commandInput, config.client.stateDir);
-      const client = await createClient(deps, config.client);
+      // One host per tool call: the client's ensuring transport and the output formatter resolve
+      // the daemon and the styling from the same host the executor captured (#3794).
+      const client = await createClient(deps, config.client, host, options.signal, devicePin);
       try {
         const result = await (deps.runCommand ?? runCommand)(client, name, pinnedInput);
-        refPins.mergeCommandResult(name, result, config.client.stateDir, commandInput.session);
+        const publishesRefFrame =
+          name === 'snapshot'
+            ? isRecord(result) && 'refsGeneration' in result && result.refsGeneration !== undefined
+            : true;
+        if (publishesRefFrame) {
+          refPins.mergeCommandResult(name, result, config.client.stateDir, commandInput.session);
+        }
         return {
           isError: false,
-          structuredContent: await projectStructuredContent(name, result),
+          ...(returnsStructuredContent(deps.structuredContent, name, config)
+            ? { structuredContent: await projectStructuredContent(name, result) }
+            : {}),
           content: [
             {
               type: 'text',
@@ -201,8 +278,8 @@ export function createCommandToolExecutor(deps: CommandToolExecutorDeps = {}): C
                 name,
                 input: commandInput,
                 result,
-                outputFormat: config.outputFormat,
-                responseLevel: config.client.responseLevel,
+                env: host.env,
+                config,
               }),
             },
           ],
@@ -210,6 +287,7 @@ export function createCommandToolExecutor(deps: CommandToolExecutorDeps = {}): C
       } catch (error) {
         return await buildErrorToolResult(
           error,
+          deps.structuredContent,
           refPins,
           config.client.stateDir,
           commandInput.session,
@@ -221,12 +299,13 @@ export function createCommandToolExecutor(deps: CommandToolExecutorDeps = {}): C
 
 /**
  * ADR 0012: a command error is a ref-issuing result — `isError: true`, the
- * normalized error as `structuredContent`, and an `available`
+ * normalized error as `structuredContent` for a structured host, and an `available`
  * `divergence.screen`'s refs merged/pinned at `refsGeneration` like any
  * ref-issuing success. Merge-only; never clears existing pins.
  */
 async function buildErrorToolResult(
   error: unknown,
+  mode: StructuredContentMode | undefined,
   refPins: ToolRefPinStore,
   stateDir: string | undefined,
   session: unknown,
@@ -235,20 +314,50 @@ async function buildErrorToolResult(
   refPins.mergeErrorDetails(normalized.details, stateDir, session);
   return {
     isError: true,
-    structuredContent: normalized,
+    ...(mode ? { structuredContent: normalized } : {}),
     content: [{ type: 'text', text: formatToolErrorText(normalized) }],
   };
 }
 
-export const commandToolExecutor = createCommandToolExecutor();
-
 async function createClient(
   deps: CommandToolExecutorDeps,
   config: AgentDeviceClientConfig,
+  host: HostEnvironment,
+  signal: AbortSignal | undefined,
+  devicePin: DevicePin | undefined,
 ): Promise<AgentDeviceClient> {
-  if (deps.createClient) return await deps.createClient(config);
-  const { createAgentDeviceClient } = await import('../agent-device-client.ts');
-  return createAgentDeviceClient(config);
+  if (deps.createClient) return await deps.createClient(config, devicePin);
+  const { createAgentDeviceClient } = await import('@agent-device/client');
+  const { createEnsuredDaemonTransport } = await import('@agent-device/daemon-client');
+  const { resolveDaemonPaths } = await import('@agent-device/daemon-contracts/daemon-resolution');
+  const { readCloudConnection, withCloudConnectionOwner } =
+    await import('../cli/connection/cloud-connection-record.ts');
+  // One client per tool call, so each call ensures the daemon it is about to use.
+  const ensuring = createEnsuredDaemonTransport({
+    host,
+    admit: (start, _phase, req) => {
+      const { baseDir: stateDir } = resolveDaemonPaths(
+        req.flags?.stateDir ?? host.env.AGENT_DEVICE_STATE_DIR,
+        host,
+      );
+      const location = { stateDir, session: req.session ?? 'default' };
+      return readCloudConnection(location)
+        ? withCloudConnectionOwner(location, undefined, start)
+        : start();
+    },
+  });
+  return createAgentDeviceClient(config, {
+    host,
+    devicePin,
+    // The client builds the same request the daemon transport takes; its type only differs in the
+    // session being optional, which `sendToDaemon` defaults. The call's signal rides every request
+    // the command makes, so a cancelled call closes whichever request is in flight.
+    transport: async (req, context) =>
+      await ensuring(
+        req as Parameters<typeof ensuring>[0],
+        signal ? { ...context, signal } : context,
+      ),
+  });
 }
 
 async function runCommand(
@@ -256,20 +365,40 @@ async function runCommand(
   name: CommandName,
   input: Record<string, unknown>,
 ): Promise<CommandExecutionResult> {
-  const commandSurface = await import('../commands/command-surface.ts');
+  const commandSurface = await import('@agent-device/command-surface');
   return await commandSurface.runCommand(client, name, input);
 }
 
-function readMcpToolConfig(record: Record<string, unknown>): McpToolConfig {
+/** See {@link StructuredContentMode}: a declared tool must return its declared `structuredContent`. */
+function returnsStructuredContent(
+  mode: StructuredContentMode | undefined,
+  name: CommandName,
+  config: McpToolConfig,
+): boolean {
+  if (mode === 'always') return true;
+  if (mode !== 'declared') return false;
+  return name in MCP_COMMAND_OUTPUT_SCHEMAS || rendersJsonText(config);
+}
+
+function readMcpToolConfig(
+  record: Record<string, unknown>,
+  binding: BindingSettings,
+): McpToolConfig {
+  return { client: { ...readClientConfig(record), ...readLockConfig(binding) } };
+}
+
+/** Only an active lock adds keys, so the default request shape stays untouched. */
+function readLockConfig(binding: BindingSettings): AgentDeviceClientConfig {
+  if (!binding.lockPolicy) return {};
   return {
-    client: readClientConfig(record),
-    outputFormat: readMcpOutputFormat(record.mcpOutputFormat),
+    lockPolicy: binding.lockPolicy,
+    ...(binding.defaultPlatform ? { lockPlatform: binding.defaultPlatform } : {}),
   };
 }
 
 function readClientConfig(record: Record<string, unknown>): AgentDeviceClientConfig {
   const stateDir = record.stateDir;
-  const includeCost = record.includeCost;
+  const cost = record.cost;
   const responseLevel = record.responseLevel;
   const client: AgentDeviceClientConfig = {};
   if (stateDir !== undefined) {
@@ -278,13 +407,13 @@ function readClientConfig(record: Record<string, unknown>): AgentDeviceClientCon
     }
     client.stateDir = stateDir;
   }
-  if (includeCost !== undefined) {
-    if (typeof includeCost !== 'boolean') {
-      throw new AppError('INVALID_ARGS', 'Expected includeCost to be a boolean.');
+  if (cost !== undefined) {
+    if (typeof cost !== 'boolean') {
+      throw new AppError('INVALID_ARGS', 'Expected cost to be a boolean.');
     }
     // Only set when explicitly true so the default request shape is untouched
     // (cost rides on response.data → structuredContent only when opted in).
-    if (includeCost) client.cost = true;
+    if (cost) client.cost = true;
   }
   // Only set when it names a known level so the default request shape is
   // untouched (responseLevel rides on meta.responseLevel only when opted in).
@@ -305,21 +434,23 @@ function readResponseLevel(value: unknown): ResponseLevel | undefined {
   return level;
 }
 
-function readMcpOutputFormat(outputFormat: unknown): McpOutputFormat {
-  if (outputFormat === undefined) return 'optimized';
-  if (outputFormat !== 'optimized' && outputFormat !== 'json') {
-    throw new AppError('INVALID_ARGS', 'Expected mcpOutputFormat to be "optimized" or "json".');
-  }
-  return outputFormat;
-}
-
 function stripMcpConfigFields(input: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(
     Object.entries(input).filter(([key]) => !MCP_TOOL_CONFIG_KEYS.has(key)),
   );
 }
 
-type AdmissionMetadata = Pick<CommandMetadata<string, unknown>, 'inputSchema' | 'inputAudience'>;
+type AdmissionMetadata = Pick<
+  CommandMetadata<string, unknown>,
+  'inputSchema' | 'inputAudience' | 'inputExample'
+>;
+
+/** Why admission refused a call, and for an unknown argument, a call the tool accepts. */
+type AdmissionRejection = { message: string; hint?: string };
+
+function compactHint(hint: string | undefined): { hint: string } | undefined {
+  return hint === undefined ? undefined : { hint };
+}
 
 /**
  * The advertised schema for a tool — exactly what `listCommandTools` exposes.
@@ -335,33 +466,95 @@ function advertisedInputSchema(
   return {
     ...schema,
     properties: Object.fromEntries(
-      Object.entries(schema.properties).filter(([key]) => audience[key]?.kind !== 'operator'),
+      Object.entries(schema.properties).filter(([key]) => audience[key] === undefined),
     ),
   };
 }
 
-/** The first raw input key the advertised schema does not list, with guidance, or undefined. */
+/**
+ * The first raw input key the advertised schema does not list, with guidance, or
+ * undefined. Flat admission is canonical-only. Nested admission (`nested`)
+ * checks only the operator boundary: every other key is left to the batch
+ * reader, which answers undeclared keys with the typed
+ * `batch_step_unknown_input_key` refusal.
+ */
 function findInadmissibleInput(
   name: CommandName,
   metadata: AdmissionMetadata,
   input: Record<string, unknown>,
-): string | undefined {
+  options?: { nested?: boolean },
+): AdmissionRejection | undefined {
   const advertised = advertisedInputSchema(name, metadata).properties;
   const audience = toolInputAudience(metadata);
   for (const key of Object.keys(input)) {
-    if (Object.hasOwn(advertised, key)) continue;
-    // `Object.hasOwn`, not a plain lookup: `key` is a raw tool argument name, so
-    // `__proto__`/`constructor`/`toString` would otherwise read a value off
-    // `Object.prototype` and classify against it.
-    const keyAudience = Object.hasOwn(audience, key) ? audience[key] : undefined;
-    // Retired keys are absent from the advertised schema but still recognized:
-    // admit them so the command's own reader answers with migration guidance
-    // (e.g. maxSize -> "use --scale") instead of a bare unknown-key rejection.
-    if (keyAudience?.kind === 'retired') continue;
-    if (keyAudience?.kind === 'operator') return operatorInputRefusal(key, keyAudience.source);
-    return `${key} is not an accepted argument for the ${name} tool.`;
+    const rejection = inadmissibleKey(
+      name,
+      metadata,
+      key,
+      advertised,
+      audience,
+      options?.nested === true,
+    );
+    if (rejection !== undefined) return rejection;
   }
   return undefined;
+}
+
+/**
+ * The admission verdict for one raw input key. Flat admission is canonical-only
+ * and retired keys are admitted; nested admission additionally admits the
+ * alias spellings the nested reader canonicalizes.
+ */
+function inadmissibleKey(
+  name: CommandName,
+  metadata: AdmissionMetadata,
+  key: string,
+  advertised: Record<string, JsonSchema>,
+  audience: InputAudienceMap,
+  nested: boolean,
+): AdmissionRejection | undefined {
+  if (Object.hasOwn(advertised, key)) return undefined;
+  // `Object.hasOwn`, not a plain lookup: `key` is a raw tool argument name, so
+  // `__proto__`/`constructor`/`toString` would otherwise read a value off
+  // `Object.prototype` and classify against it.
+  const keyAudience = Object.hasOwn(audience, key) ? audience[key] : undefined;
+  if (nested) {
+    // Nested admission protects the operator boundary only. Every other key is
+    // deferred to `readBatchDaemonStep`, so one typed refusal
+    // (`batch_step_unknown_input_key` + `unknownKeys`) answers on the CLI, Node,
+    // MCP and AI SDK surfaces instead of a second, untyped admission error here.
+    return keyAudience?.kind === 'operator'
+      ? { message: operatorInputRefusal(key, keyAudience.source) }
+      : undefined;
+  }
+  if (keyAudience === undefined) return unknownKeyRejection(name, metadata, key, advertised);
+  // Retired keys are absent from the advertised schema but still recognized:
+  // admit them so the command's own reader answers with migration guidance
+  // (e.g. maxSize -> "use --scale") instead of a bare unknown-key rejection.
+  if (keyAudience.kind === 'retired') return undefined;
+  if (keyAudience.kind === 'operator') {
+    return { message: operatorInputRefusal(key, keyAudience.source) };
+  }
+  if (keyAudience.kind === 'alias') {
+    return nested ? undefined : { message: aliasInputRefusal(key, keyAudience.of) };
+  }
+  return unknownKeyRejection(name, metadata, key, advertised);
+}
+
+/** The refusal an undeclared key answers with, recovering through the nearest-key rule. */
+function unknownKeyRejection(
+  name: CommandName,
+  metadata: AdmissionMetadata,
+  key: string,
+  advertised: Record<string, JsonSchema>,
+): AdmissionRejection {
+  const suggestion = suggestClosestKey(key, Object.keys(advertised));
+  return {
+    message:
+      `${key} is not an accepted argument for the ${name} tool.` +
+      (suggestion === undefined ? '' : ` Did you mean ${suggestion}?`),
+    hint: `Example call: ${name} ${JSON.stringify(commandInputExample(metadata))}`,
+  };
 }
 
 /**
@@ -384,15 +577,18 @@ function findInadmissibleInput(
  * So the schema declares where those objects are (`commandInputFor` names the
  * sibling holding the command name) and this walks the tool's own schema against
  * the raw arguments, checking each one with {@link findInadmissibleInput}
- * against that command's advertised schema. Nested admission is the same
- * function, and returns the same answer, as flat admission: a step's input
- * accepts exactly what the nested command's own tool accepts, no more.
+ * against that command's advertised schema. Nested admission refuses the
+ * operator keys flat admission refuses and nothing else. Every other key —
+ * declared, alias, retired or undeclared — is deferred to
+ * `readBatchDaemonStep`, whose `batch_step_unknown_input_key` refusal carries
+ * the unknown keys and the nearest accepted spelling as typed data on the CLI,
+ * Node, MCP and AI SDK surfaces.
  */
 function findInadmissibleNestedCommandInput(
   schema: JsonSchema | undefined,
   value: unknown,
   path: string,
-): string | undefined {
+): AdmissionRejection | undefined {
   if (!schema || value === undefined) return undefined;
   if (Array.isArray(value)) {
     return firstRejection(value, (item, index) =>
@@ -417,7 +613,7 @@ function findInadmissibleNestedProperty(
   parent: Record<string, unknown>,
   key: string,
   path: string,
-): string | undefined {
+): AdmissionRejection | undefined {
   const commandKey = property.commandInputFor;
   if (commandKey === undefined) {
     return findInadmissibleNestedCommandInput(property, parent[key], path);
@@ -434,14 +630,21 @@ function findInadmissibleNestedProperty(
   // daemon request flag. Reporting it is the reader's job — answering here would
   // bury the real error under a key complaint.
   if (command === undefined || !isRecord(nested)) return undefined;
-  const rejection = findInadmissibleInput(command, findCommandMetadata(command), nested);
-  return rejection === undefined ? undefined : `${path}: ${rejection}`;
+  const metadata = findCommandMetadata(command);
+  if (metadata === undefined) return undefined;
+  const rejection = findInadmissibleInput(command, metadata, nested, { nested: true });
+  if (rejection === undefined) return undefined;
+  const step = { [commandKey]: command, [key]: commandInputExample(metadata) };
+  return {
+    message: `${path}: ${rejection.message}`,
+    ...(rejection.hint === undefined ? {} : { hint: `Example step: ${JSON.stringify(step)}` }),
+  };
 }
 
 function firstRejection<TItem>(
   items: readonly TItem[],
-  check: (item: TItem, index: number) => string | undefined,
-): string | undefined {
+  check: (item: TItem, index: number) => AdmissionRejection | undefined,
+): AdmissionRejection | undefined {
   for (const [index, item] of items.entries()) {
     const rejection = check(item, index);
     if (rejection) return rejection;
@@ -491,29 +694,47 @@ async function renderToolText(params: {
   name: CommandName;
   input: Record<string, unknown>;
   result: CommandExecutionResult;
-  outputFormat: McpOutputFormat;
-  responseLevel?: ResponseLevel;
+  env: EnvMap;
+  config: McpToolConfig;
 }): Promise<string> {
   // A non-default responseLevel (digest/full) hands back a leveled payload whose
   // shape the optimized CLI formatters do not understand (e.g. the snapshot
   // formatter expects `nodes`, which the digest drops) — rendering it through
-  // them would print misleading text that contradicts `structuredContent`. Emit
-  // the leveled payload verbatim as JSON instead.
-  if (
-    params.outputFormat === 'json' ||
-    (params.responseLevel !== undefined && params.responseLevel !== 'default')
-  ) {
+  // them would print misleading text. The cost rides only on the data, which the
+  // formatters drop. Emit the payload verbatim as JSON instead.
+  if (rendersJsonText(params.config)) {
     return renderJsonText(params.result);
   }
   const cliOutput = await formatCliOutput({
     name: params.name,
     input: params.input,
     result: params.result,
+    env: params.env,
+    stderrIsTTY: Boolean(process.stderr.isTTY),
+    reader: 'model',
   });
-  if (typeof cliOutput?.text === 'string') return cliOutput.text;
-  return renderJsonText(cliOutput?.data ?? params.result);
+  if (typeof cliOutput?.text !== 'string') return renderJsonText(cliOutput?.data ?? params.result);
+  return toolTextWithWarnings(params.name, cliOutput);
+}
+
+/**
+ * A model reads one string and has no second stream, so a `parseableOutput` command's stderr-routed
+ * warnings (#2682) belong in the tool text. Nothing else moves: a formatter's own stderr note stays
+ * out of it, exactly as before.
+ */
+function toolTextWithWarnings(name: CommandName, cliOutput: CliOutput): string {
+  const text = cliOutput.text ?? '';
+  if (responseWarningRoute(findCommandMetadata(name)) !== 'stderr') return text;
+  const stderr = cliOutput.stderr?.trimEnd() ?? '';
+  return stderr === '' ? text : `${text}${text.endsWith('\n') ? '' : '\n'}${stderr}`;
+}
+
+/** Machine output requested: a leveled payload, or the cost that rides only on the data. */
+function rendersJsonText(config: McpToolConfig): boolean {
+  const { responseLevel, cost } = config.client;
+  return (responseLevel !== undefined && responseLevel !== 'default') || cost === true;
 }
 
 function renderJsonText(value: unknown): string {
-  return typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+  return typeof value === 'string' ? value : JSON.stringify(value);
 }

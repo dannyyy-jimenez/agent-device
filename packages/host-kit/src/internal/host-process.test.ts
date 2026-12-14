@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
+import { withCommandHost } from './exec.ts';
+import { captureHostEnvironment } from '../environment.ts';
 import {
   expandProcessTree,
   isProcessAlive,
   isProcessGroupAlive,
+  judgeProcessIdentity,
   listHostProcesses,
   parseHostProcessList,
+  readHostProcessIdentityObservations,
   readProcessCommand,
+  readProcessIdentityFacts,
   readProcessStartTime,
   signalPidsBestEffort,
-  signalProcessGroupBestEffort,
-  stopPidsWithEscalation,
   uniquePositivePids,
 } from './host-process.ts';
 
@@ -30,6 +33,30 @@ test('readProcessStartTime returns value for current process', () => {
   }
   assert.ok(startTime.length > 0);
 });
+
+// #4656: macOS `ps` renders `lstart` in the caller's locale and zone, so a daemon and a client
+// under different ones disagreed on one live process.
+test.skipIf(process.platform === 'win32')(
+  'readers under different locales and time zones read one start token for a process',
+  async () => {
+    const readUnder = async (env: Record<string, string>) =>
+      await withCommandHost(
+        { host: { env: { ...process.env, ...env }, cwd: process.cwd() }, requestEnv: undefined },
+        async () => [
+          readProcessStartTime(process.pid),
+          readHostProcessIdentityObservations([process.pid]).get(process.pid)?.startTime,
+          (await readProcessIdentityFacts(process.pid)).startTime,
+        ],
+      );
+    const [token, ...others] = await readUnder({ LC_ALL: 'C', TZ: 'UTC' });
+    assert.match(token ?? '', /^(posix|linux):/);
+    assert.deepEqual(others, [token, token]);
+    assert.deepEqual(
+      await readUnder({ LC_ALL: 'fr_FR.UTF-8', LANG: 'fr_FR.UTF-8', TZ: 'Pacific/Kiritimati' }),
+      [token, token, token],
+    );
+  },
+);
 
 test('host process parser preserves command text after pid and parent pid', () => {
   assert.deepEqual(
@@ -123,94 +150,107 @@ test('best-effort signaling ignores invalid, current, and failed pids', () => {
   }
 });
 
-test('group signaling addresses the negative pid and reports delivery', () => {
-  const calls: Array<{ pid: number; signal: string | number | undefined }> = [];
-  const killSpy = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
-    calls.push({ pid: Number(pid), signal });
-    return true;
-  });
+test('captureHostEnvironment copies the environment and reads the working directory once', () => {
+  const source = {
+    env: { HOME: '/home/a', EMPTY: undefined } as Record<string, string | undefined>,
+    cwd: vi.fn(() => '/work'),
+  };
+  const host = captureHostEnvironment(source);
 
-  try {
-    assert.equal(signalProcessGroupBestEffort(101, 'SIGKILL'), true);
-    assert.deepEqual(calls, [{ pid: -101, signal: 'SIGKILL' }]);
-  } finally {
-    killSpy.mockRestore();
-  }
+  source.env.HOME = '/home/b';
+  source.env.ADDED = 'late';
+
+  assert.deepEqual(host, { env: { HOME: '/home/a', EMPTY: undefined }, cwd: '/work' });
+  assert.notEqual(host.env, source.env);
+  assert.equal(source.cwd.mock.calls.length, 1);
 });
 
-test('group signaling reports a vanished group and never signals an invalid pid', () => {
-  const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => {
-    const error = new Error('not found') as NodeJS.ErrnoException;
-    error.code = 'ESRCH';
-    throw error;
-  });
-
-  try {
-    assert.equal(signalProcessGroupBestEffort(101, 'SIGTERM'), false);
-    assert.equal(signalProcessGroupBestEffort(0, 'SIGTERM'), false);
-    assert.equal(signalProcessGroupBestEffort(-1, 'SIGTERM'), false);
-    // A zero or negative pid would address the caller's own group, or every
-    // process the user owns, so it must not reach process.kill at all.
-    assert.equal(killSpy.mock.calls.length, 1);
-  } finally {
-    killSpy.mockRestore();
-  }
+// One row per verdict rule: `ours` needs every recorded claim read and matching.
+const POSIX_TOKEN = 'posix:1794944547000';
+test.each([
+  [
+    'both claims read and matching',
+    { startTime: POSIX_TOKEN, matches: true },
+    [POSIX_TOKEN, 'recorded'],
+    'ours',
+  ],
+  [
+    'only a start time recorded, read and matching',
+    { startTime: POSIX_TOKEN },
+    [POSIX_TOKEN, null],
+    'ours',
+  ],
+  ['only a command recorded, read and matching', { matches: true }, [null, 'recorded'], 'ours'],
+  [
+    'a matching command beside an unread start time',
+    { startTime: 'S1', matches: true },
+    [null, 'recorded'],
+    'unverified',
+  ],
+  [
+    'a matching start time beside an unread command',
+    { startTime: 'S1', matches: true },
+    ['S1', null],
+    'unverified',
+  ],
+  ['nothing read', { startTime: 'S1', matches: true }, [null, null], 'unverified'],
+  ['nothing recorded', {}, ['S1', 'recorded'], 'unverified'],
+  [
+    'a recorded start time beside a mismatching command',
+    { startTime: 'S1', matches: true },
+    ['S1', 'other'],
+    'unverified',
+  ],
+  [
+    'an unread recorded start time beside a mismatching command',
+    { startTime: 'S1', matches: true },
+    [null, 'other'],
+    'unverified',
+  ],
+  [
+    'a contradicted start time in the same provenanced format',
+    { startTime: 'posix:1763493000000', matches: true },
+    ['posix:1763493001000', 'recorded'],
+    'reassigned',
+  ],
+  [
+    'a mismatching command with no start time recorded',
+    { matches: true },
+    ['S1', 'other'],
+    'reassigned',
+  ],
+] as const)('judgeProcessIdentity: %s', (_name, recorded, [startTime, command], verdict) => {
+  const expected = {
+    ...('startTime' in recorded ? { startTime: recorded.startTime } : {}),
+    ...('matches' in recorded ? { matches: (observed: string) => observed === 'recorded' } : {}),
+  };
+  assert.equal(judgeProcessIdentity(expected, { startTime, command, zombie: false }), verdict);
 });
 
-test('pid escalation sends TERM, then KILL only to live pids', async () => {
-  vi.useFakeTimers();
-  const alivePids = new Set([101, 202, 303]);
-  const calls: Array<{ pid: number; signal: string | number | undefined }> = [];
-  const killSpy = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
-    const numericPid = Number(pid);
-    calls.push({ pid: numericPid, signal });
-    if (signal === 'SIGTERM' && numericPid === 202) alivePids.delete(numericPid);
-    if (signal === 'SIGKILL') alivePids.delete(numericPid);
-    if (signal === 0 && !alivePids.has(numericPid)) {
-      const error = new Error('not found') as NodeJS.ErrnoException;
-      error.code = 'ESRCH';
-      throw error;
-    }
-    return true;
-  });
-
-  try {
-    const stopped = stopPidsWithEscalation({
-      pids: [101, 202, 101, -1, process.pid, 303],
-      termTimeoutMs: 1_500,
-      killTimeoutMs: 1_000,
-    });
-    await vi.advanceTimersByTimeAsync(1_500);
-    await stopped;
-
-    assert.deepEqual(
-      calls.filter((call) => call.signal === 'SIGTERM').map((call) => call.pid),
-      [101, 202, 303],
-    );
-    assert.deepEqual(
-      calls.filter((call) => call.signal === 'SIGKILL').map((call) => call.pid),
-      [101, 303],
-    );
-  } finally {
-    killSpy.mockRestore();
-    vi.useRealTimers();
-  }
+test('judgeProcessIdentity reads a zombie as exited whatever else the host says', () => {
+  assert.equal(
+    judgeProcessIdentity({ startTime: 'S1' }, { startTime: 'S2', command: null, zombie: true }),
+    'exited',
+  );
 });
 
-test('pid escalation returns immediately for an empty pid set', async () => {
-  vi.useFakeTimers();
-  const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
-
-  try {
-    await stopPidsWithEscalation({
-      pids: [-1, 0, process.pid],
-      termTimeoutMs: 1_500,
-      killTimeoutMs: 1_000,
-    });
-
-    assert.equal(killSpy.mock.calls.length, 0);
-  } finally {
-    killSpy.mockRestore();
-    vi.useRealTimers();
-  }
+test('judgeProcessIdentity treats a legacy raw record against a provenanced read as unverified', () => {
+  // Records written before the provenance pin hold a raw `ps -o lstart` rendering: fr_FR prints
+  // `mar. 17 nov. 19:42:27 2026`, locales that omit HH:mm:ss print no clock at all, and even the
+  // C-locale C form carries no comparable provenance. None proves a different lifetime, so the
+  // verdict is unverified — never reassigned, and never permission to signal.
+  const facts = { startTime: 'posix:1763493000000', command: null, zombie: false };
+  assert.equal(
+    judgeProcessIdentity({ startTime: 'mar. 17 nov. 19:42:27 2026' }, facts),
+    'unverified',
+  );
+  assert.equal(judgeProcessIdentity({ startTime: '17 nov. 2026' }, facts), 'unverified');
+  assert.equal(
+    judgeProcessIdentity({ startTime: 'tir. 17. nov. 19:42:27 2026' }, facts),
+    'unverified',
+  );
+  assert.equal(
+    judgeProcessIdentity({ startTime: 'Tue Nov 17 19:42:27 2026' }, facts),
+    'unverified',
+  );
 });

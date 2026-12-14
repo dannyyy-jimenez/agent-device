@@ -1,6 +1,7 @@
 import type { AppleScreenRecordingRunnerRequest } from '@agent-device/contracts/screen-recording-runtime-host';
 import type { ManagedProcessOwnership } from '@agent-device/contracts/platform-runtime-host';
 import type { DeviceInfo } from '@agent-device/kernel/device';
+import type { EnvMap } from '@agent-device/kernel/source-value';
 
 export async function runAppleRecordingRunner(
   device: DeviceInfo,
@@ -36,9 +37,6 @@ export async function runAppleRecordingRunner(
     ...(typeof result.recorderStartUptimeMs === 'number'
       ? { recorderStartUptimeMs: result.recorderStartUptimeMs }
       : {}),
-    ...(typeof result.targetAppReadyUptimeMs === 'number'
-      ? { targetAppReadyUptimeMs: result.targetAppReadyUptimeMs }
-      : {}),
   });
 }
 
@@ -59,13 +57,14 @@ export async function retrieveAppleRunnerRecording(
   device: DeviceInfo,
   remotePath: string,
   outputPath: string,
+  env: Readonly<EnvMap>,
   signal?: AbortSignal,
 ): Promise<void> {
   signal?.throwIfAborted();
   const { resolveIosPhysicalDeviceControl } =
     await import('@agent-device/platform-apple/physical-device');
   const control = resolveIosPhysicalDeviceControl(device);
-  await control.copyRunnerFile(device, remotePath, outputPath);
+  await control.copyRunnerFile(device, remotePath, outputPath, env);
   signal?.throwIfAborted();
 }
 
@@ -73,6 +72,7 @@ export async function captureAppleClockAnchor(
   device: DeviceInfo,
   appBundleId: string,
   signal?: AbortSignal,
+  requestId?: string,
 ) {
   try {
     const [simulatorTransport, runnerTransport] = await Promise.all([
@@ -94,7 +94,7 @@ export async function captureAppleClockAnchor(
     const result = await runAppleRunnerCommand(
       device,
       { command: 'snapshot', appBundleId, interactiveOnly: true, depth: 1 },
-      { signal },
+      { signal, requestId },
     );
     const wallClockAtMs = Date.now();
     return typeof result.currentUptimeMs === 'number' &&
@@ -104,11 +104,16 @@ export async function captureAppleClockAnchor(
       : undefined;
   } catch {
     signal?.throwIfAborted();
+    const { throwIfRequestCanceled } = await import('@agent-device/host-kit/request');
+    throwIfRequestCanceled(requestId);
     return undefined;
   }
 }
 
-export async function isAppleRunnerBundleId(bundleId: string): Promise<boolean> {
-  const { IOS_RUNNER_CONTAINER_BUNDLE_IDS } = await import('@agent-device/platform-apple/runner');
-  return IOS_RUNNER_CONTAINER_BUNDLE_IDS.includes(bundleId);
+export async function isAppleRunnerBundleId(
+  bundleId: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<boolean> {
+  const { resolveRunnerContainerBundleIds } = await import('@agent-device/apple-runner');
+  return resolveRunnerContainerBundleIds(env).includes(bundleId);
 }

@@ -7,7 +7,11 @@ import {
   IS_TEXT_VALUE_REQUIRED_MESSAGE,
   SELECTOR_EXPRESSION_REQUIRED_MESSAGE,
 } from './internal/arguments.ts';
-import { buildSelectorChainForNode, normalizeSelectorText } from './internal/build.ts';
+import {
+  buildSelectorChainForNode,
+  normalizeSelectorText,
+  recordedSelectorExpression,
+} from './internal/build.ts';
 import {
   detectUnknownSelectorKeyToken,
   isRoleHintWord,
@@ -24,14 +28,19 @@ import {
   normalizeIsPositionals,
 } from './internal/predicates.ts';
 import { selectorFailureHint, STALE_REF_HINT } from './internal/resolve.ts';
+import { matchesWaitText } from './internal/node.ts';
 import {
+  findAmbiguousMatchMessage,
   findBestMatchesByLocator,
   checkFindArgs,
   isReadOnlyFindAction,
+  narrowFindMatches,
   normalizeFindActionToken,
   parseFindArgs,
   parseFindSelectorExpression,
   FIND_LOCATORS,
+  FIND_NO_MATCH_HINT,
+  FIND_NO_MATCH_MESSAGE,
   FIND_VALUE_REQUIRED_MESSAGE,
   UNSUPPORTED_FIND_ACTION_HINT,
 } from './internal/find.ts';
@@ -44,10 +53,8 @@ import {
 } from './internal/replay.ts';
 
 export type { FindAction, FindLocator } from './internal/find.ts';
-export { IS_PREDICATES } from '@agent-device/contracts/is-predicate';
 export type { IsPredicate } from './internal/predicates.ts';
 export type {
-  PolicyResolutionOutcome,
   SelectorChainMatchList,
   SelectorMatchOptions,
   SelectorResolution,
@@ -65,18 +72,22 @@ export {
   checkWaitText,
   detectUnknownSelectorKeyToken,
   evaluateIsPredicate,
+  findAmbiguousMatchMessage,
   findBestMatchesByLocator,
   isReadOnlyFindAction,
+  narrowFindMatches,
   normalizeFindActionToken,
   isRoleHintWord,
   isSelectorToken,
   isValidSelectorExpression,
+  matchesWaitText,
   normalizeIsPositionals,
   normalizeSelectorText,
   parseFindArgs,
   parseFindSelectorExpression,
   projectSelectorExpression,
   readSimpleSelectorTarget,
+  recordedSelectorExpression,
   readSelectorAlternatives,
   readReplaySelectorDisplayValue,
   readSelectorExpression,
@@ -91,6 +102,8 @@ export {
 
 export {
   FIND_LOCATORS,
+  FIND_NO_MATCH_HINT,
+  FIND_NO_MATCH_MESSAGE,
   FIND_VALUE_REQUIRED_MESSAGE,
   IS_PREDICATE_USAGE_HINT,
   IS_TEXT_VALUE_REQUIRED_MESSAGE,

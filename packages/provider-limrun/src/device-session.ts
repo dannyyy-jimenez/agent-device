@@ -5,8 +5,14 @@ import type {
   LimrunAdbProvider,
   LimrunAndroidKeyboardDismissResult,
   LimrunAndroidKeyboardState,
+  LimrunHostAdapter,
 } from './runtime-dependencies.ts';
-import { createLimrunAndroidInteractor, type LimrunAndroidSession } from './android.ts';
+import type { LimrunInstanceOwnership } from './instance-access.ts';
+import {
+  createLimrunAndroidInteractor,
+  readLimrunAndroidLogs,
+  type LimrunAndroidSession,
+} from './android.ts';
 import {
   createLimrunIosInteractor,
   installLimrunIosRemoteApp,
@@ -58,14 +64,30 @@ type LimrunDeviceSessionBase = {
   readonly interactor: Interactor;
   listApps(filter?: AppsFilter): Promise<LimrunInstalledApp[]>;
   pressKey(key: string, modifiers?: string[]): Promise<void>;
-  startRecording(options?: { quality?: LimrunRecordingQuality }): Promise<void>;
-  stopRecording(options: { outPath: string }): Promise<string>;
+  startRecording(options: { recordingId: string; quality?: LimrunRecordingQuality }): Promise<void>;
+  /** Stops the identified recorder and answers where the finished file is served; nothing is downloaded. */
+  stopRecording(recordingId: string): Promise<{ downloadUrl: string }>;
+  /** Fetches a served recording to `outPath` within a fixed deadline. Retriable while the instance lives. */
+  downloadRecording(input: { downloadUrl: string; outPath: string }): Promise<void>;
 };
 
 type LimrunRecordingClient = {
-  startRecording(options?: { quality?: LimrunRecordingQuality }): Promise<void>;
-  stopRecording(options: { localPath: string }): Promise<string>;
+  startRecordingSession(options: {
+    recordingId: string;
+    quality?: LimrunRecordingQuality;
+    persist?: { ttlSeconds: number };
+  }): Promise<string>;
+  stopRecordingSession(recordingId: string): Promise<string>;
 };
+
+/**
+ * The SDK's own inline download has no deadline, and the deadline given here may not outlive the
+ * `record stop` request that carries it: past that window the CLI resets a local daemon
+ * mid-transfer, which loses the memoized stop answer with the file. `record` runs on the default
+ * request envelope, so this cuts itself off inside it and the next `record stop` retries the
+ * served URL typed instead.
+ */
+const LIMRUN_RECORDING_DOWNLOAD_TIMEOUT_MS = 60_000;
 
 export type LimrunAndroidDeviceSession = LimrunDeviceSessionBase & {
   readonly platform: 'android';
@@ -114,8 +136,9 @@ function createAndroidDeviceSession(session: LimrunAndroidSession): LimrunAndroi
     },
     getKeyboardState: async () => await session.dependencies.android.getKeyboardState(adb),
     dismissKeyboard: async () => await session.dependencies.android.dismissKeyboard(adb),
-    readLogs: async (lineLimit) => await session.dependencies.android.readLogs(adb, lineLimit),
-    ...createRecordingOperations(session.client),
+    readLogs: async (lineLimit) =>
+      await readLimrunAndroidLogs(session.dependencies, session.token, adb, lineLimit),
+    ...createRecordingOperations(session),
     installRemoteApp: async (url) => {
       await session.client.sendAsset(url);
     },
@@ -144,19 +167,42 @@ function createIosDeviceSession(session: LimrunIosSession): LimrunIosDeviceSessi
       await session.client.pressKey(key, modifiers);
     },
     readLogs: async (appId, lineLimit) => await session.client.appLogTail(appId, lineLimit),
-    ...createRecordingOperations(session.client),
+    ...createRecordingOperations(session),
     installRemoteApp: async (url, options) =>
       await installLimrunIosRemoteApp(session, url, options),
     runSimctl: (args): LimrunIosCommandExecution => session.client.simctl(args),
   };
 }
 
-function createRecordingOperations(client: LimrunRecordingClient) {
+/** How long Limrun keeps a recording of an attached instance: 48 hours. */
+const ATTACHED_RECORDING_PERSIST = Object.freeze({ ttlSeconds: 48 * 60 * 60 });
+
+function createRecordingOperations(session: {
+  readonly client: LimrunRecordingClient;
+  readonly token: string;
+  readonly ownership: LimrunInstanceOwnership;
+  readonly apiUrl: string;
+  readonly dependencies: { readonly host: Pick<LimrunHostAdapter, 'downloadFile'> };
+}) {
+  const { apiUrl, client, token } = session;
+  const host = session.dependencies.host;
+  // The instance owner is someone else, so the finished MP4 outlives this session for them to list.
+  const persist = session.ownership === 'attached' ? ATTACHED_RECORDING_PERSIST : undefined;
   return {
-    startRecording: async (options?: { quality?: LimrunRecordingQuality }) => {
-      await client.startRecording(options);
+    startRecording: async (options: { recordingId: string; quality?: LimrunRecordingQuality }) => {
+      await client.startRecordingSession(persist ? { ...options, persist } : options);
     },
-    stopRecording: async ({ outPath }: { outPath: string }) =>
-      await client.stopRecording({ localPath: outPath }),
+    // Keep downloads separate from stopping so a dropped transfer can be retried.
+    stopRecording: async (recordingId: string) => ({
+      downloadUrl: await client.stopRecordingSession(recordingId),
+    }),
+    downloadRecording: async (input: { downloadUrl: string; outPath: string }) => {
+      await host.downloadFile({
+        url: input.downloadUrl,
+        instance: { apiUrl, token },
+        destinationPath: input.outPath,
+        timeoutMs: LIMRUN_RECORDING_DOWNLOAD_TIMEOUT_MS,
+      });
+    },
   };
 }

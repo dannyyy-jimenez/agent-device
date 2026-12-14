@@ -1,3 +1,4 @@
+import { classifyAdbFailure } from '@agent-device/platform-android/mechanics';
 import type { ProviderDeviceRuntime } from '@agent-device/contracts/device';
 import type { Interactor } from '@agent-device/contracts/interactor-types';
 import {
@@ -7,14 +8,9 @@ import {
 } from '@agent-device/contracts/application-lifecycle-runtime';
 import {
   type DeviceBinding,
-  type DeviceBindingRequest,
-  type ResourceOwnershipFence,
   type RuntimeFacts,
   type RuntimeOwnerRef,
-  type RuntimeProviderMode,
-  localRuntimeOwner,
   providerRuntimeOwner,
-  sameRuntimeOwner,
 } from '@agent-device/contracts/platform-runtime';
 import type {
   PlatformRuntimeHost,
@@ -23,16 +19,43 @@ import type {
   PlatformRuntimeOwner,
 } from '@agent-device/contracts/platform-runtime-operations';
 import type { PlatformRequestScope } from '@agent-device/contracts/platform-runtime-host';
-import type { DeviceInfo, Platform } from '@agent-device/kernel/device';
-import type { LimrunRuntimeDependencies } from '@agent-device/provider-limrun';
+import type { DeviceInfo } from '@agent-device/kernel/device';
+import type { LimrunRuntimeDependencies } from '@agent-device/limrun/runtime';
 import {
   createUnavailableRuntimeFactsForTest,
   unavailableDeploymentSnapshotAndShutdownOperationFacts,
-} from './__tests__/test-utils/runtime-operation-facts.ts';
+} from '@agent-device/test-kit';
+import { missingPlatformPlugin } from './core/platform-plugin-absence.ts';
 import {
   createComposedPlatformRuntimeGateway,
   type PlatformRuntimeProviderRegistration,
 } from './platform-runtime-gateway.ts';
+import {
+  createPlatformModuleRegistry,
+  REQUIRED_PLATFORMS,
+} from '@agent-device/contracts/platform-module';
+
+/** The family module registry a gateway reads, composed the way root composition composes it: the
+ * caller's modules plus a lazy stub for each required family the test does not name, so the
+ * composition is complete and an unnamed optional family stays absent (ADR 0034). */
+export function runtimeModuleRegistryFixture(modules: readonly PlatformRuntimeModule[] = []) {
+  const families = new Set(modules.map((module) => module.family));
+  return createPlatformModuleRegistry<PlatformRuntimeModule>(
+    [
+      ...modules,
+      ...REQUIRED_PLATFORMS.filter((family) => !families.has(family)).map(
+        (family) =>
+          ({
+            family,
+            loadRuntime: async () => {
+              throw new Error(`Required family ${family} is not part of this test`);
+            },
+          }) as PlatformRuntimeModule,
+      ),
+    ],
+    missingPlatformPlugin,
+  );
+}
 
 export const gatewayFixtureDevice: DeviceInfo = {
   platform: 'apple',
@@ -50,23 +73,6 @@ export const gatewayFixtureScope: PlatformRequestScope = {
   progress: { report: () => {} },
 };
 
-export function managedGatewayScope(
-  device: DeviceInfo,
-  owner: Extract<RuntimeOwnerRef, { kind: 'managed-local' }>,
-  fence: ResourceOwnershipFence,
-): PlatformRequestScope {
-  return {
-    ...gatewayFixtureScope,
-    managedDevice: {
-      device,
-      owner,
-      fence,
-      admit: async (task) => await task(),
-      run: async (task) => await task(),
-    },
-  };
-}
-
 export const LIFECYCLE_FACETS = [
   ['openTarget', ['resolveOpenTarget', 'prepareApplicationOpen', 'openApplication']],
   ['prepareAppleRunner', ['prepareAppleRunner']],
@@ -78,73 +84,10 @@ export type LifecycleFacet = (typeof LIFECYCLE_FACETS)[number][0];
 
 export function gatewayFixture(registrations: readonly PlatformRuntimeProviderRegistration[]) {
   return createComposedPlatformRuntimeGateway({
-    modules: new Map(),
+    modules: runtimeModuleRegistryFixture(),
     loadHost: async () => ({}) as PlatformRuntimeHost,
     providerRuntimes: registrations.map(({ runtime }) => runtime),
     providerModules: registrations,
-  });
-}
-
-export const REVIEWED_MANAGED_OPERATION = 'setSetting';
-
-export type LocalFamilyRuntimeFixture = Readonly<{
-  module: PlatformRuntimeModule;
-  /** Every bind request the family owner received, in order. */
-  requests: DeviceBindingRequest[];
-  calls: { loads: number; disposals: number };
-}>;
-
-export function localFamilyRuntimeFixture(options: {
-  family: Platform;
-  device: DeviceInfo;
-  providerMode?: RuntimeProviderMode;
-}): LocalFamilyRuntimeFixture {
-  const owner = localRuntimeOwner(options.family);
-  const requests: DeviceBindingRequest[] = [];
-  const calls = { loads: 0, disposals: 0 };
-  const base = createUnavailableRuntimeFactsForTest(options.device, owner);
-  const available = Object.freeze({ available: true } as const);
-  const offered: Record<string, unknown> = {};
-  const operations: Record<string, unknown> = {};
-  for (const key of Object.keys(base.operations)) {
-    offered[key] = available;
-    operations[key] = async () => undefined;
-  }
-  const facts = Object.freeze({
-    device: { ...base.device, providerMode: options.providerMode ?? base.device.providerMode },
-    operations: Object.freeze({ ...base.operations, ...offered }),
-  }) as RuntimeFacts<PlatformRuntimeOperations>;
-  const runtimeOwner: PlatformRuntimeOwner = {
-    owner,
-    ownsDevice: () => true,
-    inspectFacts: async () => facts,
-    bind: async (request) => {
-      requests.push(request);
-      if (request.intent.kind === 'exact-owner' && !sameRuntimeOwner(request.intent.owner, owner)) {
-        throw new TypeError('A local family runtime cannot bind a foreign exact owner');
-      }
-      return {
-        device: request.device,
-        owner,
-        facts,
-        operations: operations as DeviceBinding<PlatformRuntimeOperations>['operations'],
-        [Symbol.asyncDispose]: async () => {
-          calls.disposals += 1;
-        },
-      };
-    },
-    shutdown: async () => {},
-  };
-  return Object.freeze({
-    module: {
-      family: options.family,
-      loadRuntime: async () => {
-        calls.loads += 1;
-        return runtimeOwner;
-      },
-    },
-    requests,
-    calls,
   });
 }
 
@@ -295,9 +238,15 @@ function lifecycleOperations(): ApplicationLifecycleRuntimeOperations {
   };
 }
 
-export const limrunTestDependencies = {
+export const limrunTestDependencies: LimrunRuntimeDependencies = {
   clientVersion: 'test',
   android: {
+    bindPerformance: async () => {
+      throw new Error('Unexpected performance binding');
+    },
+    bindDeployment: async () => {
+      throw new Error('Unexpected deployment binding');
+    },
     createInteractor: () => ({}) as Interactor,
     createPortReverse: async () => ({
       ensure: async () => {},
@@ -316,16 +265,84 @@ export const limrunTestDependencies = {
       dismissed: false,
     }),
     readLogs: async () => '',
+    forceStopApp: async () => {},
+    deviceAdbInvocation: (serial: string, command: readonly string[]) => ({
+      target: { selector: { kind: 'serial', serial }, server: { kind: 'ambient' } },
+      command,
+    }),
+    hostAdbInvocation: (command: readonly string[]) => ({
+      target: { selector: { kind: 'unspecified' }, server: { kind: 'ambient' } },
+      command,
+    }),
+    classifyAdbFailure,
     adbError: async () => {
       throw new Error('unused');
     },
   },
   host: {
     runAdb: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
-    archiveDirectory: async () => {},
+    downloadFile: async () => undefined,
   },
   ios: {
-    resolveAppAlias: async (app: string) => app,
+    createAppLogReader: ({ client }) => ({
+      readLogs: async (app, limit) => client.appLogTail(app, limit),
+      [Symbol.asyncDispose]: async () => {},
+    }),
+    createRunner: async (session) => createTestLimrunIosRunner(session.device),
     readBundleAppName: async () => undefined,
   },
 } satisfies LimrunRuntimeDependencies;
+
+export async function createTestLimrunIosRunner(
+  device: DeviceInfo,
+  respond?: (command: Record<string, unknown>) => Promise<Record<string, unknown>>,
+): Promise<Awaited<ReturnType<LimrunRuntimeDependencies['ios']['createRunner']>>> {
+  const { createAppleRunnerRuntime } =
+    await import('@agent-device/platform-apple/runner/operations');
+  const { createLimrunAppleApplicationTools } = await import('@agent-device/limrun/host');
+  const runner = await createAppleRunnerRuntime({
+    device,
+    host: { env: {}, cwd: process.cwd() },
+    provider: {
+      hasLiveSession: () => false,
+      runCommand: async (_device, command) => {
+        if (!respond) throw new Error('Unexpected XCTest runner command');
+        return await respond(command);
+      },
+    },
+  });
+  const applicationTools = createLimrunAppleApplicationTools(
+    device,
+    {
+      prepareCache: async () => {},
+      prewarm: async () => {},
+      release: async () => {},
+      prepare: (_device, input, signal) => runner.prepare(input, signal),
+      resetTarget: async () => {},
+      isReady: () => false,
+      isStarted: () => false,
+      stop: async () => {},
+      releaseSpeculative: async () => false,
+    },
+    {
+      resolveOpenTarget: async (_device, input) => ({
+        appBundleId: input.target ?? input.currentAppBundleId,
+        appName: input.target,
+      }),
+      applyRuntimeHints: async () => {},
+      clearRuntimeHints: async () => {},
+    },
+    () => {},
+  );
+  return {
+    ...runner,
+    applicationTools,
+    bindApplicationLifecycle: (request) =>
+      runner.bindApplicationLifecycle({
+        ...request,
+        appleApplications: applicationTools,
+        ensureReady: async (target) => target,
+      }),
+    dispose: async () => {},
+  };
+}

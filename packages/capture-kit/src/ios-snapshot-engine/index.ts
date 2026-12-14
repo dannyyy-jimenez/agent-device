@@ -1,10 +1,6 @@
 export { presentIosSnapshot, publishIosSnapshot } from './engine.ts';
 export { presentIosRunnerSnapshot } from './runner-presentation.ts';
-export {
-  buildIosInteractiveSnapshotPresentation,
-  presentIosInteractiveSnapshot,
-} from './semantic-index.ts';
-export { collectIosStructuralIdentifierSuppression } from './noise-structural.ts';
-export { findNearestScrollableContainer, mergeReplacement, updateReplacement } from './tree.ts';
+export { buildIosInteractiveSnapshotPresentation } from './semantic-index.ts';
 export { IosSnapshotEngineError, toIosSnapshotEngineErrorDetails } from './types.ts';
+export type { IosSnapshotFoldPolicy } from './types.ts';
 export type { SnapshotTreeRuleContext } from './tree.ts';

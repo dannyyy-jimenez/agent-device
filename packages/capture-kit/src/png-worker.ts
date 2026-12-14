@@ -1,6 +1,8 @@
 import { parentPort } from 'node:worker_threads';
 import { normalizeError } from '@agent-device/kernel/errors';
-import { decodePng, PNG } from './png.ts';
+import { cropPngBytes } from './png-crop-bytes.ts';
+import { decodePng } from './png.ts';
+import { encodePngPixels } from './png-encode.ts';
 import { computeScreenshotDiffPixels } from './screenshot-diff-pixels.ts';
 import { computePngRgbDifference } from './png-rgb-difference.ts';
 import {
@@ -16,16 +18,34 @@ import {
  * `png-worker-client.ts`; published as the `internal/png-worker` build entry.
  */
 
-function runJob(request: PngWorkerRequest): PngWorkerJobResult {
+// The daemon prewarms this worker at startup, so the JPEG decoder loads only for a job that can
+// carry JPEG bytes.
+async function runJob(request: PngWorkerRequest): Promise<PngWorkerJobResult> {
   switch (request.kind) {
     case 'decode': {
       const png = decodePng(toBuffer(request.png), request.label);
       return { kind: 'decode', width: png.width, height: png.height, data: png.data };
     }
+    case 'decode-image': {
+      const { decodeScreenshotImage } = await import('./screenshot-image.ts');
+      const image = decodeScreenshotImage(
+        toBuffer(request.image),
+        request.label,
+        request.maxPixels,
+      );
+      return { kind: 'decode-image', width: image.width, height: image.height, data: image.data };
+    }
     case 'encode': {
-      const png = new PNG({ width: request.width, height: request.height });
-      png.data = toBuffer(request.data);
-      return { kind: 'encode', png: PNG.sync.write(png) };
+      return {
+        kind: 'encode',
+        png: encodePngPixels(request.data, request.width, request.height, 4),
+      };
+    }
+    case 'crop': {
+      return {
+        kind: 'crop',
+        png: cropPngBytes(toBuffer(request.png), request.box, request.label),
+      };
     }
     case 'rgb-difference': {
       const first = decodePng(toBuffer(request.firstPng), request.label);
@@ -65,9 +85,12 @@ export function resultTransferList(result: PngWorkerJobResult): ArrayBuffer[] {
 function resultBufferViews(result: PngWorkerJobResult): Uint8Array[] {
   switch (result.kind) {
     case 'decode':
+    case 'decode-image':
       return [result.data];
     case 'encode':
       return [result.png];
+    case 'crop':
+      return result.png === null ? [] : [result.png];
     case 'rgb-difference':
       return [];
     case 'diff-pixels':
@@ -77,10 +100,10 @@ function resultBufferViews(result: PngWorkerJobResult): Uint8Array[] {
 
 const port = parentPort;
 if (port) {
-  port.on('message', (request: PngWorkerRequest) => {
+  port.on('message', async (request: PngWorkerRequest) => {
     let response: PngWorkerResponse;
     try {
-      response = { id: request.id, ok: true, result: runJob(request) };
+      response = { id: request.id, ok: true, result: await runJob(request) };
     } catch (error) {
       response = { id: request.id, ok: false, error: normalizeError(error) };
     }

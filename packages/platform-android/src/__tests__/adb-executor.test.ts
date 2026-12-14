@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
+import { deviceShellArgv } from '@agent-device/kernel/device-shell';
 
 const { runCmdBackgroundMock } = vi.hoisted(() => ({
   runCmdBackgroundMock: vi.fn(() => ({
@@ -50,7 +51,9 @@ test('createDeviceAdbExecutor routes local commands through adb with the device 
     booted: true,
   });
 
-  const result = await adb(['shell', 'getprop', 'sys.boot_completed'], { timeoutMs: 1000 });
+  const result = await adb(deviceShellArgv('adb', 'shell', ['getprop', 'sys.boot_completed']), {
+    timeoutMs: 1000,
+  });
 
   assert.deepEqual(result, { stdout: 'ok', stderr: '', exitCode: 0 });
   assert.deepEqual(mockRunCmd.mock.calls, [
@@ -64,7 +67,7 @@ test('createDeviceAdbExecutor routes local commands through adb with the device 
 
 test('createDeviceAdbExecutor remains a local adb executor inside provider scopes', async () => {
   mockRunCmd.mockClear();
-  const providerCalls: string[][] = [];
+  const providerCalls: (readonly string[])[] = [];
   const adb = createDeviceAdbExecutor({
     platform: 'android',
     id: 'emulator-5554',
@@ -79,7 +82,7 @@ test('createDeviceAdbExecutor remains a local adb executor inside provider scope
       return { stdout: 'provider', stderr: '', exitCode: 0 };
     },
     { serial: 'emulator-5554' },
-    async () => await adb(['shell', 'echo', 'local']),
+    async () => await adb(deviceShellArgv('adb', 'shell', ['echo', 'local'])),
   );
 
   assert.equal(result.stdout, 'ok');
@@ -91,7 +94,7 @@ test('createDeviceAdbExecutor remains a local adb executor inside provider scope
 
 test('scoped provider only resolves for the matching device serial', async () => {
   mockRunCmd.mockClear();
-  const providerCalls: string[][] = [];
+  const providerCalls: (readonly string[])[] = [];
   const otherDevice = {
     platform: 'android',
     id: 'other-device',
@@ -109,8 +112,8 @@ test('scoped provider only resolves for the matching device serial', async () =>
     async () => {
       const adb = resolveAndroidAdbExecutor(otherDevice);
       const provider = resolveAndroidAdbProvider(otherDevice);
-      await provider.exec(['shell', 'echo', 'provider-fallback']);
-      return await adb(['shell', 'echo', 'executor-fallback']);
+      await provider.exec(deviceShellArgv('adb', 'shell', ['echo', 'provider-fallback']));
+      return await adb(deviceShellArgv('adb', 'shell', ['echo', 'executor-fallback']));
     },
   );
 
@@ -142,10 +145,20 @@ test('scoped background transport resolves only an explicitly supplied matching 
     },
     { serial: device.id },
     async () => {
-      assert.deepEqual(resolveScopedAndroidAdbBackgroundTransport(device), {
-        mode: 'transport-composed',
-        spawn,
+      // The scope composes the spawner it was given, behind the device-shell guard: an argv the
+      // funnel did not build never reaches the provider's process.
+      const transport = resolveScopedAndroidAdbBackgroundTransport(device);
+      assert.equal(transport.mode, 'transport-composed');
+      const scopedSpawn = transport.spawn;
+      assert.ok(scopedSpawn);
+      assert.throws(() => scopedSpawn(['shell', 'logcat'], {}), {
+        code: 'INVALID_ARGS',
+        details: { reason: 'unguarded-device-shell-argv' },
       });
+      assert.equal(spawn.mock.calls.length, 0);
+      const logcat = deviceShellArgv('adb', 'shell', ['logcat']);
+      scopedSpawn(logcat, {});
+      assert.deepEqual(spawn.mock.calls, [[logcat, {}]]);
       assert.deepEqual(
         resolveScopedAndroidAdbBackgroundTransport({ ...device, id: 'other-device' }),
         {
@@ -176,7 +189,7 @@ test('createLocalAndroidAdbProvider exposes exec, spawn, and reverse over local 
     booted: true,
   });
 
-  await provider.exec(['shell', 'echo', 'ok']);
+  await provider.exec(deviceShellArgv('adb', 'shell', ['echo', 'ok']));
   provider.spawn?.(['logcat'], { stdio: ['ignore', 'pipe', 'pipe'] });
   await provider.reverse?.ensure({ local: 'tcp:8081', remote: 'tcp:8081', ownerId: 'session-a' });
   await provider.reverse?.removeAllOwned('session-a');
@@ -209,13 +222,7 @@ test('createLocalAndroidAdbProvider exposes local pull and install capabilities'
   });
 
   await provider.pull?.('/sdcard/video.mp4', '/tmp/video.mp4', { allowFailure: true });
-  await provider.install?.('/tmp/app.apk', {
-    allowDowngrade: true,
-    allowTestPackages: true,
-    grantPermissions: true,
-    replace: true,
-    timeoutMs: 2000,
-  });
+  await provider.install?.('/tmp/app.apk', { replace: true, timeoutMs: 2000 });
 
   assert.deepEqual(mockRunCmd.mock.calls, [
     [
@@ -225,45 +232,44 @@ test('createLocalAndroidAdbProvider exposes local pull and install capabilities'
     ],
     [
       'adb',
-      ['-s', 'emulator-5554', 'install', '-r', '-t', '-d', '-g', '/tmp/app.apk'],
+      ['-s', 'emulator-5554', 'install', '-r', '/tmp/app.apk'],
       { timeoutMs: 2000, ...localAdbExecOptions },
     ],
   ]);
 });
 
-test('createLocalAndroidAdbProvider carries a private server port through every adb capability', async () => {
+test('createLocalAndroidAdbProvider carries a per-call server port through every adb capability', async () => {
   mockRunCmd.mockClear();
   mockRunCmdBackground.mockClear();
-  const provider = createLocalAndroidAdbProvider(
-    {
-      platform: 'android',
-      id: 'emulator-5554',
-      name: 'Pixel Emulator',
-      kind: 'emulator',
-      booted: true,
-    },
-    { serverPort: 15_037 },
-  );
+  const provider = createLocalAndroidAdbProvider({
+    platform: 'android',
+    id: 'emulator-5554',
+    name: 'Pixel Emulator',
+    kind: 'emulator',
+    booted: true,
+  });
+  const serverPort = 15_037;
 
-  await provider.exec(['shell', 'echo', 'ok']);
-  provider.spawn?.(['logcat']);
-  await provider.reverse?.ensure({ local: 'tcp:8081', remote: 'tcp:8081' });
-  await provider.pull?.('/sdcard/video.mp4', '/tmp/video.mp4');
-  await provider.install?.('/tmp/app.apk');
+  await provider.exec(deviceShellArgv('adb', 'shell', ['echo', 'ok']), { serverPort });
+  provider.spawn?.(['logcat'], { serverPort });
+  await provider.pull?.('/sdcard/video.mp4', '/tmp/video.mp4', { serverPort });
+  await provider.install?.('/tmp/app.apk', { serverPort });
 
-  assert.equal(readServerPort(mockRunCmdBackground.mock.calls[0]?.[2]), 15_037);
-  assert.equal(mockRunCmd.mock.calls.length, 4);
-  for (const call of mockRunCmd.mock.calls) assert.equal(readServerPort(call[2]), 15_037);
+  assert.equal(readServerPortArgv(mockRunCmdBackground.mock.calls[0]?.[1]), 15_037);
+  assert.equal(mockRunCmd.mock.calls.length, 3);
+  for (const call of mockRunCmd.mock.calls) assert.equal(readServerPortArgv(call[1]), 15_037);
 });
 
-function readServerPort(options: unknown): number | undefined {
-  if (options === null || typeof options !== 'object') return undefined;
-  const value = (options as { serverPort?: unknown }).serverPort;
-  return typeof value === 'number' ? value : undefined;
+function readServerPortArgv(args: unknown): number | undefined {
+  if (!Array.isArray(args)) return undefined;
+  const index = args.indexOf('-P');
+  if (index === -1) return undefined;
+  const value = args[index + 1];
+  return typeof value === 'string' ? Number(value) : undefined;
 }
 
 test('createAndroidPortReverseManager makes duplicate setup idempotent and cleans owner mappings', async () => {
-  const calls: string[][] = [];
+  const calls: (readonly string[])[] = [];
   const manager = createAndroidPortReverseManager(async (args) => {
     calls.push(args);
     return { stdout: '', stderr: '', exitCode: 0 };
@@ -375,7 +381,7 @@ test('explicit transfer helpers prefer provider capabilities over exec-shaped fa
 });
 
 test('explicit transfer helpers keep exec-shaped fallback for older providers', async () => {
-  const calls: string[][] = [];
+  const calls: (readonly string[])[] = [];
 
   await withAndroidAdbProvider(
     async (args) => {
@@ -475,7 +481,7 @@ test('the local adb executor attaches classified hints to thrown command failure
     booted: true,
   });
 
-  const error = await adb(['shell', 'echo', 'hi']).then(
+  const error = await adb(deviceShellArgv('adb', 'shell', ['echo', 'hi'])).then(
     () => assert.fail('expected the adb call to reject'),
     (error: unknown) => error,
   );
@@ -486,16 +492,17 @@ test('the local adb executor attaches classified hints to thrown command failure
   assert.equal(Object.hasOwn(error.details ?? {}, 'retriable'), false);
 });
 
-test('the local adb executor flags transient transport failures retriable', async () => {
+test('the local adb executor flags a device that stays offline retriable', async () => {
   mockRunCmd.mockClear();
-  mockRunCmd.mockRejectedValueOnce(
-    new AppError('COMMAND_FAILED', 'adb exited with code 1', {
-      exitCode: 1,
-      stdout: '',
-      stderr: 'adb: device offline',
-      processExitError: true,
-    }),
-  );
+  const offline = new AppError('COMMAND_FAILED', 'adb exited with code 1', {
+    exitCode: 1,
+    stdout: '',
+    stderr: 'adb: device offline',
+    processExitError: true,
+  });
+  mockRunCmd.mockRejectedValueOnce(offline);
+  mockRunCmd.mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 0 });
+  mockRunCmd.mockRejectedValueOnce(offline);
   const adb = createDeviceAdbExecutor({
     platform: 'android',
     id: 'emulator-5554',
@@ -504,7 +511,7 @@ test('the local adb executor flags transient transport failures retriable', asyn
     booted: true,
   });
 
-  const error = await adb(['shell', 'echo', 'hi']).then(
+  const error = await adb(deviceShellArgv('adb', 'shell', ['echo', 'hi'])).then(
     () => assert.fail('expected the adb call to reject'),
     (error: unknown) => error,
   );
@@ -512,6 +519,8 @@ test('the local adb executor flags transient transport failures retriable', asyn
   assert.ok(error instanceof AppError);
   assert.equal(error.details?.adbFailure, 'device_offline');
   assert.equal(error.details?.retriable, true);
+  assert.equal(mockRunCmd.mock.calls.length, 3);
+  assert.ok(mockRunCmd.mock.calls[1]?.[1].includes('wait-for-device'));
 });
 
 test('the local adb executor classifies exec-layer timeouts as a wedged adb server', async () => {
@@ -733,7 +742,7 @@ test('provider-scoped adb failures get the same classified hints as local execut
     },
     { serial: 'emulator-5554' },
     async () =>
-      await resolveAndroidAdbExecutor(device)(['shell', 'echo', 'hi']).then(
+      await resolveAndroidAdbExecutor(device)(deviceShellArgv('adb', 'shell', ['echo', 'hi'])).then(
         () => assert.fail('expected the provider-scoped call to reject'),
         (error: unknown) => error,
       ),

@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import os from 'node:os';
+
 import path from 'node:path';
 import { afterEach, test, vi } from 'vitest';
 import assert from 'node:assert/strict';
@@ -9,11 +9,22 @@ vi.mock('../cli/commands/web.ts', async (importOriginal) => {
   return { ...actual, runWebCommand: vi.fn(async () => 0) };
 });
 
+// Pass-through spy: the flushed exit path is the #1596 contract under test.
+vi.mock('../cli/process-exit.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../cli/process-exit.ts')>();
+  return { ...actual, exitAfterFlush: vi.fn(actual.exitAfterFlush) };
+});
+
 import { runCli } from '../cli.ts';
 import { runWebCommand } from '../cli/commands/web.ts';
+import { exitAfterFlush } from '../cli/process-exit.ts';
+
+const MCP_ARGS_MESSAGE =
+  'mcp accepts no flags or arguments other than --structured, --help, and --version.';
 import { installIsolatedCliTestEnv } from './cli-test-env.ts';
-import { resolveDaemonPaths } from '../daemon/config.ts';
-import type { DaemonResponse } from '../daemon-client/daemon-client.ts';
+import { resolveDaemonPaths } from '@agent-device/daemon-contracts/daemon-resolution';
+import type { DaemonResponse } from '@agent-device/daemon-client';
+import { mkdtempForTestSync, beginStderrCapture, beginStdoutCapture } from '@agent-device/test-kit';
 
 afterEach(() => {
   vi.clearAllMocks();
@@ -62,40 +73,10 @@ async function runCliExpectingExit(
   throw new Error('expected runCli to exit');
 }
 
-function captureStdout(): { read: () => string; restore: () => void } {
-  const originalWrite = process.stdout.write.bind(process.stdout);
-  let captured = '';
-  (process.stdout as { write: typeof process.stdout.write }).write = ((chunk: unknown) => {
-    captured += String(chunk);
-    return true;
-  }) as typeof process.stdout.write;
-  return {
-    read: () => captured,
-    restore: () => {
-      process.stdout.write = originalWrite;
-    },
-  };
-}
-
-function captureStderr(): { read: () => string; restore: () => void } {
-  const originalWrite = process.stderr.write.bind(process.stderr);
-  let captured = '';
-  (process.stderr as { write: typeof process.stderr.write }).write = ((chunk: unknown) => {
-    captured += String(chunk);
-    return true;
-  }) as typeof process.stderr.write;
-  return {
-    read: () => captured,
-    restore: () => {
-      process.stderr.write = originalWrite;
-    },
-  };
-}
-
 test('--version exits 0 and prints the version, without touching the daemon', async () => {
   const restoreEnv = installIsolatedCliTestEnv();
   const exitSpy = installTerminatingExitSpy();
-  const stdout = captureStdout();
+  const stdout = beginStdoutCapture();
   const sendToDaemon = async (): Promise<DaemonResponse> => {
     throw new Error('sendToDaemon should not be called for --version');
   };
@@ -116,7 +97,7 @@ test('--version exits 0 and prints the version, without touching the daemon', as
 test('bare `help` with no target exits 0 and prints usage', async () => {
   const restoreEnv = installIsolatedCliTestEnv();
   const exitSpy = installTerminatingExitSpy();
-  const stdout = captureStdout();
+  const stdout = beginStdoutCapture();
   const sendToDaemon = async (): Promise<DaemonResponse> => {
     throw new Error('sendToDaemon should not be called for help');
   };
@@ -137,7 +118,7 @@ test('bare `help` with no target exits 0 and prints usage', async () => {
 test('no command exits 1 and prints usage', async () => {
   const restoreEnv = installIsolatedCliTestEnv();
   const exitSpy = installTerminatingExitSpy();
-  const stdout = captureStdout();
+  const stdout = beginStdoutCapture();
   const sendToDaemon = async (): Promise<DaemonResponse> => {
     throw new Error('sendToDaemon should not be called with no command');
   };
@@ -179,7 +160,7 @@ test("web command exits with runWebCommand's status code", async () => {
 // the daemon log itself is large — otherwise the dump risks the same
 // process.exit()-truncates-a-pipe-write failure exitAfterFlush exists to fix.
 test('a --debug failure caps the daemon-log-tail dump instead of printing it unbounded', async () => {
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-device-cli-log-tail-'));
+  const tempRoot = mkdtempForTestSync('agent-device-cli-log-tail-');
   const stateDir = path.join(tempRoot, 'state');
   fs.mkdirSync(stateDir, { recursive: true });
   const { logPath } = resolveDaemonPaths(stateDir);
@@ -198,7 +179,7 @@ test('a --debug failure caps the daemon-log-tail dump instead of printing it unb
 
   const restoreEnv = installIsolatedCliTestEnv();
   const exitSpy = installExitSpy();
-  const stderr = captureStderr();
+  const stderr = beginStderrCapture();
   const sendToDaemon = async (): Promise<DaemonResponse> => ({
     ok: false,
     error: { code: 'SESSION_NOT_FOUND', message: 'No active session' },
@@ -235,7 +216,7 @@ test('a --debug failure caps the daemon-log-tail dump instead of printing it unb
 test('a failed `is` predicate exits non-zero, whatever answered it', async () => {
   const restoreEnv = installIsolatedCliTestEnv();
   const exitSpy = installExitSpy();
-  const stderr = captureStderr();
+  const stderr = beginStderrCapture();
   const sendToDaemon = async (): Promise<DaemonResponse> => ({
     ok: false,
     error: {
@@ -257,4 +238,116 @@ test('a failed `is` predicate exits non-zero, whatever answered it', async () =>
   const output = stderr.read();
   assert.ok(output.includes('COMMAND_FAILED'), 'expected the typed failure on stderr');
   assert.ok(!output.includes('Passed'), 'a failed assertion must never render as passed');
+});
+
+test('#1596: a failing `test` suite exits 1 through the flushed exit path', async () => {
+  const flow = path.join(mkdtempForTestSync('agent-device-failing-suite-'), 'login.ad');
+  fs.writeFileSync(flow, 'open "Demo"\n');
+  const restoreEnv = installIsolatedCliTestEnv();
+  const exitSpy = installExitSpy();
+  const stdout = beginStdoutCapture();
+  const sendToDaemon = async (): Promise<DaemonResponse> => ({
+    ok: true,
+    data: {
+      total: 1,
+      executed: 1,
+      passed: 0,
+      failed: 1,
+      skipped: 0,
+      notRun: 0,
+      durationMs: 5,
+      failures: [],
+      tests: [],
+    },
+  });
+
+  try {
+    await runCli(['test', flow, '--json'], { sendToDaemon });
+  } finally {
+    stdout.restore();
+    exitSpy.restore();
+    restoreEnv();
+  }
+
+  assert.deepEqual(vi.mocked(exitAfterFlush).mock.calls, [[1]]);
+  assert.deepEqual(exitSpy.calls, [1]);
+  const envelope = JSON.parse(stdout.read());
+  assert.equal(envelope.success, true);
+  assert.equal(envelope.data.failed, 1);
+});
+
+test.each([
+  { argv: ['mcp', '--json'], stream: 'stdout', message: MCP_ARGS_MESSAGE },
+  { argv: ['mcp', '--debug'], stream: 'stderr', message: MCP_ARGS_MESSAGE },
+  { argv: ['mcp', '--structured', '--debug'], stream: 'stderr', message: MCP_ARGS_MESSAGE },
+  {
+    argv: ['mcp', 'extra'],
+    stream: 'stderr',
+    message: 'mcp accepts at most 0 positional argument(s), received 1',
+  },
+] as const)(
+  '$argv fails with INVALID_ARGS instead of starting a server that ignores it',
+  async ({ argv, stream, message }) => {
+    const restoreEnv = installIsolatedCliTestEnv();
+    const exitSpy = installTerminatingExitSpy();
+    const stdout = beginStdoutCapture();
+    const stderr = beginStderrCapture();
+    const sendToDaemon = async (): Promise<DaemonResponse> => {
+      throw new Error('sendToDaemon should not be called for mcp');
+    };
+
+    let exitCode: number;
+    try {
+      exitCode = await runCliExpectingExit([...argv], { sendToDaemon });
+    } finally {
+      stdout.restore();
+      stderr.restore();
+      exitSpy.restore();
+      restoreEnv();
+    }
+
+    assert.equal(exitCode, 1);
+    if (stream === 'stdout') {
+      const error = JSON.parse(stdout.read()).error;
+      assert.equal(error.code, 'INVALID_ARGS');
+      assert.equal(error.message, message);
+    } else {
+      const output = stderr.read();
+      assert.ok(output.includes('INVALID_ARGS'), output);
+      assert.ok(output.includes(message), output);
+    }
+  },
+);
+
+// The cli_parse_failed diagnostic lands verbatim in the --debug transcript. A
+// rejected command slot may hold a credential, so the diagnostic omits the
+// command instead of republishing the raw argv[0].
+test('a --debug parse failure does not publish the rejected command value', async () => {
+  const restoreEnv = installIsolatedCliTestEnv();
+  const exitSpy = installTerminatingExitSpy();
+  const stdout = beginStdoutCapture();
+  const stderr = beginStderrCapture();
+  const sendToDaemon = async (): Promise<DaemonResponse> => {
+    throw new Error('sendToDaemon should not be called for a parse failure');
+  };
+
+  let exitCode: number;
+  try {
+    exitCode = await runCliExpectingExit(['Sup3rSecretPass!2026', '--debug'], { sendToDaemon });
+  } finally {
+    stdout.restore();
+    stderr.restore();
+    exitSpy.restore();
+    restoreEnv();
+  }
+
+  assert.equal(exitCode, 1);
+  const diagnostic = stderr
+    .read()
+    .split('\n')
+    .find((line) => line.includes('cli_parse_failed'));
+  assert.ok(diagnostic, `expected a cli_parse_failed diagnostic, got:\n${stderr.read()}`);
+  assert.equal(diagnostic.includes('Sup3rSecretPass!2026'), false);
+  const event = JSON.parse(diagnostic.slice(diagnostic.indexOf('{'))) as Record<string, unknown>;
+  assert.equal('command' in event, false);
 });

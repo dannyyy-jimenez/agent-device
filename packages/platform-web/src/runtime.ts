@@ -4,7 +4,9 @@ import {
   type RuntimeOperationFact,
   localRuntimeOwner,
   sameRuntimeOwner,
+  unavailableFact,
   whenAdmitted,
+  PLATFORM_RUNTIME_REASONS,
 } from '@agent-device/contracts/platform-runtime';
 import type {
   PlatformRuntimeHost,
@@ -29,6 +31,7 @@ import {
 import {
   bindLocalScreenshotInteractor,
   screenshotRuntimeOperationFacts,
+  defaultCaptureOnly,
 } from '@agent-device/contracts/screenshot-runtime';
 import { selectorObservationRuntimeOperationFacts } from '@agent-device/contracts/selector-observation-runtime';
 import {
@@ -45,13 +48,12 @@ import {
 } from '@agent-device/contracts/touch-runtime';
 import { viewportRuntimeOperationFacts } from '@agent-device/contracts/viewport-runtime';
 import { backRuntimeOperationFacts } from '@agent-device/contracts/back-runtime';
-import { homeRuntimeOperationFacts } from '@agent-device/contracts/home-runtime';
 import { orientationRuntimeOperationFacts } from '@agent-device/contracts/orientation-runtime';
 import { tvRemoteRuntimeOperationFacts } from '@agent-device/contracts/tv-remote-runtime';
 import { alertRuntimeOperationFacts } from '@agent-device/contracts/alert-runtime';
 import { appEventRuntimeOperationFacts } from '@agent-device/contracts/app-event-runtime';
 import { settingsRuntimeOperationFacts } from '@agent-device/contracts/settings-runtime';
-import { appSwitcherRuntimeOperationFacts } from '@agent-device/contracts/app-switcher-runtime';
+import { systemButtonRuntimeOperationFacts } from '@agent-device/contracts/system-button-runtime';
 import { clipboardRuntimeOperationFacts } from '@agent-device/contracts/clipboard-runtime';
 import { keyboardRuntimeOperationFacts } from '@agent-device/contracts/keyboard-runtime';
 import {
@@ -63,63 +65,61 @@ import type { DeviceInfo } from '@agent-device/kernel/device';
 import { AppError } from '@agent-device/kernel/errors';
 import type { Interactor } from '@agent-device/contracts/interactor-types';
 import { bindWebScreenRecordingRuntime } from './recording/runtime.ts';
-import { bindWebApplicationLifecycle } from './lifecycle.ts';
+import { bindLocalDirectApplicationLifecycle } from '@agent-device/contracts/application-lifecycle-interaction';
 
 const owner = localRuntimeOwner('web');
 const available = Object.freeze({ available: true } as const);
-const elementTextUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: 'Web targets read element text from the captured tree only.',
-} as const);
-const appLogUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-} as const);
-const recordingUnavailable = Object.freeze({
-  available: false,
-  reason: 'owner-capability-missing',
-  hint: 'record is not supported by this web provider',
-} as const);
-const snapshotCustomActionsUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: 'Re-run without --actions, or target an iOS simulator.',
-} as const);
-const readinessUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-} as const);
-const appsUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: 'apps is not supported on web targets.',
-} as const);
-const appStateUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-} as const);
+const elementTextUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'Web targets read element text from the captured tree only.',
+);
+const appLogUnavailable = unavailableFact(PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason);
+const recordingUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.ownerCapabilityMissing.reason,
+  'record is not supported by this web provider',
+);
+const snapshotCustomActionsUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'Re-run without --actions, or target an iOS simulator.',
+);
+const readinessUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+);
+const appsUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'apps is not supported on web targets.',
+);
+const appStateUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+);
 // `back`, `home`, `orientation`, `tv-remote`, and every keyboard action never carried a web
 // capability bucket (the retired `WEB_SUPPORTED_COMMANDS` overlay never listed them), so all are
 // unavailable unconditionally.
-const navigationUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-} as const);
-const prepareUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: 'Apple runner preparation is supported only for Apple targets.',
-} as const);
-const nativeRefUnavailable = Object.freeze({
-  available: false,
-  reason: 'owner-capability-missing',
-} as const);
-const audioCaptureUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: 'audio on web sessions is the stateless page probe; host capture is a macOS-host operation.',
-} as const);
+const navigationUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+);
+const prepareUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'Apple runner preparation is supported only for Apple targets.',
+);
+const nativeRefUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.ownerCapabilityMissing.reason,
+);
+/**
+ * The web click affordance is one immediate pointer press, which is everything `press` needs for a
+ * repeated `--count` series. Timed actions are a policy this owner declines rather than a missing
+ * primitive: the browser could compose a raw pointer down/up pair around a wait and does not, so the
+ * cell denies the hold rather than borrowing the tap cell that admits the series. The fused
+ * double-click is declined one level down, by the interactor member the browser never supplies.
+ */
+const holdUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'A web click is one immediate pointer press; the browser backend has no timed hold.',
+);
+const audioCaptureUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'audio on web sessions is the stateless page probe; host capture is a macOS-host operation.',
+);
 
 function webOptionalOperationFact(operation: unknown, browserDevice: RuntimeOperationFact) {
   return typeof operation === 'function' ? browserDevice : nativeRefUnavailable;
@@ -130,30 +130,23 @@ function webAvailableFact(condition: boolean, unavailable: RuntimeOperationFact)
 }
 
 /** `gesture` and `swipe` never carried a web capability bucket; the browser drives no synthesis. */
-const gestureUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-} as const);
-const targetAuthoredDragUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: TARGET_AUTHORED_DRAG_UNSUPPORTED_HINT,
-} as const);
-const openTargetKindUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'open is supported only for web browser devices.',
-} as const);
-const closeTargetKindUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'close is supported only for web browser devices.',
-} as const);
-const portReverseUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Port reverse is supported only by an owning provider runtime.',
-} as const);
+const gestureUnavailable = unavailableFact(PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason);
+const targetAuthoredDragUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  TARGET_AUTHORED_DRAG_UNSUPPORTED_HINT,
+);
+const openTargetKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'open is supported only for web browser devices.',
+);
+const closeTargetKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'close is supported only for web browser devices.',
+);
+const portReverseUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Port reverse is supported only by an owning provider runtime.',
+);
 
 function webLifecycleFacts(device: DeviceInfo) {
   const openTarget = webOpenTargetFact(device);
@@ -264,6 +257,7 @@ function bindWebRuntime(
           device,
           signal,
           resolveInteractor: host.localInteractors.resolve,
+          captureCapabilities: defaultCaptureOnly('a web target captures through its browser'),
         })
       : {}),
     ...(facts.operations.focusPoint.available
@@ -325,7 +319,13 @@ function bindWebRuntime(
       },
     })),
     ...availableApplicationLifecycleOperations(
-      bindWebApplicationLifecycle({ host: host.localInteractors, device, signal }),
+      bindLocalDirectApplicationLifecycle({
+        owner: 'web',
+        openTargetIdentity: 'app-name',
+        host: host.localInteractors,
+        device,
+        signal,
+      }),
       facts.operations,
     ),
   };
@@ -344,11 +344,10 @@ function webRuntimeFacts(
   recordingAvailable: boolean,
   interactor: Interactor | undefined,
 ): RuntimeFacts<PlatformRuntimeOperations> {
-  const networkUnavailable = Object.freeze({
-    available: false,
-    reason: 'owner-capability-missing',
-    hint: 'network is not supported by this web provider',
-  } as const);
+  const networkUnavailable = unavailableFact(
+    PLATFORM_RUNTIME_REASONS.ownerCapabilityMissing.reason,
+    'network is not supported by this web provider',
+  );
   // One browser-device cell, read by every operation this runtime binds through the interactor.
   const browserDevice = webAvailableFact(device.kind === 'device', openTargetKindUnavailable);
   return Object.freeze({
@@ -369,15 +368,17 @@ function webRuntimeFacts(
       screenRecordingStart: webAvailableFact(recordingAvailable, recordingUnavailable),
       screenRecordingReattach: webAvailableFact(recordingAvailable, recordingUnavailable),
       screenRecordingCleanup: webAvailableFact(recordingAvailable, recordingUnavailable),
+      accessibilityAudit: unavailableFact(PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason),
       ...snapshotRuntimeOperationFacts({
         capture: browserDevice,
         customActions: snapshotCustomActionsUnavailable,
         withoutActiveApp: browserDevice,
       }),
-      // No native text reading: every text wait on this owner polls the canonical tree.
+      // No native text reading: every text wait on this owner polls the canonical tree. No live
+      // selector read either: the off-screen guard refuses on the capture's verdict unchanged.
       ...selectorObservationRuntimeOperationFacts({
         findText: openTargetKindUnavailable,
-        findSelector: openTargetKindUnavailable,
+        querySelector: openTargetKindUnavailable,
       }),
       ...screenshotRuntimeOperationFacts({ capture: browserDevice }),
       ...focusRuntimeOperationFacts({ focus: browserDevice }),
@@ -388,7 +389,7 @@ function webRuntimeFacts(
         unsupported: readinessUnavailable,
         tap: browserDevice,
         tapRef: webOptionalOperationFact(interactor?.tapRef, browserDevice),
-        longPress: readinessUnavailable,
+        longPress: holdUnavailable,
         hover: webOptionalOperationFact(interactor?.hover, browserDevice),
         hoverRef: webOptionalOperationFact(interactor?.hoverRef, browserDevice),
         fill: browserDevice,
@@ -400,31 +401,20 @@ function webRuntimeFacts(
       // outright. Drag is the exception it checked FIRST, by naming the phases an adapter needs.
       ...scrollRuntimeOperationFacts({ scroll: browserDevice }),
       ...gestureRuntimeOperationFacts({
-        plan: gestureUnavailable,
-        directionalFling: gestureUnavailable,
-        multiTouch: gestureUnavailable,
+        unsupported: gestureUnavailable,
         targetAuthoredDrag: targetAuthoredDragUnavailable,
-        viewport: gestureUnavailable,
       }),
       ...viewportRuntimeOperationFacts({ setViewport: browserDevice }),
       // The web backend has no point-addressed read: `get` answers from the captured DOM tree,
       // which is what the legacy dispatch already did once its Apple-runner attempt failed.
       ...elementTextRuntimeOperationFacts({ readTextAtPoint: elementTextUnavailable }),
       ...backRuntimeOperationFacts({ back: navigationUnavailable }),
-      ...homeRuntimeOperationFacts({ home: navigationUnavailable }),
       ...orientationRuntimeOperationFacts({ orientation: navigationUnavailable }),
       ...tvRemoteRuntimeOperationFacts({ tvRemote: navigationUnavailable }),
-      ...keyboardRuntimeOperationFacts({
-        status: navigationUnavailable,
-        dismiss: navigationUnavailable,
-        enter: navigationUnavailable,
-      }),
+      ...keyboardRuntimeOperationFacts({ unsupported: navigationUnavailable }),
       // The web backend never carried a `clipboard` capability bucket (`WEB_QUERY_COMMANDS`
       // lists `audio` alone), so no clipboard cell was ever admitted here.
-      ...clipboardRuntimeOperationFacts({
-        read: navigationUnavailable,
-        write: navigationUnavailable,
-      }),
+      ...clipboardRuntimeOperationFacts({ unsupported: navigationUnavailable }),
       // Parity with the retired `WEB_QUERY_COMMANDS` graft, which admitted `audio` on every web
       // device; the provider that carries no probe transport still refuses at execution.
       ...audioProbeRuntimeOperationFacts({ capture: audioCaptureUnavailable, query: available }),
@@ -435,9 +425,15 @@ function webRuntimeFacts(
         nativeCapture: navigationUnavailable,
         profileReport: navigationUnavailable,
       }),
-      ...appSwitcherRuntimeOperationFacts({ appSwitcher: navigationUnavailable }),
+      ...systemButtonRuntimeOperationFacts({ unsupported: navigationUnavailable }),
+      setFoldPose: navigationUnavailable,
+      sendTelephonyEvent: navigationUnavailable,
       ...appEventRuntimeOperationFacts({ triggerAppEvent: navigationUnavailable }),
-      ...settingsRuntimeOperationFacts({ setSetting: navigationUnavailable }),
+      ...settingsRuntimeOperationFacts({
+        target: navigationUnavailable,
+        unsupported: navigationUnavailable,
+        write: {},
+      }),
       ...alertRuntimeOperationFacts({
         read: navigationUnavailable,
         wait: navigationUnavailable,
@@ -452,6 +448,7 @@ function webRuntimeFacts(
       materializeAppSource: readinessUnavailable,
       deployMaterializedApp: readinessUnavailable,
       sendPushNotification: readinessUnavailable,
+      uninstallApp: readinessUnavailable,
       shutdownTarget: readinessUnavailable,
       ...webLifecycleFacts(device),
     },

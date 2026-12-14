@@ -1,8 +1,17 @@
+import { testIosRunner } from './ios-runner.fixtures.ts';
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
 import type { AppsFilter, DeviceLease } from '@agent-device/contracts/device';
 import type { Interactor } from '@agent-device/contracts/interactor-types';
 import type { DeviceInfo } from '@agent-device/kernel/device';
+import {
+  androidAdbHostTarget,
+  classifyAdbFailure,
+  androidAdbInvocation,
+  androidAdbSerialTarget,
+  serializeAndroidAdbInvocation,
+  type AndroidAdbInvocation,
+} from '@agent-device/platform-android/mechanics';
 import { AppError } from '@agent-device/kernel/errors';
 import { createLimrunRuntime } from './runtime.ts';
 import type {
@@ -15,6 +24,7 @@ import type {
 const state = vi.hoisted(() => ({
   constructorOptions: [] as Array<{ defaultHeaders?: Record<string, string> }>,
   androidCreateInputs: [] as unknown[],
+  clientCalls: [] as string[],
   assetList: vi.fn(async () => [
     {
       id: 'asset-example',
@@ -23,8 +33,12 @@ const state = vi.hoisted(() => ({
       os: 'android',
     },
   ]),
+  instanceGet: vi.fn(async (_id?: string, _options?: { signal?: AbortSignal }) => ({
+    status: { state: 'terminated', terminationReason: 'InactivityTimeout' },
+  })),
   tunnelClose: vi.fn(),
   disconnect: vi.fn(),
+  connectionState: 'connected' as 'connected' | 'reconnecting' | 'disconnected',
 }));
 
 vi.mock('@limrun/api', () => ({
@@ -48,13 +62,15 @@ vi.mock('@limrun/api', () => ({
         };
       }),
       list: vi.fn(),
+      get: state.instanceGet,
       delete: vi.fn(async () => undefined),
     };
 
     readonly assets = {
-      getOrUpload: vi.fn(),
       list: state.assetList,
     };
+
+    readonly apiKey = 'lim_test_key';
 
     constructor(options: { defaultHeaders?: Record<string, string> }) {
       state.constructorOptions.push(options);
@@ -62,16 +78,120 @@ vi.mock('@limrun/api', () => ({
   },
 }));
 
+test('heartbeat reports a terminated instance with its typed cause', async () => {
+  const runtime = createLimrunRuntime(
+    { apiKey: 'lim_test_key' },
+    createContractFixture().dependencies,
+  );
+  const lease: DeviceLease = {
+    leaseId: 'lease-android',
+    tenantId: 'team-a',
+    runId: 'run-a',
+    backend: 'android-instance',
+    leaseProvider: 'limrun',
+    createdAt: 1,
+    heartbeatAt: 1,
+    expiresAt: 60_001,
+  };
+  try {
+    await runtime.leaseLifecycle.allocate?.(lease);
+    state.instanceGet.mockClear();
+    assert.equal(await runtime.leaseLifecycle.heartbeat!(lease), undefined);
+    assert.equal(state.instanceGet.mock.calls.length, 0);
+    state.connectionState = 'disconnected';
+    state.instanceGet.mockRejectedValueOnce(new Error('API unavailable'));
+    assert.equal(await runtime.leaseLifecycle.heartbeat!(lease), undefined);
+    vi.useFakeTimers();
+    let probeSignal: AbortSignal | undefined;
+    state.instanceGet.mockImplementationOnce((_id?: string, options?: { signal?: AbortSignal }) => {
+      probeSignal = options?.signal;
+      return new Promise(() => {});
+    });
+    const timedOut = runtime.leaseLifecycle.heartbeat!(lease);
+    await vi.advanceTimersByTimeAsync(2_000);
+    assert.equal(await timedOut, undefined);
+    assert.equal(probeSignal?.aborted, true);
+    vi.useRealTimers();
+    state.instanceGet.mockResolvedValueOnce({
+      status: {
+        state: 'terminated',
+        terminationReason: 'InactivityTimeout instance-token lim_test_key',
+      },
+    });
+    await assert.rejects(
+      runtime.leaseLifecycle.heartbeat!(lease),
+      (error: unknown) =>
+        error instanceof AppError &&
+        error.details?.reason === 'provider-instance-ended' &&
+        error.details.terminationReason === 'InactivityTimeout [REDACTED] [REDACTED]' &&
+        !error.message.includes('instance-token') &&
+        !error.message.includes('lim_test_key'),
+    );
+  } finally {
+    vi.useRealTimers();
+    state.connectionState = 'connected';
+    await runtime.shutdown();
+  }
+});
+
 vi.mock('@limrun/api/instance-client', () => ({
   createInstanceClient: vi.fn(async () => ({
     disconnect: state.disconnect,
-    setText: vi.fn(async () => undefined),
+    getConnectionState: () => state.connectionState,
+    tap: vi.fn(async () => {
+      state.clientCalls.push('tap');
+    }),
+    pressKey: vi.fn(async (key: string, modifiers?: string[]) => {
+      state.clientCalls.push(
+        `pressKey:${key}${modifiers?.length ? `+${modifiers.join('+')}` : ''}`,
+      );
+    }),
+    setText: vi.fn(async (_target: unknown, text: string) => {
+      state.clientCalls.push(`setText:${text}`);
+    }),
     startAdbTunnel: vi.fn(async () => ({
       address: { address: '127.0.0.1', port: 62_001 },
       close: state.tunnelClose,
     })),
   })),
 }));
+
+test('an attached instance with a closed connection ends only after reconnecting stops', async () => {
+  const runtime = createLimrunRuntime(
+    {
+      instances: {
+        android: { apiUrl: 'https://android.example', token: 'token', adbUrl: 'wss://adb.example' },
+      },
+    },
+    createContractFixture().dependencies,
+  );
+  const lease: DeviceLease = {
+    leaseId: 'lease-android',
+    tenantId: 'team-a',
+    runId: 'run-a',
+    backend: 'android-instance',
+    leaseProvider: 'limrun',
+    createdAt: 1,
+    heartbeatAt: 1,
+    expiresAt: 60_001,
+  };
+  try {
+    await runtime.leaseLifecycle.allocate?.(lease);
+    state.connectionState = 'reconnecting';
+    assert.equal(await runtime.leaseLifecycle.heartbeat!(lease), undefined);
+    state.connectionState = 'disconnected';
+    await assert.rejects(
+      runtime.leaseLifecycle.heartbeat!(lease),
+      (error: unknown) =>
+        error instanceof AppError &&
+        error.details?.reason === 'provider-instance-ended' &&
+        error.details.terminationReason === 'Unknown',
+    );
+  } finally {
+    state.connectionState = 'connected';
+    await runtime.shutdown();
+  }
+});
 
 test('factory uses the injected Android and host adapters as its construction seam', async () => {
   const fixture = createContractFixture();
@@ -96,10 +216,7 @@ test('factory uses the injected Android and host adapters as its construction se
       name: 'metro',
     });
 
-    assert.deepEqual(state.constructorOptions[0]?.defaultHeaders, {
-      'x-agent-device-client': 'agent-device-cli',
-      'x-agent-device-version': 'test-version',
-    });
+    assert.equal(state.constructorOptions[0]?.defaultHeaders, undefined);
     assert.equal(fixture.createInteractor.mock.calls[0]?.[0], device);
     assert.equal(fixture.listApps.mock.calls[0]?.[1], 'all');
     assert.equal(fixture.getKeyboardState.mock.calls.length, 1);
@@ -119,6 +236,38 @@ test('factory uses the injected Android and host adapters as its construction se
     ['disconnect', '127.0.0.1:62001'],
   ]);
   assert.equal(state.tunnelClose.mock.calls.length, 1);
+});
+
+// The production text seam: `adbProvider.text` is what fillAndroid's provider-native branch
+// resolves through. A regression to the raw setText pass-through would leave the injector's own
+// tests green, so this pins the routing itself against the mocked instance client (#3358).
+test('the session adb text seam replaces the field on fill and appends on type', async () => {
+  state.clientCalls.length = 0;
+  const fixture = createContractFixture();
+  const runtime = createLimrunRuntime({ apiKey: 'lim_test_key' }, fixture.dependencies);
+
+  try {
+    const device = await allocateAndroidDevice(runtime);
+    const deviceSession = runtime.getDeviceSession(device);
+    assert.equal(deviceSession?.platform, 'android');
+    if (deviceSession?.platform !== 'android') throw new Error('Expected Android device session');
+    const text = deviceSession.adb.text;
+    if (!text) throw new Error('Expected the Limrun provider to declare its text injector');
+
+    await text({ action: 'fill', target: { x: 540, y: 220 }, text: 'jane@example.com' });
+    assert.deepEqual(state.clientCalls, [
+      'tap',
+      'pressKey:a+ctrl',
+      'pressKey:del',
+      'setText:jane@example.com',
+    ]);
+
+    state.clientCalls.length = 0;
+    await text({ action: 'type', text: 'appended' });
+    assert.deepEqual(state.clientCalls, ['setText:appended']);
+  } finally {
+    await runtime.shutdown();
+  }
 });
 
 test('allocation installs an exact uploaded asset before binding its application id', async () => {
@@ -144,6 +293,7 @@ test('allocation installs an exact uploaded asset before binding its application
         },
       },
       spec: {
+        inactivityTimeout: '5m',
         initialAssets: [
           {
             kind: 'App',
@@ -211,6 +361,53 @@ test('allocation rejects an unrelated foreground app after preinstall', async ()
   assert.equal(fixture.getForegroundApp.mock.calls.length, 0);
 });
 
+test('a failed device adb command hands the addressed invocation to the root adapter', async () => {
+  const fixture = createContractFixture();
+  const handed: Array<AndroidAdbInvocation | undefined> = [];
+  const invocations: AndroidAdbInvocation[] = [];
+  const dependencies: LimrunRuntimeDependencies = {
+    ...fixture.dependencies,
+    android: {
+      ...fixture.dependencies.android,
+      classifyAdbFailure,
+      adbError: async (message, _result, invocation) => {
+        handed.push(invocation);
+        return new AppError('COMMAND_FAILED', message);
+      },
+    },
+    host: {
+      ...fixture.dependencies.host,
+      runAdb: async (invocation) => {
+        invocations.push(invocation);
+        return { stdout: '', stderr: 'offline', exitCode: 1 };
+      },
+    },
+  };
+  const runtime = createLimrunRuntime({ apiKey: 'lim_test_key' }, dependencies);
+
+  try {
+    await allocateAndroidDevice(runtime);
+    await assert.rejects(async () =>
+      runtime.configurePortReverse?.({
+        leaseId: 'lease-android',
+        devicePort: 8081,
+        hostPort: 8081,
+        name: 'metro',
+      }),
+    );
+  } finally {
+    await runtime.shutdown();
+  }
+
+  // The provider restates no argv of its own: the failure carries the typed invocation it addressed.
+  const invocation = invocations[0];
+  assert.ok(invocation);
+  assert.deepEqual(handed[0], invocation);
+  assert.deepEqual(invocation.target.server, { kind: 'ambient' });
+  assert.deepEqual(invocation.target.selector, { kind: 'serial', serial: '127.0.0.1:62001' });
+  assert.equal(serializeAndroidAdbInvocation(invocation)[0], '-s');
+});
+
 function createContractFixture() {
   const adbCalls: string[][] = [];
   const activeReverseMappings: LimrunPortReverseMapping[] = [];
@@ -230,6 +427,12 @@ function createContractFixture() {
   const dependencies = {
     clientVersion: 'test-version',
     android: {
+      bindPerformance: async () => {
+        throw new Error('Unexpected performance binding');
+      },
+      bindDeployment: async () => {
+        throw new Error('Unexpected deployment binding');
+      },
       createInteractor,
       createPortReverse: async (adb: LimrunAdbExecutor) =>
         createInMemoryPortReverse(adb, activeReverseMappings),
@@ -245,17 +448,30 @@ function createContractFixture() {
         dismissed: false,
       }),
       readLogs: async () => 'log line\n',
+      forceStopApp: async () => {},
+      deviceAdbInvocation: (serial: string, command: readonly string[]) =>
+        androidAdbInvocation(androidAdbSerialTarget(serial), command),
+      hostAdbInvocation: (command: readonly string[]) =>
+        androidAdbInvocation(androidAdbHostTarget(), command),
+      classifyAdbFailure,
       adbError: async (message: string) => new AppError('COMMAND_FAILED', message),
     },
     host: {
-      runAdb: async (args: string[]) => {
-        adbCalls.push(args);
+      runAdb: async (invocation: AndroidAdbInvocation) => {
+        adbCalls.push([...serializeAndroidAdbInvocation(invocation)]);
         return { stdout: '', stderr: '', exitCode: 0 };
       },
-      archiveDirectory: async () => undefined,
+
+      downloadFile: async () => undefined,
     },
     ios: {
-      resolveAppAlias: async (app: string) => app,
+      createAppLogReader: () => ({
+        readLogs: async () => 'log line\n',
+        [Symbol.asyncDispose]: async () => {},
+      }),
+      createRunner: async () => {
+        return testIosRunner;
+      },
       readBundleAppName: async () => undefined,
     },
   } satisfies LimrunRuntimeDependencies;

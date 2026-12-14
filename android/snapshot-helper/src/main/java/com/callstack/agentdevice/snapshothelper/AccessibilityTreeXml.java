@@ -1,15 +1,20 @@
 package com.callstack.agentdevice.snapshothelper;
 
 import android.graphics.Rect;
+import android.graphics.Region;
 import android.os.Build;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
 import android.view.accessibility.AccessibilityWindowInfo;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
+import java.util.Map;
 
 /** Serializes accessibility nodes using the helper's host-consumed XML contract. */
 final class AccessibilityTreeXml {
+  /** Longest text emitted whole; longer app text keeps this prefix and adds `text-clipped`. */
+  static final int MAX_TEXT_CHARS = 64 * 1024;
+
   private AccessibilityTreeXml() {}
 
   @SuppressWarnings("deprecation")
@@ -31,18 +36,22 @@ final class AccessibilityTreeXml {
     node.getBoundsInScreen(bounds);
     xml.append("<node");
     appendAttribute(xml, "index", Integer.toString(nodeIndex));
+    appendAttribute(xml, "ax-id", Integer.toString(stats.axIdOf(node)));
     if (windowMetadata != null) {
       appendWindowMetadata(xml, windowMetadata);
     }
     CharSequence text = node.getText();
     if (text != null) {
-      appendAttribute(xml, "text", text);
+      appendTextAttribute(xml, text);
     }
     // getText() returns the HINT for an empty field on modern Android, so `text` alone cannot
     // distinguish a cleared field from one whose value equals its hint; only this flag can
     // (#2063 empty-fill verification).
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       appendAttribute(xml, "hint-showing", Boolean.toString(node.isShowingHintText()));
+      // The hint itself, whether or not the field is showing it: `text` holds the hint only while
+      // the field is empty, so a filled field's placeholder is readable nowhere else.
+      appendNonEmptyAttribute(xml, "hint", node.getHintText());
     }
     appendAttribute(xml, "editable", Boolean.toString(node.isEditable()));
     // Accessibility selection offsets, not a measurement of the value's length. Read-only
@@ -53,12 +62,26 @@ final class AccessibilityTreeXml {
     appendAttribute(xml, "class", node.getClassName());
     appendNonEmptyAttribute(xml, "package", node.getPackageName());
     appendNonEmptyAttribute(xml, "content-desc", node.getContentDescription());
+    appendNonEmptyAttribute(xml, "role-description", roleDescription(node));
+    appendTrueAttribute(xml, "heading", isHeading(node));
     appendAttribute(xml, "visible-to-user", Boolean.toString(node.isVisibleToUser()));
     appendDrawingOrderAttribute(xml, node);
     appendTrueAttribute(xml, "clickable", node.isClickable());
+    appendLongClickableAttribute(xml, node.isLongClickable());
     appendAttribute(xml, "enabled", Boolean.toString(node.isEnabled()));
     appendTrueAttribute(xml, "focusable", node.isFocusable());
     appendTrueAttribute(xml, "focused", node.isFocused());
+    // Both answers, unlike the omitted-false booleans above: `false` is an observation, while an
+    // absent attribute means the helper could not answer. The host keeps that difference, so an
+    // unselected control reports selected=false and a helper older than this attribute reports
+    // nothing at all.
+    appendAttribute(xml, "selected", Boolean.toString(node.isSelected()));
+    // Present only on a checkable control, with both answers: an unchecked switch reports
+    // checked=false, while a node that cannot be checked reports nothing, like a helper older than
+    // this attribute.
+    if (node.isCheckable()) {
+      appendAttribute(xml, "checked", Boolean.toString(node.isChecked()));
+    }
     boolean scrollable = node.isScrollable();
     if (scrollable) {
       appendAttribute(xml, "scrollable", "true");
@@ -74,16 +97,8 @@ final class AccessibilityTreeXml {
               hasAccessibilityAction(node, AccessibilityAction.ACTION_SCROLL_BACKWARD)));
     }
     appendAttribute(xml, "password", Boolean.toString(node.isPassword()));
-    appendAttribute(
-        xml,
-        "bounds",
-        String.format(
-            Locale.ROOT,
-            "[%d,%d][%d,%d]",
-            bounds.left,
-            bounds.top,
-            bounds.right,
-            bounds.bottom));
+    appendBoundsAttribute(xml, "bounds", bounds.left, bounds.top, bounds.right, bounds.bottom);
+    appendScreenReaderFacts(xml, node, stats);
 
     int childCount = depth >= maxDepth ? 0 : node.getChildCount();
     if (depth >= maxDepth && node.getChildCount() > 0) {
@@ -95,20 +110,26 @@ final class AccessibilityTreeXml {
     }
 
     xml.append(">");
-    for (int index = 0; index < childCount; index += 1) {
-      if (stats.nodeCount >= maxNodes) {
-        stats.truncated = true;
-        break;
+    int index = 0;
+    while (index < childCount && stats.nodeCount < maxNodes) {
+      int count = Math.min(
+          AccessibilityReadBatch.MAX_READS, Math.min(childCount - index, maxNodes - stats.nodeCount));
+      int offset = 0;
+      try (AccessibilityReadBatch<AccessibilityNodeInfo> children =
+          new AccessibilityReadBatch<>(
+              index, count, childIndex -> AccessibilityNodeReads.child(node, childIndex),
+              AccessibilityNodeInfo::recycle)) {
+        for (; offset < count && stats.nodeCount < maxNodes; offset += 1) {
+          AccessibilityNodeInfo child = children.get(offset);
+          if (child != null) {
+            appendNode(xml, child, index + offset, depth + 1, maxDepth, maxNodes, stats, null);
+          }
+        }
       }
-      AccessibilityNodeInfo child = node.getChild(index);
-      if (child == null) {
-        continue;
-      }
-      try {
-        appendNode(xml, child, index, depth + 1, maxDepth, maxNodes, stats, null);
-      } finally {
-        child.recycle();
-      }
+      index += offset;
+    }
+    if (index < childCount) {
+      stats.truncated = true;
     }
     xml.append("</node>");
   }
@@ -117,8 +138,29 @@ final class AccessibilityTreeXml {
   static WindowMetadata readWindowMetadata(AccessibilityWindowInfo window, int index) {
     Rect bounds = new Rect();
     window.getBoundsInScreen(bounds);
+    int type = window.getType();
     return new WindowMetadata(
-        index, window.getType(), window.getLayer(), window.isActive(), window.isFocused(), bounds);
+        index,
+        type,
+        window.getLayer(),
+        window.isActive(),
+        window.isFocused(),
+        bounds,
+        readInputMethodRegionRect(window, type));
+  }
+
+  // The window bounds are the box around the window's touchable region. A floating keyboard's region
+  // is several rects (the panel and the gesture strip), so the box claims app content between them;
+  // the host must not read such a box as the keyboard band. getRegionInScreen arrived in API 33, so
+  // older releases, and a region that reads empty, report nothing and keep the bounds-only answer.
+  private static Boolean readInputMethodRegionRect(AccessibilityWindowInfo window, int type) {
+    if (type != AccessibilityWindowInfo.TYPE_INPUT_METHOD
+        || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+      return null;
+    }
+    Region region = new Region();
+    window.getRegionInScreen(region);
+    return region.isEmpty() ? null : region.isRect();
   }
 
   private static void appendNonEmptyAttribute(
@@ -141,9 +183,19 @@ final class AccessibilityTreeXml {
     }
   }
 
-  // Declared residue (agent-device #1832): checked / checkable / selected / long-clickable are not
-  // serialized, so toggle and selection state is invisible to agents. Adding them is a helper
-  // protocol change (new attributes + host parser + fields on the wire node), tracked there.
+  // The platform node has no role description getter: androidx writes the value an app set
+  // (AccessibilityNodeInfoCompat.setRoleDescription) into the node extras under this key, and
+  // TalkBack reads it from there.
+  private static CharSequence roleDescription(AccessibilityNodeInfo node) {
+    return node.getExtras().getCharSequence("AccessibilityNodeInfo.roleDescription");
+  }
+
+  // isHeading() arrived in API 28. Older releases keep the compat flag in an extras bit this
+  // helper does not read, so a heading on API 23-27 reports nothing.
+  private static boolean isHeading(AccessibilityNodeInfo node) {
+    return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && node.isHeading();
+  }
+
   private static void appendDrawingOrderAttribute(StringBuilder xml, AccessibilityNodeInfo node) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
       appendAttribute(xml, "drawing-order", Integer.toString(node.getDrawingOrder()));
@@ -156,16 +208,25 @@ final class AccessibilityTreeXml {
     appendAttribute(xml, "window-layer", Integer.toString(metadata.layer));
     appendAttribute(xml, "window-active", Boolean.toString(metadata.active));
     appendAttribute(xml, "window-focused", Boolean.toString(metadata.focused));
-    appendAttribute(
-        xml,
-        "window-bounds",
-        String.format(
-            Locale.ROOT,
-            "[%d,%d][%d,%d]",
-            metadata.bounds.left,
-            metadata.bounds.top,
-            metadata.bounds.right,
-            metadata.bounds.bottom));
+    appendBoundsAttribute(
+        xml, "window-bounds", metadata.bounds.left, metadata.bounds.top,
+        metadata.bounds.right, metadata.bounds.bottom);
+    if (metadata.regionRect != null) {
+      appendAttribute(xml, "window-region-rect", Boolean.toString(metadata.regionRect));
+    }
+  }
+
+  static void appendTextAttribute(StringBuilder xml, CharSequence text) {
+    if (text.length() <= MAX_TEXT_CHARS) {
+      appendAttribute(xml, "text", text);
+      return;
+    }
+    int end =
+        Character.isHighSurrogate(text.charAt(MAX_TEXT_CHARS - 1))
+            ? MAX_TEXT_CHARS - 1
+            : MAX_TEXT_CHARS;
+    appendAttribute(xml, "text", text.subSequence(0, end));
+    appendAttribute(xml, "text-clipped", "true");
   }
 
   private static void appendAttribute(StringBuilder xml, String name, CharSequence value) {
@@ -175,6 +236,47 @@ final class AccessibilityTreeXml {
     xml.append("=\"");
     appendEscaped(xml, stringValue);
     xml.append('"');
+  }
+
+  static void appendLongClickableAttribute(StringBuilder xml, boolean longClickable) {
+    appendAttribute(xml, "long-clickable", Boolean.toString(longClickable));
+  }
+
+  // Inputs of the host's TalkBack order estimate: traversal links as capture ids, and the facts
+  // its focus rules read. `checked` above already marks a checkable node.
+  @SuppressWarnings("deprecation")
+  private static void appendScreenReaderFacts(
+      StringBuilder xml, AccessibilityNodeInfo node, Stats stats) {
+    appendTraversalLink(xml, "traversal-before", node.getTraversalBefore(), stats);
+    appendTraversalLink(xml, "traversal-after", node.getTraversalAfter(), stats);
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      appendTrueAttribute(xml, "screen-reader-focusable", node.isScreenReaderFocusable());
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      appendAttribute(xml, "important", Boolean.toString(node.isImportantForAccessibility()));
+    }
+    appendTrueAttribute(
+        xml, "focus-action", hasAccessibilityAction(node, AccessibilityAction.ACTION_FOCUS));
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      appendNonEmptyAttribute(xml, "state-description", node.getStateDescription());
+    }
+    appendTrueAttribute(xml, "collection", node.getCollectionInfo() != null);
+    appendTrueAttribute(xml, "range", node.getRangeInfo() != null);
+  }
+
+  @SuppressWarnings("deprecation")
+  private static void appendTraversalLink(
+      StringBuilder xml, String name, AccessibilityNodeInfo target, Stats stats) {
+    if (target == null) return;
+    appendAttribute(xml, name, Integer.toString(stats.axIdOf(target)));
+    target.recycle();
+  }
+
+  static void appendBoundsAttribute(
+      StringBuilder xml, String name, int left, int top, int right, int bottom) {
+    xml.append(' ').append(name).append("=\"[")
+        .append(left).append(',').append(top).append("][")
+        .append(right).append(',').append(bottom).append("]\"");
   }
 
   private static boolean hasAccessibilityAction(
@@ -219,14 +321,26 @@ final class AccessibilityTreeXml {
   }
 
   static final class Stats {
+    /** Capture-wide node ids; AccessibilityNodeInfo equality covers window and virtual identity. */
+    private Map<AccessibilityNodeInfo, Integer> axIds = new HashMap<>();
     int nodeCount;
     boolean truncated;
     boolean activeWindowRootMissing;
     boolean focusedNonActiveWindowRootMissing;
     WindowMetadata activeWindowMetadata;
 
+    @SuppressWarnings("deprecation")
+    int axIdOf(AccessibilityNodeInfo node) {
+      Integer id = axIds.get(node);
+      if (id != null) return id;
+      int next = axIds.size();
+      axIds.put(AccessibilityNodeInfo.obtain(node), next);
+      return next;
+    }
+
     Stats copy() {
       Stats next = new Stats();
+      next.axIds = axIds;
       next.nodeCount = nodeCount;
       next.truncated = truncated;
       next.activeWindowRootMissing = activeWindowRootMissing;
@@ -251,18 +365,28 @@ final class AccessibilityTreeXml {
     final boolean active;
     final boolean focused;
     final Rect bounds;
+    // Null unless an input method window's touchable region was read (API 33+).
+    final Boolean regionRect;
 
-    WindowMetadata(int index, int type, int layer, boolean active, boolean focused, Rect bounds) {
+    WindowMetadata(
+        int index,
+        int type,
+        int layer,
+        boolean active,
+        boolean focused,
+        Rect bounds,
+        Boolean regionRect) {
       this.index = index;
       this.type = type;
       this.layer = layer;
       this.active = active;
       this.focused = focused;
       this.bounds = bounds;
+      this.regionRect = regionRect;
     }
 
     WindowMetadata withIndex(int nextIndex) {
-      return new WindowMetadata(nextIndex, type, layer, active, focused, bounds);
+      return new WindowMetadata(nextIndex, type, layer, active, focused, bounds, regionRect);
     }
   }
 }

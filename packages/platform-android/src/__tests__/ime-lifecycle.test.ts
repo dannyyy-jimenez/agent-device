@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
-import { promises as fsp } from 'node:fs';
+import fs, { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { beforeEach, expect, test, vi } from 'vitest';
 import { mkdtempForTest } from './test-utils/tmp-dir.ts';
 import { bindAndroidAdbTestHost } from './test-utils/android-host-test-setup.ts';
+import { ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT } from './test-utils/android-snapshot-helper.ts';
 
 const HELPER_SERVICE = 'com.callstack.agentdevice.imehelper/.TestInputMethodService';
 const SETTINGS_KEY = 'agent_device_ime_helper_previous_ime';
+const REBIND_DISPLACED_KEY = 'agent_device_ime_helper_rebind_displaced';
 const PENDING_DIR = 'android-test-ime-pending';
 
 // activateAndroidTestIme reads the bundled artifact for the service component; inject a fixture so
@@ -25,7 +27,7 @@ vi.mock('../ime-helper.ts', async (importOriginal) => {
       packageName: 'com.callstack.agentdevice.imehelper',
       versionCode: 1,
       serviceComponent: HELPER_SERVICE,
-      broadcastProtocol: 'android-ime-helper-v1' as const,
+      broadcastProtocol: 'android-ime-helper-v2' as const,
     },
   });
   return {
@@ -92,6 +94,7 @@ function ok(stdout = ''): FakeAdbResult {
 function fakeDeviceState(initialIme: string) {
   let defaultIme = initialIme;
   let previousImeRecord: string | undefined;
+  let rebindDisplacedRecord: string | undefined;
   let installed = false;
   let failPersist = false;
   let mismatchNextPersistReadback = false;
@@ -103,11 +106,11 @@ function fakeDeviceState(initialIme: string) {
 
   function handleShowVersionCode(): FakeAdbResult {
     return installed
-      ? ok('package:com.callstack.agentdevice.imehelper versionCode:19002')
+      ? ok('Package [com.callstack.agentdevice.imehelper] (0):\n    versionCode=1')
       : { exitCode: 1, stdout: '', stderr: 'not found' };
   }
 
-  function handleImeSet(args: string[]): FakeAdbResult {
+  function handleImeSet(args: readonly string[]): FakeAdbResult {
     imeSetCalls++;
     const target = args[3] as string;
     if (blockedImeSetTargets.has(target)) return ok();
@@ -115,7 +118,7 @@ function fakeDeviceState(initialIme: string) {
     return ok();
   }
 
-  function handleSettingsGet(args: string[]): FakeAdbResult {
+  function handleSettingsGet(args: readonly string[]): FakeAdbResult {
     const key = args[4];
     if (key === 'default_input_method') return ok(defaultIme);
     if (key === SETTINGS_KEY && returnMismatchForNextPersistReadback) {
@@ -123,10 +126,12 @@ function fakeDeviceState(initialIme: string) {
       return ok('com.example.stale/.Ime');
     }
     if (key === SETTINGS_KEY) return ok(previousImeRecord ?? 'null');
+    if (key === REBIND_DISPLACED_KEY) return ok(rebindDisplacedRecord ?? 'null');
     throw new Error(`unexpected settings get key: ${String(key)}`);
   }
 
-  function handleSettingsPut(args: string[]): FakeAdbResult {
+  function handleSettingsPut(args: readonly string[]): FakeAdbResult {
+    if (args[4] === REBIND_DISPLACED_KEY) rebindDisplacedRecord = args[5];
     if (args[4] === SETTINGS_KEY) {
       if (failPersist) return { exitCode: 1, stdout: '', stderr: 'rejected' };
       previousImeRecord = args[5];
@@ -138,12 +143,13 @@ function fakeDeviceState(initialIme: string) {
     return ok();
   }
 
-  function handleSettingsDelete(args: string[]): FakeAdbResult {
+  function handleSettingsDelete(args: readonly string[]): FakeAdbResult {
     if (args[4] === SETTINGS_KEY) previousImeRecord = undefined;
+    if (args[4] === REBIND_DISPLACED_KEY) rebindDisplacedRecord = undefined;
     return ok();
   }
 
-  const handlers: Record<string, (args: string[]) => FakeAdbResult> = {
+  const handlers: Record<string, (args: readonly string[]) => FakeAdbResult> = {
     'shell ime enable': () => ok(),
     'shell ime set': handleImeSet,
     'shell settings get': handleSettingsGet,
@@ -152,7 +158,18 @@ function fakeDeviceState(initialIme: string) {
   };
 
   const adb: AndroidAdbExecutor = async (args) => {
-    if (args.includes('--show-versioncode')) return handleShowVersionCode();
+    if (args.join(' ').includes('dumpsys package')) return handleShowVersionCode();
+    if (args.join(' ') === 'shell pm path com.callstack.agentdevice.imehelper') {
+      return ok('package:/data/app/com.callstack.agentdevice.imehelper/base.apk\n');
+    }
+    if (
+      args[0] === 'pull' &&
+      args[1] === '/data/app/com.callstack.agentdevice.imehelper/base.apk' &&
+      args[2]
+    ) {
+      fs.copyFileSync(ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT.apkPath, args[2]);
+      return ok('1 file pulled\n');
+    }
     const handler = handlers[args.slice(0, 3).join(' ')];
     if (!handler) throw new Error(`unexpected adb call: ${args.join(' ')}`);
     return handler(args);

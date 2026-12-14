@@ -1,16 +1,17 @@
+import { cleanupDaemonTestState } from './support/daemon-test-cleanup.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { skipWhenLoopbackUnavailable } from '../../src/__tests__/test-utils/loopback.ts';
-import { stopProcessForTakeover } from '../../src/daemon/daemon-process.ts';
+import { skipWhenLoopbackUnavailable } from '@agent-device/test-kit';
+import { stopDaemonProcess } from '@agent-device/daemon-contracts/daemon-process';
 import { isProcessAlive } from '@agent-device/host-kit/process';
 import { assertNoDaemonLeaks } from './support/daemon-leak-oracle.ts';
 import { runCliJson } from './test-helpers.ts';
 
 // #1596: a CLI command that finds its recorded daemon unreachable replaces it
-// (`Replacing daemon (pid N, vX) in <state-dir>: unreachable`) and retries
+// (`Replaced unreachable daemon (pid N, vX) in <state-dir>.`) and retries
 // against a fresh one. Three field runs died with zero further agent actions
 // immediately after that replace plus a SESSION_NOT_FOUND (the fresh daemon
 // has no sessions yet, which is expected). This file locks down that a
@@ -51,7 +52,7 @@ test('daemon replace mid-command returns a structured, parseable error and exits
 
     assert.equal(result.status, 1, formatUnexpected('exit code', result));
     assert.ok(
-      result.stderr.includes('Replacing daemon') && result.stderr.includes('unreachable'),
+      result.stderr.includes('Replaced unreachable daemon'),
       formatUnexpected('takeover notice on stderr', result),
     );
     assert.ok(result.json, formatUnexpected('parseable JSON stdout', result));
@@ -73,27 +74,19 @@ test('daemon replace mid-command returns a structured, parseable error and exits
 
     info = readDaemonInfo(stateDir);
     daemonPids.push(info.pid);
-    await stopProcessForTakeover(info.pid, {
-      termTimeoutMs: 1_500,
-      killTimeoutMs: 1_500,
-      expectedStartTime: info.processStartTime,
-    });
+    const termination = await stopDaemonProcess(
+      { pid: info.pid, startTime: info.processStartTime ?? null },
+      { mode: 'graceful', termTimeoutMs: 1_500, killTimeoutMs: 1_500 },
+    );
+    assert.notEqual(termination.status, 'retained', JSON.stringify(termination));
     // #1781 B1: neither the SIGKILLed daemon nor its replacement may leave owned
     // processes or unclassified state-dir residue once both are gone. `info`
-    // stays set until this passes: `stopProcessForTakeover` is best-effort, so a
-    // failed stop must still reach the `finally` retry below rather than have
+    // stays set until this passes: an unconfirmed stop must still reach the
+    // `finally` retry below rather than have
     // the state dir removed out from under a daemon that is still running.
     await assertNoDaemonLeaks({ stateDir, daemonPids, phase: 'after-shutdown' });
-    info = null;
   } finally {
-    if (info) {
-      await stopProcessForTakeover(info.pid, {
-        termTimeoutMs: 1_500,
-        killTimeoutMs: 1_500,
-        expectedStartTime: info.processStartTime,
-      });
-    }
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    await cleanupDaemonTestState(stateDir, info);
   }
 });
 

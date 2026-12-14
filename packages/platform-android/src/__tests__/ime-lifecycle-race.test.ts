@@ -17,6 +17,7 @@ import {
 const HELPER_SERVICE = 'com.callstack.agentdevice.imehelper/.TestInputMethodService';
 const LATIN_IME = 'com.google.android.inputmethod.latin/.LatinIME';
 const PREVIOUS_IME_KEY = 'agent_device_ime_helper_previous_ime';
+const REBIND_DISPLACED_KEY = 'agent_device_ime_helper_rebind_displaced';
 const STATE_DIR = '/ime-race-state';
 const SERIAL = ANDROID_EMULATOR.id;
 
@@ -53,12 +54,17 @@ vi.mock('../ime-helper.ts', async (importOriginal) => {
       packageName: 'com.callstack.agentdevice.imehelper',
       versionCode: 1,
       serviceComponent: HELPER_SERVICE,
-      broadcastProtocol: 'android-ime-helper-v1' as const,
+      broadcastProtocol: 'android-ime-helper-v2' as const,
     },
   });
   return {
     ...actual,
-    ensureAndroidImeHelper: vi.fn(async () => undefined),
+    ensureAndroidImeHelper: vi.fn(async () => ({
+      packageName: artifact().manifest.packageName,
+      versionCode: artifact().manifest.versionCode,
+      installed: false,
+      reason: 'current' as const,
+    })),
     // Both the bundled resolver and the provider-aware selector answer with this fixture.
     resolveAndroidImeHelperArtifact: vi.fn(async () => artifact()),
     selectAndroidImeHelperArtifact: vi.fn(async () => artifact()),
@@ -82,6 +88,9 @@ test('planted race: startup recovery cannot retire an activation marker before t
     }
     if (args.join(' ') === `shell settings get secure ${PREVIOUS_IME_KEY}`) {
       return { exitCode: 0, stdout: `${previousIme ?? 'null'}\n`, stderr: '' };
+    }
+    if (args.join(' ') === `shell settings get secure ${REBIND_DISPLACED_KEY}`) {
+      return { exitCode: 0, stdout: 'null\n', stderr: '' };
     }
     if (args.slice(0, 5).join(' ') === `shell settings put secure ${PREVIOUS_IME_KEY}`) {
       previousIme = args[5];

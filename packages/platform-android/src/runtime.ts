@@ -1,9 +1,13 @@
 import type { EnsureReadyInput } from '@agent-device/contracts/device-readiness-runtime';
 import type { NetworkDumpInput } from '@agent-device/contracts/network-runtime';
-import type {
-  DeviceBinding,
-  RuntimeFacts,
-  RuntimeOperationFact,
+import {
+  type DeviceBinding,
+  type RuntimeFacts,
+  type RuntimeOperationFact,
+  PLATFORM_RUNTIME_REASONS,
+  localRuntimeOwner,
+  unavailableFact,
+  whenAdmitted,
 } from '@agent-device/contracts/platform-runtime';
 import type {
   PlatformRuntimeHost,
@@ -22,10 +26,12 @@ import {
 } from '@agent-device/contracts/gesture-admission';
 import { gestureRuntimeOperationFacts } from '@agent-device/contracts/gesture-runtime';
 import { scrollRuntimeOperationFacts } from '@agent-device/contracts/scroll-runtime';
-import { localRuntimeOwner, whenAdmitted } from '@agent-device/contracts/platform-runtime';
 import { audioProbeRuntimeOperationFacts } from '@agent-device/contracts/audio-probe-runtime';
 import { perfRuntimeOperationFacts } from '@agent-device/contracts/perf-runtime';
-import { screenshotRuntimeOperationFacts } from '@agent-device/contracts/screenshot-runtime';
+import {
+  screenshotRuntimeOperationFacts,
+  defaultCaptureOnly,
+} from '@agent-device/contracts/screenshot-runtime';
 import { selectorObservationRuntimeOperationFacts } from '@agent-device/contracts/selector-observation-runtime';
 import {
   bindLocalSnapshotInteractor,
@@ -35,19 +41,28 @@ import { typeTextRuntimeOperationFacts } from '@agent-device/contracts/type-text
 import { touchRuntimeOperationFacts } from '@agent-device/contracts/touch-runtime';
 import { viewportRuntimeOperationFacts } from '@agent-device/contracts/viewport-runtime';
 import { backRuntimeOperationFacts } from '@agent-device/contracts/back-runtime';
-import { homeRuntimeOperationFacts } from '@agent-device/contracts/home-runtime';
 import { alertRuntimeOperationFacts } from '@agent-device/contracts/alert-runtime';
 import { appEventRuntimeOperationFacts } from '@agent-device/contracts/app-event-runtime';
 import { settingsRuntimeOperationFacts } from '@agent-device/contracts/settings-runtime';
-import { appSwitcherRuntimeOperationFacts } from '@agent-device/contracts/app-switcher-runtime';
+import {
+  androidHardwareButtonFacts,
+  systemButtonRuntimeOperationFacts,
+} from '@agent-device/contracts/system-button-runtime';
 import { clipboardRuntimeOperationFacts } from '@agent-device/contracts/clipboard-runtime';
 import { bindLocalInteractorOperationSet } from '@agent-device/contracts/local-interactor-operation-set';
 import { keyboardRuntimeOperationFacts } from '@agent-device/contracts/keyboard-runtime';
 import { orientationRuntimeOperationFacts } from '@agent-device/contracts/orientation-runtime';
 import { tvRemoteRuntimeOperationFacts } from '@agent-device/contracts/tv-remote-runtime';
 import type { DeviceInfo } from '@agent-device/kernel/device';
+import type { AndroidSetting } from './settings.ts';
 import { createHostAudioProbeCaptureOperations } from '@agent-device/capture-kit';
+import { androidFoldableFacts, createAndroidFoldableOperations } from './foldable/runtime.ts';
+import { androidTelephonyFacts, createAndroidTelephonyOperations } from './telephony/runtime.ts';
 import { androidAudioProbeCaptureFact } from './audio-runtime.ts';
+import {
+  androidClipboardRuntimeFact,
+  clipboardShellUnavailable,
+} from './clipboard-shell-response.ts';
 import { createAndroidPerfOperations } from './perf/runtime.ts';
 import { createAndroidAppLogRuntime } from './logs/runtime.ts';
 import { dumpAndroidNetworkTraffic } from './network/runtime.ts';
@@ -63,88 +78,116 @@ import {
 
 const owner = localRuntimeOwner('android');
 const available = Object.freeze({ available: true } as const);
-const elementTextKindUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-} as const);
+const elementTextKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+);
+const androidSettingUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'Run `agent-device settings --help` for the settings each target serves.',
+);
 /**
  * Parity with the retired `focus` capability bucket (`{ emulator, device, unknown }`): every
  * Android kind drives touch through adb except the synthetic `simulator` row, which has no device.
  */
-const focusKindUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'focus is supported on Android emulators and physical devices.',
-} as const);
-const hoverUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-} as const);
-const headlessUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'Headless boot is supported only for Android emulators.',
-} as const);
-const appStateUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'Android appstate is supported only for Android emulators and devices.',
-} as const);
-const prepareUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: 'Apple runner preparation is supported only for Apple targets.',
-} as const);
-const openTargetUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'open is supported only for Android emulators and devices.',
-} as const);
-const closeTargetUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'close is supported only for Android emulators and devices.',
-} as const);
-const runtimeHintsUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'Runtime hints are supported only for Android emulators and devices.',
-} as const);
-const portReverseUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Port reverse is supported only by an owning provider runtime.',
-} as const);
-const shutdownKindUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'shutdown is supported only for Apple simulators and Android emulators.',
-} as const);
-const screenshotKindUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'screenshot is supported only for Android emulators and devices.',
-} as const);
-const snapshotKindUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'snapshot is supported only for Android emulators and devices.',
-} as const);
-const snapshotCustomActionsUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: 'Re-run without --actions, or target an iOS simulator.',
-} as const);
-const viewportUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: 'viewport resizes web targets only (--platform web).',
-} as const);
-const audioQueryUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: 'the stateless audio page probe is a web-session operation; Android targets use the host capture.',
-} as const);
+const focusKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'focus is supported on Android emulators and physical devices.',
+);
+/** adb drives keyboard actions on the same two kinds it drives everything else. */
+const keyboardKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'keyboard actions are supported on Android emulators and physical devices.',
+);
+const hoverUnavailable = unavailableFact(PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason);
+/**
+ * `home`, `app-switcher`, and the three `hardware-button` keys are the system buttons
+ * `input keyevent` can press. Any other (the iPhone Action Button today) is hardware with no
+ * Android key event behind it, so there is no adb path to admit even on the kinds every other
+ * Android cell admits.
+ */
+const systemButtonUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'Android has no key event for this system button.',
+);
+/** The emulator console's accelerometer override is the only shake control adb reaches. */
+const shakeKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'shake overrides the accelerometer through the Android emulator console; a physical device has no console, so shake it by hand.',
+);
+/** Shake is a handheld gesture, and the accelerometer override is unverified on a TV image. */
+const shakeTvUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'shake is supported on Android phone and tablet emulators only.',
+);
+function androidShakeFact(device: DeviceInfo): RuntimeOperationFact {
+  if (device.kind !== 'emulator') return shakeKindUnavailable;
+  return device.target === 'tv' ? shakeTvUnavailable : available;
+}
+const lockScreenKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'lock-screen is supported on Android emulators and physical devices.',
+);
+/** An Android TV image shows no keyguard, so there is no lock state to verify. */
+const lockScreenTvUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'lock-screen is supported on Android phones and tablets only.',
+);
+function androidLockScreenFact(device: DeviceInfo): RuntimeOperationFact {
+  if (device.kind === 'simulator') return lockScreenKindUnavailable;
+  return device.target === 'tv' ? lockScreenTvUnavailable : available;
+}
+const headlessUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'Headless boot is supported only for Android emulators.',
+);
+const appStateUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'Android appstate is supported only for Android emulators and devices.',
+);
+const prepareUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'Apple runner preparation is supported only for Apple targets.',
+);
+const openTargetUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'open is supported only for Android emulators and devices.',
+);
+const closeTargetUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'close is supported only for Android emulators and devices.',
+);
+const runtimeHintsUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'Runtime hints are supported only for Android emulators and devices.',
+);
+const portReverseUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Port reverse is supported only by an owning provider runtime.',
+);
+const shutdownKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'shutdown is supported only for Apple simulators and Android emulators.',
+);
+const screenshotKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'screenshot is supported only for Android emulators and devices.',
+);
+const snapshotKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'snapshot is supported only for Android emulators and devices.',
+);
+const snapshotCustomActionsUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'Re-run without --actions, or target an iOS simulator.',
+);
+const viewportUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'viewport resizes web targets only (--platform web).',
+);
+const audioQueryUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  'the stateless audio page probe is a web-session operation; Android targets use the host capture.',
+);
 
 function androidLifecycleFacts(device: DeviceInfo) {
   const openTarget = androidOpenTargetFact(device);
@@ -179,21 +222,18 @@ function androidRuntimeHintsFact(device: DeviceInfo) {
     : runtimeHintsUnavailable;
 }
 
-const gestureKindUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'Gestures are supported on Android emulators and physical devices.',
-} as const);
-const androidTvMultiTouchUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: ANDROID_TV_MULTI_TOUCH_UNSUPPORTED_HINT,
-} as const);
-const androidTvDragUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-platform-leaf',
-  hint: TARGET_AUTHORED_DRAG_UNSUPPORTED_HINT,
-} as const);
+const gestureKindUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'Gestures are supported on Android emulators and physical devices.',
+);
+const androidTvMultiTouchUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  ANDROID_TV_MULTI_TOUCH_UNSUPPORTED_HINT,
+);
+const androidTvDragUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+  TARGET_AUTHORED_DRAG_UNSUPPORTED_HINT,
+);
 
 /**
  * A TV target has no touch input at all, which is the one Android gate the retired admission
@@ -214,25 +254,6 @@ function androidTouchFact(device: DeviceInfo) {
   return device.kind === 'simulator' ? focusKindUnavailable : available;
 }
 
-const clipboardShellUnavailable = Object.freeze({
-  available: false,
-  reason: 'owner-capability-missing',
-  hint: 'This Android build ships no shell implementation for the clipboard service, so adb cannot read or write the clipboard on it.',
-} as const);
-
-/**
- * The probe could not reach the device, so this owner does not know whether the build supports a
- * shell clipboard. Refusing is the conservative answer and the only honest one: reporting
- * available would hand the caller a capability execution may immediately reject, which is the
- * exact failure fact-based admission exists to prevent. Deliberately not cached — the next
- * inspection asks again.
- */
-const clipboardShellUnknown = Object.freeze({
-  available: false,
-  reason: 'owner-capability-missing',
-  hint: 'Could not determine whether this Android build supports a shell clipboard: the adb probe did not complete. Retry once the device is reachable.',
-} as const);
-
 /**
  * `probe-failed` covers both ways this owner can end up without an answer: the probe ran and could
  * not reach the device, or the host exposes no probe at all. Neither is evidence of support, and
@@ -247,11 +268,10 @@ async function probeClipboardShellSupport(
   return await probe.call(host.androidTools, device);
 }
 
-const tvRemoteUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-device-kind',
-  hint: 'tv-remote is supported only on Android TV targets.',
-} as const);
+const tvRemoteUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedDeviceKind.reason,
+  'tv-remote is supported only on Android TV targets.',
+);
 /**
  * Parity with the retired `androidPlugin` closure: the TV-target gate, whose hint fired
  * regardless of device kind (the closure never distinguished the synthetic `simulator` row from
@@ -281,8 +301,7 @@ export function createAndroidPlatformRuntime(host: PlatformRuntimeHost): Platfor
     // the device is up, but a failed probe says nothing about the build and must not become a
     // verdict this owner repeats for the rest of its life.
     if (support !== 'probe-failed') clipboardShell.set(device.id, support);
-    if (support === 'supported') return available;
-    return support === 'unsupported' ? clipboardShellUnavailable : clipboardShellUnknown;
+    return androidClipboardRuntimeFact(support);
   };
   const inspectFacts = async (device: Parameters<typeof appLogs.inspectFacts>[0]) => {
     const logs = await appLogs.inspectFacts(device);
@@ -298,6 +317,9 @@ export function createAndroidPlatformRuntime(host: PlatformRuntimeHost): Platfor
         screenRecordingStart: available,
         screenRecordingReattach: available,
         screenRecordingCleanup: available,
+        accessibilityAudit: unavailableFact(
+          PLATFORM_RUNTIME_REASONS.unsupportedPlatformLeaf.reason,
+        ),
         ...snapshotRuntimeOperationFacts({
           capture: device.kind === 'simulator' ? snapshotKindUnavailable : available,
           customActions: snapshotCustomActionsUnavailable,
@@ -306,19 +328,22 @@ export function createAndroidPlatformRuntime(host: PlatformRuntimeHost): Platfor
         ...screenshotRuntimeOperationFacts({
           capture: device.kind === 'simulator' ? screenshotKindUnavailable : available,
         }),
-        // No native text reading: every text wait on this owner polls the canonical tree.
+        // No native text reading: every text wait on this owner polls the canonical tree. No live
+        // selector read either: the off-screen guard refuses on the capture's verdict unchanged.
         ...selectorObservationRuntimeOperationFacts({
           findText: snapshotKindUnavailable,
-          findSelector: snapshotKindUnavailable,
+          querySelector: snapshotKindUnavailable,
         }),
         ...viewportRuntimeOperationFacts({ setViewport: viewportUnavailable }),
         ...focusRuntimeOperationFacts({ focus: androidTouchFact(device) }),
         ...gestureRuntimeOperationFacts({
+          unsupported: gestureKindUnavailable,
           plan: androidGestureFact(device),
           directionalFling: androidGestureFact(device),
           multiTouch: androidTouchTargetFact(device, androidTvMultiTouchUnavailable),
           targetAuthoredDrag: androidTouchTargetFact(device, androidTvDragUnavailable),
           viewport: androidGestureFact(device),
+          displayDensity: androidGestureFact(device),
         }),
         // `scroll` had no admission beyond its capability bucket, so its cell is that bucket
         // verbatim: every Android kind but the synthetic `simulator` row.
@@ -340,16 +365,46 @@ export function createAndroidPlatformRuntime(host: PlatformRuntimeHost): Platfor
           readTextAtPoint: device.kind === 'simulator' ? elementTextKindUnavailable : available,
         }),
         ...backRuntimeOperationFacts({ back: androidTouchFact(device) }),
-        ...homeRuntimeOperationFacts({ home: androidTouchFact(device) }),
-        // `app-switcher` shares `home`'s cell: one `input keyevent`, admitted wherever the
-        // retired `ANDROID_ALL` bucket admitted it.
-        ...appSwitcherRuntimeOperationFacts({ appSwitcher: androidTouchFact(device) }),
+        // `home` and `app-switcher` are one `input keyevent` each, admitted wherever the retired
+        // `ANDROID_ALL` bucket admitted them. The hardware-button keys use the same keyevent path
+        // but the shared Android rule gates the target: a TV device refuses and points at
+        // `tv-remote`.
+        ...systemButtonRuntimeOperationFacts({
+          unsupported: systemButtonUnavailable,
+          home: androidTouchFact(device),
+          appSwitcher: androidTouchFact(device),
+          shake: androidShakeFact(device),
+          lockScreen: androidLockScreenFact(device),
+          unlockScreen: androidLockScreenFact(device),
+          lockScreenStatus: androidLockScreenFact(device),
+          ...androidHardwareButtonFacts(device),
+        }),
+        ...androidFoldableFacts(device),
+        ...androidTelephonyFacts(device),
         // The deep link opens through `am start`, admitted wherever the retired `ANDROID_ALL`
         // bucket admitted it.
         ...appEventRuntimeOperationFacts({ triggerAppEvent: androidTouchFact(device) }),
-        // Settings run over adb (`appops`, `settings put`, `pm clear`, …) on every real kind, so
-        // the cell is the retired `ANDROID_ALL` bucket verbatim.
-        ...settingsRuntimeOperationFacts({ setSetting: androidTouchFact(device) }),
+        ...settingsRuntimeOperationFacts({
+          target: androidTouchFact(device),
+          unsupported: androidSettingUnavailable,
+          write: {
+            wifi: available,
+            bluetooth: available,
+            airplane: available,
+            'mobile-data': available,
+            'keep-awake': available,
+            location: available,
+            animations: available,
+            appearance: available,
+            'text-size': available,
+            timezone: available,
+            locale: available,
+            fingerprint: available,
+            'clear-app-state': available,
+            permission: available,
+          } satisfies Record<AndroidSetting, RuntimeOperationFact>,
+          read: { 'text-size': available },
+        }),
         // R59: Android reads alerts out of the same accessibility dump every interaction cell
         // depends on and presses their buttons with the same `input tap`, so all four legs take
         // that cell — the retired `ANDROID_ALL` bucket verbatim.
@@ -359,18 +414,26 @@ export function createAndroidPlatformRuntime(host: PlatformRuntimeHost): Platfor
           accept: androidTouchFact(device),
           dismiss: androidTouchFact(device),
         }),
-        ...orientationRuntimeOperationFacts({ orientation: androidTouchFact(device) }),
+        ...orientationRuntimeOperationFacts({
+          orientation: androidTouchFact(device),
+          unlock: androidTouchFact(device),
+        }),
         ...tvRemoteRuntimeOperationFacts({ tvRemote: androidTvRemoteFact(device) }),
         // The only owner with a live IME status read; dismiss/enter share every other
         // interaction cell's kind gate (parity with the retired `keyboard` bucket).
         ...keyboardRuntimeOperationFacts({
+          unsupported: keyboardKindUnavailable,
           status: androidTouchFact(device),
           dismiss: androidTouchFact(device),
           enter: androidTouchFact(device),
         }),
         // Read and write share one cell: `cmd clipboard` either has a shell implementation on this
         // build or it has none, and no Android build ships one half of it.
-        ...clipboardRuntimeOperationFacts({ read: clipboardCell, write: clipboardCell }),
+        ...clipboardRuntimeOperationFacts({
+          unsupported: clipboardCell.available ? clipboardShellUnavailable : clipboardCell,
+          read: clipboardCell,
+          write: clipboardCell,
+        }),
         ...audioProbeRuntimeOperationFacts({
           capture: androidAudioProbeCaptureFact(device),
           query: audioQueryUnavailable,
@@ -449,6 +512,14 @@ export function createAndroidPlatformRuntime(host: PlatformRuntimeHost): Platfor
             }),
           ),
           ...androidInteractionOperations(host, request, facts),
+          ...createAndroidFoldableOperations({
+            device: request.device,
+            signal: request.scope.signal,
+          }),
+          ...createAndroidTelephonyOperations({
+            device: request.device,
+            signal: request.scope.signal,
+          }),
           ensureReady: async (input: EnsureReadyInput) =>
             await ensureAndroidReady(
               host,
@@ -527,6 +598,7 @@ function androidInteractionOperations(
     ...bindLocalInteractorOperationSet({
       ...resolver,
       facts: facts.operations,
+      captureCapabilities: defaultCaptureOnly('an Android device captures through adb'),
       pause: async (milliseconds) => await host.clock.sleep(milliseconds, request.scope.signal),
     }),
   };

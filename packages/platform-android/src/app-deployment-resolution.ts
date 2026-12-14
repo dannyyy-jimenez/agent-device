@@ -4,7 +4,7 @@ import {
   createAppResolutionCache,
   type AppResolutionCacheScope,
 } from '@agent-device/provision-kit/app-resolution-cache';
-import { runAndroidAdb } from './adb.ts';
+import { runAndroidShell } from './adb.ts';
 import { classifyAndroidAppTarget } from './open-target.ts';
 
 const ALIASES: Record<string, { type: 'intent' | 'package'; value: string }> = {
@@ -34,36 +34,56 @@ export async function withAndroidAppResolutionCacheInvalidated<Result>(
   );
 }
 
+type AndroidAppResolutionOptions = Readonly<{
+  /**
+   * Answer with a package installed on the device now, or with the intent an alias names, which a
+   * caller that needs a package must refuse. A package-shaped target is checked against the
+   * installed packages instead of passing through, and no earlier resolution is reused, so an app
+   * uninstalled since is refused.
+   */
+  installedOnly?: boolean;
+  /** The user whose installed packages an `installedOnly` lookup reads; the device default without it. */
+  userId?: number;
+}>;
+
 /** Resolves aliases and fuzzy display names to an Android intent or installed package. */
 export async function resolveAndroidApp(
   device: DeviceInfo,
   app: string,
+  options: AndroidAppResolutionOptions = {},
 ): Promise<AndroidAppResolution> {
   const trimmed = app.trim();
-  if (classifyAndroidAppTarget(trimmed) === 'package') return { type: 'package', value: trimmed };
+  const packageShaped = classifyAndroidAppTarget(trimmed) === 'package';
+  if (packageShaped && !options.installedOnly) return { type: 'package', value: trimmed };
 
   const alias = ALIASES[trimmed.toLowerCase()];
   if (alias) return alias;
 
   const cacheScope = androidAppResolutionScope(device);
-  const cached = androidAppResolutionCache.get(cacheScope, trimmed);
+  const lookup = androidAppResolutionCache.lookup(cacheScope, trimmed);
+  const cached = options.installedOnly ? undefined : lookup.get();
   if (cached) return cached;
 
-  const result = await runAndroidAdb(device, ['shell', 'pm', 'list', 'packages']);
+  const userArgs = options.userId === undefined ? [] : ['--user', String(options.userId)];
+  const result = await runAndroidShell(device, ['pm', 'list', 'packages', ...userArgs]);
   const packages = result.stdout
     .split('\n')
     .map((line: string) => line.replace('package:', '').trim())
     .filter(Boolean);
+  // The cache is device-wide, so only a device-default listing may answer a later lookup.
+  const remember = (resolution: AndroidAppResolution): AndroidAppResolution =>
+    options.userId === undefined ? lookup.set(resolution) : resolution;
+  if (packageShaped) {
+    if (!packages.includes(trimmed)) throw androidAppNotInstalledError(app);
+    return remember({ type: 'package', value: trimmed });
+  }
 
   const matches = packages.filter((pkg: string) =>
     pkg.toLowerCase().includes(trimmed.toLowerCase()),
   );
   const match = matches[0];
   if (match !== undefined && matches.length === 1) {
-    return androidAppResolutionCache.set(cacheScope, trimmed, {
-      type: 'package',
-      value: match,
-    });
+    return remember({ type: 'package', value: match });
   }
 
   if (matches.length > 1) {
@@ -73,7 +93,11 @@ export async function resolveAndroidApp(
     });
   }
 
-  throw new AppError('APP_NOT_INSTALLED', `No package found matching "${app}"`, {
+  throw androidAppNotInstalledError(app);
+}
+
+function androidAppNotInstalledError(app: string): AppError {
+  return new AppError('APP_NOT_INSTALLED', `No package found matching "${app}"`, {
     hint: androidAppsDiscoveryHint,
   });
 }

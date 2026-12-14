@@ -5,7 +5,7 @@ import {
   closeLoopbackServer,
   listenOnLoopback,
   skipWhenLoopbackUnavailable,
-} from '../../src/__tests__/test-utils/loopback.ts';
+} from '@agent-device/test-kit';
 
 type FixtureCommand = {
   command: 'status' | 'tap' | 'type';

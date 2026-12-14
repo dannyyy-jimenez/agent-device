@@ -1,83 +1,71 @@
-# Pull Requests
+# Open or update a PR
 
-## Publication scope
+After validation, a request to open or ship a PR authorizes branch creation, commits, push, and PR creation. Merging and releasing need separate authorization.
 
-A request to open or ship a PR includes branch creation, commits, push, and PR creation after
-validation; merging and releasing require separate authorization. Apply authorization already given.
-If repository or skill guidance still blocks an authorized step, cite the exact instruction and the
-blocked action.
+## Validate
 
-## Readiness and validation
+If the task is not delegated, run `pnpm check:affected --run --head <commit>`. Only a passed receipt with `exactCommit: true` validates that commit.
+A serialized gate stage can validate the pushed head instead.
+An authorized incomplete draft can record a blocker. A blocker is not a pass.
+Push once per review round. Each push restarts CI. Drafts skip device lanes.
 
-Use `docs/agents/testing.md` to select checks and establish regression evidence. Before pushing,
-run `pnpm check:affected --run` successfully on the commit being pushed. A serialized gate stage may
-run it on the pushed head instead, but its result must be in the PR body before publication is
-reported. If a gate fails, diagnose it and rerun after the cause is resolved; report unresolved
-failures without claiming validation passed.
+For device-facing changes, follow [device verification](device-verification.md).
+Report missing devices or commands.
 
-- **Published**: branch pushed, PR opened, and validation recorded at a named commit.
-- **Merge-ready**: required checks pass on the actual head, with live evidence for device-facing
-  changes. Docs-only and pure-tooling changes do not need device runs. Reporting publication does
-  not require waiting for CI.
+- Published: the branch is pushed, the PR is open, and validation status is recorded at a named commit.
+- Merge-ready: required checks pass at the head, with live evidence for device-facing changes.
 
-A local unit run does not establish provider integration or coverage. When those checks are
-selected, verify the **Integration Tests** and **Coverage** jobs on the PR head. Run
-`pnpm check:fallow --base origin/main` when code-quality or dead-code risk warrants it.
+Do not wait for CI merely to report publication.
+Do not report skipped integration or coverage as passed.
 
-For device-facing changes, fixtures do not replace a live run of the changed path. If blocked,
-record the command and device needed and the remaining risk. Close manual sessions using
-`docs/agents/device-verification.md` and report incomplete cleanup.
+## New public package
 
-Gross diff budget: 1,000 lines by `git diff --stat origin/main...HEAD`. Rename-only move PRs titled
-`refactor(move)` are exempt when `git diff -M90% --stat origin/main...HEAD` proves no material
-content change.
+A new public package under `packages/` needs a safe transition on npm before its PR merges.
+First, the maintainer publishes an empty placeholder version, for example `0.0.0`, under a dist-tag other than `latest`.
+Then the maintainer configures the npm trusted publisher for the release workflow.
+Only after these steps does the PR remove `"private": true`.
 
-## Commits
+## Self-review
 
-Use conventional commit prefixes; no `[codex]` tags. Implementation commits come first. Enforcement
-edits — pins, baselines, ownership tables, exports maps, `.fallowrc`, gate manifests — go in one
-final commit titled `chore(gates): <what and why>`.
+Give an independent reviewer the worktree, the merge-base SHA, the head SHA, and the task requirements.
+In the first review, do not supply an implementation summary.
+Review that SHA range with AGENTS.md and [review guidance](review.md).
 
-## Rebasing onto a moving `main`
+In later rounds, supply the SHA reviewed before, its findings, and their dispositions.
+Review the changes since that SHA and the interactions that they affect.
+After a rebase, compare the branch ranges with `git range-diff <old-base>..<old-head> <new-base>..<new-head>`.
+Fix accepted findings with the smallest change. Prefer configuration or deletion to new code.
+Rerun affected checks.
+For rejected findings, record a reason.
+If no independent reviewer is available, read the full diff again cold. Report that limitation.
+At the [review](review.md) growth thresholds, this fallback is not enough.
 
-Rebase for conflicts or when upstream changes affect a dependency or gate relevant to the PR.
-Inspect what changed with:
+## Scope and commits
 
-```sh
-pnpm check:affected --base <your-merge-base> --head origin/main
-```
+Keep gross diffs below 1,000 lines, or 2,500 for one coherent change in self-contained commits.
+Stack only layers that can merge independently.
+Rename-only `refactor(move)` PRs are exempt when `git diff -M90% --stat origin/main...HEAD` proves no material content change.
+Use conventional commit prefixes, without agent tags.
+Never push tags.
+Put enforcement edits in a final `chore(gates): <what and why>` commit.
 
-Disjoint upstream changes alone do not require a rebase. After rebasing, follow the same validation
-lifecycle on the new head; retain earlier evidence with its original commit attribution.
+For conflicts or relevant upstream changes, rebase. Disjoint changes alone do not require rebase.
+After a rebase, validate the new head. Keep old evidence attributed to its original SHA.
 
 ## PR body
 
-Ready-for-review by default; draft when requested or intentionally incomplete. Keep the body under
-250 words using these sections:
+The `pr-body` gate enforces the sections and the 250-word limit.
+Update the body after each push. Open as draft only when requested or incomplete.
 
-- `## Summary`: changed behavior and why. Include 1-3 CLI/Node/MCP examples for public API changes
-  and `Closes #123` when applicable. Note the touched-file count and any expansion of scope.
-- `## Validation`: tested commit SHA, relevant results, CI status, and unresolved risks. Name exact
-  commands when needed to reproduce evidence or explain a limitation. Use remote-accessible evidence,
-  not local paths. For docs-only changes, explain why runtime validation does not apply.
+- `## Summary`: the invariant and behavior, the reason, the linked issue, and scope expansion.
+- `## Before / after`: for `feat` and `fix`, up to 3 calls at base and head, with the
+  output that differs. Or state `No observable change` with a reason.
+- `## Value`: for a refactor, 2–4 numbers measured at base and head.
+- `## Validation`: the tested SHA and receipt, command results, CI obligations, and unresolved risks.
+  Use evidence accessible remotely.
+  For docs-only changes, explain why runtime tests do not apply.
 
-## Reviewing
+## Release and signing changes
 
-- Read linked issue dependencies and relevant ADRs. Resolve prerequisite/base conflicts before
-  implementation details. An ADR conflict needs an explicit update or superseding decision.
-- For routing or command-surface changes, trace the production path through daemon and backend;
-  helper tests that bypass the router do not prove that path. Check CLI, Node.js, daemon, MCP,
-  help, and docs where the surface is affected.
-- A regression attributed to an earlier PR belongs at the seam that PR missed. For typed-error
-  changes, trace producers through normalization and transport and inspect sibling consumers;
-  message matching must not replace a lost reason code.
-- For recurring failures, check whether the fix belongs in the owning type, registry, or construction
-  path instead of another custom guard. Regression proof belongs in `docs/agents/testing.md`.
-- Check interaction responses for compact defaults, bounded JSON arrays, and artifact paths for
-  large evidence; preserve existing warnings and typed error details.
-- Use the CI Size workflow for size evidence; local comparisons are not required by default.
-  At roughly 700 net production lines (excluding tests, generated data, fixtures, and docs) or
-  more than 3 kB npm unpacked growth, obtain an independent review of whether a smaller owning
-  interface or deletion of superseded code would suffice. Consider gross churn for move-heavy
-  changes. These are investigation thresholds, not automatic rejection; explain justified growth
-  and why a smaller design was rejected.
+A job that holds a release secret runs only paths that `.github/CODEOWNERS` owns.
+The release owner merges their own owned-path PR with the admin bypass and records the reason.

@@ -4,8 +4,11 @@ export {
   ANDROID_FRESHNESS_RETRY_DELAYS_MS,
   ANDROID_FRESHNESS_WINDOW_MS,
   androidFreshnessReason,
+  buildSnapshotIdentifiedContent,
   buildSnapshotSignatures,
+  isLikelyStaleSnapshotDrop,
   isNavigationSensitiveAction,
+  provesFreshAndroidTraversal,
 } from './android.ts';
 export {
   captureFreshnessRecoveredAttempt,

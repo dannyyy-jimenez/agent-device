@@ -19,7 +19,7 @@ import {
   createAppleRunnerProviderFromTranscript,
   createAppleRunnerScreenRecordingTransportFromTranscript,
 } from './providers.ts';
-import { screenRecordingResourceStore } from '../../../src/daemon/screen-recording-resource-store.ts';
+import { screenRecordingResourceStore } from '@agent-device/capture-kit/screen-recording-resource-store';
 import { createProviderTranscript } from './transcript.ts';
 
 test('Provider-backed integration macOS recording uses focused exact runner authority', async () => {
@@ -58,7 +58,7 @@ test('Provider-backed integration macOS recording uses focused exact runner auth
   );
 });
 
-test('Provider-backed integration macOS recording rejects runner-stop failure and retains cleanup state', async () => {
+test('Provider-backed integration macOS recording keeps a runner-stop failure’s evidence for the next record stop', async () => {
   const recordingPath = createProviderScenarioTempPath(
     'agent-device-provider-scenario-macos-stop-failure',
     'mp4',
@@ -83,26 +83,24 @@ test('Provider-backed integration macOS recording rejects runner-stop failure an
       assertRecordingStarted(recordStart, { outPath: recordingPath, showTouches: false });
 
       const recordStop = await daemon.callCommand('record', ['stop']);
-      assertRpcError(recordStop, 'COMMAND_FAILED', /recordStop rejected/);
+      assertRpcError(recordStop, 500, 'COMMAND_FAILED', /recordStop rejected/);
       assert.equal(recordStop.json?.result, undefined);
 
-      const session = daemon.session();
-      assert.ok(session?.screenRecording, 'failed stop must retain the live session resource');
+      assert.equal(await daemon.hasSession(), true);
       const resource = screenRecordingResourceStore.read(
         screenRecordingResourceStore.resolvePath(daemon.sessionDir()),
       );
       assert.equal(resource.status, 'decoded');
       if (resource.status === 'decoded') {
         assert.equal(resource.envelope.lifecycle, 'open');
-        assert.equal(resource.envelope.metadata?.phase, 'cleanup-pending');
-        assert.equal(resource.envelope.metadata?.cleanupStatus, 'cleanup-pending');
+        assert.equal(resource.envelope.metadata?.phase, 'completing');
       }
       runnerTranscript.assertComplete();
     },
   );
 });
 
-test('Provider-backed integration macOS recording rejects an invalid MP4 before artifact publication', async () => {
+test('Provider-backed integration macOS recording keeps an unplayable recording for its retry instead of publishing it', async () => {
   const recordingPath = createProviderScenarioTempPath(
     'agent-device-provider-scenario-macos-invalid-video',
     'mp4',
@@ -128,23 +126,22 @@ test('Provider-backed integration macOS recording rejects an invalid MP4 before 
       assertRecordingStarted(recordStart, { outPath: recordingPath, showTouches: false });
 
       const recordStop = await daemon.callCommand('record', ['stop']);
-      assertRpcError(recordStop, 'COMMAND_FAILED', /was not finalized into a playable video/);
+      assertRpcError(recordStop, 500, 'COMMAND_FAILED', /was not finalized into a playable video/);
       assert.equal(recordStop.json?.result, undefined);
-      assert.equal(daemon.session()?.screenRecording, undefined);
+      assert.equal(await daemon.hasSession(), true);
 
       const resource = screenRecordingResourceStore.read(
         screenRecordingResourceStore.resolvePath(daemon.sessionDir()),
       );
       assert.equal(resource.status, 'decoded');
       if (resource.status === 'decoded') {
-        assert.equal(resource.envelope.lifecycle, 'completed');
-        assert.equal(resource.envelope.metadata?.phase, 'completed');
-        assert.equal(resource.envelope.metadata?.cleanupStatus, 'cleaned');
+        assert.equal(resource.envelope.lifecycle, 'open');
+        assert.equal(resource.envelope.metadata?.phase, 'completing');
       }
       runnerTranscript.assertComplete();
     },
   );
-});
+}, 15_000);
 
 function createMacOsRecordingScenario(
   recordingPath: string,

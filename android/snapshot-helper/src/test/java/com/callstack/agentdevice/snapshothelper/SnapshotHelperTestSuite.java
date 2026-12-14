@@ -5,7 +5,18 @@ public final class SnapshotHelperTestSuite {
 
   public static void main(String[] args) throws Exception {
     PointerEventScheduleTest.run();
+    PressSequenceTest.run();
+    FillTextEntryTimeTest.run();
     AccessibilityCaptureStabilizerTest.run();
+    AccessibilityReadBatchTest.run();
+    AccessibilityTreeXmlTest.run();
     BoundedUiAutomationConnectionTest.run();
+    SessionPeerPolicyTest.run();
+    SessionHandshakeTest.run();
+    SessionResponseWriterTest.run();
+    SessionFrameWriterTest.run();
+    GestureViewportReaderTest.run();
+    DisplayExtentTest.run();
+    ScreenshotDisplayTest.run();
   }
 }

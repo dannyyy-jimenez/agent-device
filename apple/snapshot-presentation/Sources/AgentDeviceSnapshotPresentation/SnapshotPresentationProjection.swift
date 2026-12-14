@@ -1,11 +1,17 @@
 import Foundation
 
 extension SnapshotPresentation {
+  // Kept in step with `REGULAR_ELIGIBLE_TYPES` in ios-snapshot-engine/projection.ts by
+  // eligibility-parity.test.ts. Excludes `scrollarea` (ADR 0026): the iOS runner never emits it.
   static let eligibleInteractiveTypes: Set<String> = [
     "Button",
     "Cell",
     "CheckBox",
     "CollectionView",
+    // The keyboard plane. The shared chrome classifier (`snapshot-chrome`) anchors keyboard
+    // detection on this container; dropping it re-parents every `Key` onto the app root, where no
+    // structural rule can tell a key from app content (#3469).
+    "Keyboard",
     "Link",
     "MenuItem",
     "Picker",
@@ -27,7 +33,8 @@ extension SnapshotPresentation {
     _ projectionNodes: [SnapshotPresentationNode],
     acquisition: SnapshotAcquisition,
     options: PresentationOptions,
-    projection: CaptureHint.Projection
+    projection: CaptureHint.Projection,
+    qualityNotes: [SnapshotQualityNote] = []
   ) -> SnapshotPresentationResult {
     let scopedRawNodes = applyScope(to: projectionNodes, options: options, projection: projection)
     let nodes = presentedNodes(
@@ -43,7 +50,8 @@ extension SnapshotPresentation {
       truncated: acquisition.truncated,
       effectiveDepth: acquisition.effectiveDepth,
       customActions: acquisition.customActions,
-      qualityNodes: qualityNodes
+      qualityNodes: qualityNodes,
+      qualityNotes: qualityNotes
     )
   }
 
@@ -132,22 +140,10 @@ extension SnapshotPresentation {
     return nodes.enumerated().map { offset, node in
       let raw = node.raw
       return SnapshotPresentationNode(
-        raw: RawAXNode(
+        raw: raw.reindexed(
           index: offset,
-          type: raw.type,
-          label: raw.label,
-          identifier: raw.identifier,
-          value: raw.value,
-          rect: raw.rect,
-          enabled: raw.enabled,
-          focused: raw.focused,
-          selected: raw.selected,
-          hittable: raw.hittable,
           depth: max(0, raw.depth - depthOffset),
-          parentIndex: raw.parentIndex.flatMap { indexMap[$0] },
-          hiddenContentAbove: raw.hiddenContentAbove,
-          hiddenContentBelow: raw.hiddenContentBelow,
-          actions: raw.actions
+          parentIndex: raw.parentIndex.flatMap { indexMap[$0] }
         ),
         effectiveRect: node.effectiveRect
       )

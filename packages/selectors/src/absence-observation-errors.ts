@@ -1,6 +1,8 @@
 import { asAppError, AppError } from '@agent-device/kernel/errors';
 import { INTERACTION_ERROR_REASONS } from './interaction-error.ts';
 import {
+  UNPROVABLE_ABSENCE_CAUSES,
+  type UnprovableAbsenceKind,
   absenceCaptureOptionMessage,
   type AbsenceCaptureOption,
   type AbsenceObservation,
@@ -25,7 +27,7 @@ export function absenceObservationError(
   const firstMatch = 'firstMatch' in observation ? observation.firstMatch : undefined;
   const details = {
     command,
-    reason: INTERACTION_ERROR_REASONS.predicateFailed,
+    reason: INTERACTION_ERROR_REASONS.predicateFailed.reason,
     predicate: 'absent',
     selector,
     matches: observation.matches,
@@ -47,9 +49,7 @@ export function absenceObservationError(
   }
   return new AppError(
     'COMMAND_FAILED',
-    `${command} absent could not prove absence for selector ${selector}: ${
-      observation.kind === 'sparse' ? 'capture was sparse' : 'capture was truncated'
-    }`,
+    `${command} absent could not prove absence for selector ${selector}: ${UNPROVABLE_ABSENCE_CAUSES[observation.kind as UnprovableAbsenceKind]}`,
     {
       ...details,
       hint: 'Retry after the accessibility capture is complete.',
@@ -74,7 +74,7 @@ export function absenceUnreadableError(
     `${command} absent could not prove absence for selector ${selector}: capture was unreadable`,
     {
       command,
-      reason: INTERACTION_ERROR_REASONS.predicateFailed,
+      reason: INTERACTION_ERROR_REASONS.predicateFailed.reason,
       predicate: 'absent',
       selector,
       matches: 0,

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import type { AndroidAdbExecutor } from '../adb-executor.ts';
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, normalizeError } from '@agent-device/kernel/errors';
 import { promises as fs } from 'node:fs';
 import {
   dismissAndroidKeyboard,
@@ -42,8 +42,144 @@ test('getAndroidKeyboardStatusWithAdb exposes active input method package', asyn
       focusedPackage: undefined,
       focusedResourceId: undefined,
       inputOwner: 'unknown',
+      // Visible with no `imeOptions` to read: the keyboard is up, so this read cannot say what its
+      // return key does, which is `unknown` rather than a guessed action.
+      returnKey: 'unknown',
     });
   });
+});
+
+// Each `EditorInfo.IME_ACTION_*` the current editor declares, and the kind `keyboard status`
+// reports for it. An unspecified action is the IME's own choice, so it stays `unknown`.
+test('getAndroidKeyboardState reports the current editor action as the return key', async () => {
+  const cases: readonly [imeOptions: string, returnKey: string][] = [
+    ['0x00000002', 'go'],
+    ['0x00000003', 'search'],
+    ['0x00000004', 'send'],
+    ['0x00000005', 'next'],
+    ['0x00000006', 'done'],
+    ['0x00000007', 'previous'],
+    ['0x00000001', 'none'],
+    ['0x00000000', 'unknown'],
+  ];
+  for (const [imeOptions, returnKey] of cases) {
+    await withFakeAdb(
+      (args) =>
+        args.join(' ') === 'shell dumpsys input_method'
+          ? [
+              'mInputShown=true mIsInputViewShown=true',
+              `inputType=0x1 imeOptions=${imeOptions} privateImeOptions=null`,
+            ].join('\n')
+          : { stderr: `unexpected args: ${args.join(' ')}`, exitCode: 1 },
+      async ({ device }) => {
+        const state = await getAndroidKeyboardState(device);
+        assert.equal(state.returnKey, returnKey, imeOptions);
+        assert.equal(state.returnKeyLabel, undefined, imeOptions);
+      },
+    );
+  }
+});
+
+// Action bits beyond `IME_MASK_ACTION` are flags, not action. The only one `keyboard status` reads
+// is `IME_FLAG_NO_ENTER_ACTION`, which asks the IME to keep the action off the enter key — so the
+// key the user presses is enter, whatever action the editor declared.
+test('getAndroidKeyboardState reports enter when the editor withholds the action from the key', async () => {
+  await withFakeAdb(
+    (args) =>
+      args.join(' ') === 'shell dumpsys input_method'
+        ? [
+            'mInputShown=true mIsInputViewShown=true',
+            'inputType=0x1 imeOptions=0x60000006',
+            'actionLabel=Send Message privateKey=null',
+          ].join('\n')
+        : { stderr: `unexpected args: ${args.join(' ')}`, exitCode: 1 },
+    async ({ device }) => {
+      const state = await getAndroidKeyboardState(device);
+      assert.equal(state.returnKey, 'enter');
+      // The withheld action's own label is not what the key shows, so it is not reported either.
+      assert.equal(state.returnKeyLabel, undefined);
+    },
+  );
+});
+
+// An app's `actionLabel` is the wording its key shows. The kind stays the declared action's: the
+// label is evidence about the key's wording, not a second claim about what it does.
+test('getAndroidKeyboardState reports a custom action label beside its action kind', async () => {
+  await withFakeAdb(
+    (args) =>
+      args.join(' ') === 'shell dumpsys input_method'
+        ? [
+            'mInputShown=true mIsInputViewShown=true',
+            'inputType=0x1 imeOptions=0x00000004',
+            'actionLabel=Send Message privateKey=null',
+          ].join('\n')
+        : { stderr: `unexpected args: ${args.join(' ')}`, exitCode: 1 },
+    async ({ device }) => {
+      const state = await getAndroidKeyboardState(device);
+      assert.equal(state.returnKey, 'send');
+      assert.equal(state.returnKeyLabel, 'Send Message');
+    },
+  );
+});
+
+// An app's `actionLabel` can hold a comma. Only a comma that opens another `key=value` field ends
+// the label, so a label that spells out two actions keeps both words.
+test('getAndroidKeyboardState keeps commas inside a custom action label', async () => {
+  await withFakeAdb(
+    (args) =>
+      args.join(' ') === 'shell dumpsys input_method'
+        ? [
+            'mInputShown=true mIsInputViewShown=true',
+            'inputType=0x1 imeOptions=0x00000005',
+            'actionLabel=Next, then Send privateKey=null',
+          ].join('\n')
+        : { stderr: `unexpected args: ${args.join(' ')}`, exitCode: 1 },
+    async ({ device }) => {
+      const state = await getAndroidKeyboardState(device);
+      assert.equal(state.returnKey, 'next');
+      assert.equal(state.returnKeyLabel, 'Next, then Send');
+    },
+  );
+});
+
+// The other dump shape, where `EditorInfo.toString()` wraps the editor in braces, so the label ends
+// at `}` rather than at another named field. A comma inside the label survives there too.
+test('getAndroidKeyboardState keeps a comma in an action label a brace-delimited dump carries', async () => {
+  await withFakeAdb(
+    (args) =>
+      args.join(' ') === 'shell dumpsys input_method'
+        ? [
+            'mInputShown=true mIsInputViewShown=true',
+            'inputType=0x1 imeOptions=0x00000004',
+            'editorInfo=EditorInfo{imeOptions=0x4, actionLabel=Save, now}',
+          ].join('\n')
+        : { stderr: `unexpected args: ${args.join(' ')}`, exitCode: 1 },
+    async ({ device }) => {
+      const state = await getAndroidKeyboardState(device);
+      assert.equal(state.returnKey, 'send');
+      assert.equal(state.returnKeyLabel, 'Save, now');
+    },
+  );
+});
+
+// Closest negative: a hidden keyboard keeps its last editor's attributes in the dump. Nothing is
+// being typed into, so no key offers anything, and both fields stay out of the state.
+test('getAndroidKeyboardState reports no return key while the keyboard is hidden', async () => {
+  await withFakeAdb(
+    (args) =>
+      args.join(' ') === 'shell dumpsys input_method'
+        ? [
+            'mInputShown=false mIsInputViewShown=false',
+            'inputType=0x1 imeOptions=0x00000003 actionLabel=Go',
+          ].join('\n')
+        : { stderr: `unexpected args: ${args.join(' ')}`, exitCode: 1 },
+    async ({ device }) => {
+      const state = await getAndroidKeyboardState(device);
+      assert.equal(state.visible, false);
+      assert.equal('returnKey' in state, false);
+      assert.equal('returnKeyLabel' in state, false);
+    },
+  );
 });
 
 test('getAndroidKeyboardStatusWithAdb classifies tolerated adb failures with actionable hints', async () => {
@@ -213,7 +349,7 @@ test('getAndroidKeyboardState treats stale input view as hidden when the IME win
 });
 
 test('writeAndroidClipboardWithAdb shell-quotes text containing metacharacters', async () => {
-  const calls: string[][] = [];
+  const calls: (readonly string[])[] = [];
   const adb: AndroidAdbExecutor = async (args) => {
     calls.push(args);
     return { stdout: '', stderr: '', exitCode: 0 };
@@ -225,7 +361,7 @@ test('writeAndroidClipboardWithAdb shell-quotes text containing metacharacters',
 });
 
 test('writeAndroidClipboardWithAdb leaves safe text unquoted', async () => {
-  const calls: string[][] = [];
+  const calls: (readonly string[])[] = [];
   const adb: AndroidAdbExecutor = async (args) => {
     calls.push(args);
     return { stdout: '', stderr: '', exitCode: 0 };
@@ -236,14 +372,53 @@ test('writeAndroidClipboardWithAdb leaves safe text unquoted', async () => {
   assert.deepEqual(calls, [['shell', 'cmd', 'clipboard', 'set', 'text', 'android-otp']]);
 });
 
-// A successful `clipboard get text` puts the clipboard's *contents* on stdout, so the missing-shell
-// prose is only ever evidence about a call that failed. Reading it on a clean exit turned a user who
-// had copied one of these phrases into a device that "does not support" its own working clipboard.
+// A read that ran puts the clipboard's *contents* on stdout, so prose there is evidence only about a
+// call that failed. Prose on stderr is about the call whatever the exit status says.
 test('readAndroidClipboardWithAdb returns contents that read like an adb refusal', async () => {
   for (const contents of ['Unknown command: clipboard', 'No shell command implementation.']) {
     const adb: AndroidAdbExecutor = async () => ({ stdout: contents, stderr: '', exitCode: 0 });
     assert.equal(await readAndroidClipboardWithAdb(adb), contents);
   }
+});
+
+// Android 16 (API 36) answers every `cmd clipboard` call this way, and reading the clean exit as
+// execution turned it into `clipboard read` → `text: ""` and `clipboard write` → "Clipboard updated".
+test('readAndroidClipboardWithAdb refuses the exit-0 no-implementation answer instead of empty text', async () => {
+  const adb: AndroidAdbExecutor = async () => ({
+    stdout: '',
+    stderr: 'No shell command implementation.',
+    exitCode: 0,
+  });
+
+  const error = await readAndroidClipboardWithAdb(adb).then(
+    () => assert.fail('expected the clipboard read to reject'),
+    (error: unknown) => error,
+  );
+  assert.ok(error instanceof AppError);
+  assert.equal(error.code, 'UNSUPPORTED_OPERATION');
+  assert.equal(
+    (error.details as { reason?: unknown }).reason,
+    'android_clipboard_shell_command_unavailable',
+  );
+});
+
+test('writeAndroidClipboardWithAdb refuses the exit-0 no-implementation answer instead of claiming success', async () => {
+  const adb: AndroidAdbExecutor = async () => ({
+    stdout: '',
+    stderr: 'No shell command implementation.',
+    exitCode: 0,
+  });
+
+  const error = await writeAndroidClipboardWithAdb(adb, 'android-otp').then(
+    () => assert.fail('expected the clipboard write to reject'),
+    (error: unknown) => error,
+  );
+  assert.ok(error instanceof AppError);
+  assert.equal(error.code, 'UNSUPPORTED_OPERATION');
+  assert.equal(
+    (error.details as { reason?: unknown }).reason,
+    'android_clipboard_shell_command_unavailable',
+  );
 });
 
 test('readAndroidClipboardWithAdb still reports a genuine missing shell command', async () => {
@@ -258,6 +433,8 @@ test('readAndroidClipboardWithAdb still reports a genuine missing shell command'
   });
 });
 
+// A failed call that names no missing command stays the transport failure it is: the clipboard read
+// must not be relabelled, and the adb evidence has to survive for failure classification.
 test('readAndroidClipboardWithAdb reports a non-zero failure that names no missing command', async () => {
   const adb: AndroidAdbExecutor = async () => ({
     stdout: '',
@@ -265,7 +442,17 @@ test('readAndroidClipboardWithAdb reports a non-zero failure that names no missi
     exitCode: 1,
   });
 
-  await assert.rejects(() => readAndroidClipboardWithAdb(adb));
+  const error = await readAndroidClipboardWithAdb(adb).then(
+    () => assert.fail('expected the clipboard read to reject'),
+    (error: unknown) => error,
+  );
+  assert.ok(error instanceof AppError);
+  assert.equal(error.code, 'COMMAND_FAILED');
+  const details = error.details as Record<string, unknown>;
+  assert.equal(details.exitCode, 1);
+  assert.equal(details.stderr, 'error: device offline');
+  assert.equal(details.processExitError, true);
+  assert.equal(typeof normalizeError(error).hint, 'string');
 });
 
 test('dismissAndroidKeyboard skips keyevent when keyboard is already hidden', async () => {
@@ -339,6 +526,10 @@ test('dismissAndroidKeyboard fails explicitly when non-navigation dismiss does n
       await assertRejectsAppError(() => dismissAndroidKeyboard(device), {
         code: 'UNSUPPORTED_OPERATION',
         message: /without back navigation/i,
+        // The refusal is typed, so a caller never reads the prose to learn which of the IME refusals it
+        // got. `unknown` and not `no`: the escape keyevents above reached the device.
+        reason: 'keyboard_dismiss_unavailable',
+        dispatched: 'unknown',
       });
 
       const flat = calls.map((args) => args.join(' '));

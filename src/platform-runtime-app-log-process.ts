@@ -12,26 +12,30 @@ import type {
 } from '@agent-device/contracts/platform-runtime-host';
 import { decodeAppLogProcessMarker } from '@agent-device/capture-kit';
 import type { DeviceIdentity } from '@agent-device/kernel/device';
+import type { EnvMap } from '@agent-device/kernel/source-value';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { Readable } from 'node:stream';
 import { openVerifiedFileForRead } from '@agent-device/host-kit/file';
 import { runCmdBackground } from '@agent-device/host-kit/command';
 import {
   isProcessAlive,
-  readProcessCommand,
-  readProcessStartTime,
-  waitForProcessExit,
+  judgeProcessIdentity,
+  readProcessIdentityFacts,
+  stopProcessAndConfirmExit,
+  type ProcessStopIdentity,
 } from '@agent-device/host-kit/process';
 
-import { requireManagedSessionArtifactPath } from './daemon/managed-session-artifact-path.ts';
+import { requireManagedSessionArtifactPath } from '@agent-device/daemon-contracts/session-artifact-paths';
 
 const APP_LOG_PID_FILENAME = 'app-log.pid';
+const APP_LOG_STOP_BUDGET = { termTimeoutMs: 2_000, killTimeoutMs: 2_000 } as const;
 
 type ManagedAppLogCommandChild = Readonly<{
   pid?: number;
   exitCode?: number | null;
-  stdout?: NodeJS.ReadableStream | null;
-  stderr?: NodeJS.ReadableStream | null;
+  stdout?: Readable | null;
+  stderr?: Readable | null;
   kill(signal?: NodeJS.Signals | number): boolean;
 }>;
 
@@ -47,16 +51,18 @@ export type ManagedAppLogCommandLauncher = (
 
 export function createManagedAppLogProcesses(
   sessionsDir: string,
+  env: EnvMap,
   options: Readonly<{ launch?: ManagedAppLogCommandLauncher }> = {},
 ) {
   const root = path.resolve(sessionsDir);
-  const launch = options.launch ?? launchLocalAppLogCommand;
+  const launch =
+    options.launch ?? ((command, signal) => launchLocalAppLogCommand(command, env, signal));
   return Object.freeze({
     start: async (request: AppLogBackgroundProcessRequest, signal?: AbortSignal) =>
       await startAppLogProcess(root, request, launch, signal),
     readMarker: async (markerPath: string) => readMarker(root, markerPath),
     clearMarker: async (markerPath: string) => clearMarker(root, markerPath),
-    inspect: async (marker: AppLogProcessMarker) => inspectOwnedProcess(marker),
+    inspect: async (marker: AppLogProcessMarker) => await inspectOwnedProcess(marker),
     terminate: async (marker: AppLogProcessMarker) => await terminateOwnedProcess(marker),
   });
 }
@@ -152,29 +158,27 @@ async function startAppLogProcess(
   const background = await launch(request.command, signal);
   const child = background.child;
   const waitForWrites = forwardProcessOutput(child, request.output);
+  const drained = background.wait.finally(waitForWrites);
+  // A launch can exit while its PID identity is still being read.
+  void drained.catch(() => {});
   const marker = await publishProcessMarkerOrRollback(root, request.markerPath, background);
-  const wait = background.wait
-    .then(async (result) => {
-      await waitForWrites();
-      return result;
-    })
-    .finally(() => {
-      if (request.markerPath && marker) clearPublishedMarker(root, request.markerPath, marker);
-    });
+  const wait = drained.finally(() => {
+    if (request.markerPath && marker) clearPublishedMarker(root, request.markerPath, marker);
+  });
   const terminate = createManagedProcessTermination(child, wait);
   return { marker, wait, terminate, [Symbol.asyncDispose]: terminate };
 }
 
 function launchLocalAppLogCommand(
   command: AppLogProcessCommand,
+  env: EnvMap,
   signal?: AbortSignal,
 ): ManagedAppLogCommand {
   const request = localHostCommand(command);
   return runCmdBackground(request.executable, [...request.args], {
     allowFailure: request.allowFailure,
     cwd: request.cwd,
-    env: request.env ? { ...process.env, ...request.env } : undefined,
-    timeoutMs: request.timeoutMs,
+    env: { ...env, ...request.env },
     captureOutput: false,
     signal,
   });
@@ -222,10 +226,10 @@ async function publishProcessMarkerOrRollback(
   markerPath: string | undefined,
   background: ManagedAppLogCommand,
 ): Promise<AppLogProcessMarker | undefined> {
-  const marker = background.child.pid
-    ? await resolveProcessMarker(background.child.pid)
-    : undefined;
   try {
+    const marker = background.child.pid
+      ? await resolveProcessMarker(background.child.pid)
+      : undefined;
     if (!marker) {
       throw new Error('Managed app-log process did not expose a complete ownership marker');
     }
@@ -245,9 +249,16 @@ function createManagedProcessTermination(
   let termination: Promise<void> | undefined;
   return async () =>
     await (termination ??= (async () => {
-      if (typeof child.exitCode === 'number') return;
-      child.kill('SIGINT');
-      if (!(await settlesWithin(wait, 2_000))) child.kill('SIGKILL');
+      if (typeof child.exitCode !== 'number') {
+        child.kill('SIGINT');
+        if (!(await settlesWithin(wait, 2_000))) child.kill('SIGKILL');
+      }
+      // A process outside the child's tree, such as one launched inside a simulator, can keep the
+      // output pipes open after the child exits. Releasing them lets the wait settle on that exit.
+      if (!(await settlesWithin(wait, 2_000))) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }
       await wait.catch(() => undefined);
     })());
 }
@@ -279,9 +290,8 @@ function clearPublishedMarker(
   }
 }
 
-function processMarker(pid: number): AppLogProcessMarker | undefined {
-  const startTime = readProcessStartTime(pid);
-  const command = readProcessCommand(pid);
+async function processMarker(pid: number): Promise<AppLogProcessMarker | undefined> {
+  const { startTime, command } = await readProcessIdentityFacts(pid);
   if (!startTime || !command) return undefined;
   return Object.freeze({
     pid,
@@ -292,7 +302,7 @@ function processMarker(pid: number): AppLogProcessMarker | undefined {
 
 async function resolveProcessMarker(pid: number): Promise<AppLogProcessMarker | undefined> {
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    const marker = processMarker(pid);
+    const marker = await processMarker(pid);
     if (marker) return marker;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
@@ -391,37 +401,33 @@ function requireManagedMarkerPath(root: string, markerPath: string): string {
   });
 }
 
-function inspectOwnedProcess(marker: AppLogProcessMarker): AppLogProcessOwnership {
-  if (!isProcessAlive(marker.pid)) return 'missing';
-  return markerMatchesLiveProcess(marker) ? 'owned-alive' : 'ownership-lost';
+function markerIdentity(marker: AppLogProcessMarker): ProcessStopIdentity {
+  return { startTime: marker.startTime, matches: (command) => command === marker.command };
 }
 
+/** Judged by the same identity rule the stop applies, so inspect and terminate agree. */
+async function inspectOwnedProcess(marker: AppLogProcessMarker): Promise<AppLogProcessOwnership> {
+  if (!isProcessAlive(marker.pid)) return 'missing';
+  const verdict = judgeProcessIdentity(
+    markerIdentity(marker),
+    await readProcessIdentityFacts(marker.pid),
+  );
+  if (verdict === 'exited') return 'missing';
+  return verdict === 'ours' ? 'owned-alive' : 'ownership-lost';
+}
+
+/**
+ * Stops the marked process through the shared TERM-then-KILL escalation, whose own identity proof
+ * before each signal is the only check. A pid proven to name another process is a lost fence, not
+ * a missing process.
+ */
 async function terminateOwnedProcess(
   marker: AppLogProcessMarker,
 ): Promise<'terminated' | 'already-missing' | 'ownership-lost'> {
-  if (!isProcessAlive(marker.pid)) return 'already-missing';
-  if (!markerMatchesLiveProcess(marker)) return 'ownership-lost';
-  try {
-    process.kill(marker.pid, 'SIGTERM');
-  } catch {
-    return 'already-missing';
-  }
-  if (!(await waitForProcessExit(marker.pid, 2_000))) {
-    if (!markerMatchesLiveProcess(marker)) return 'ownership-lost';
-    try {
-      process.kill(marker.pid, 'SIGKILL');
-    } catch {
-      return 'already-missing';
-    }
-    await waitForProcessExit(marker.pid, 2_000);
-  }
-  return isProcessAlive(marker.pid) ? 'ownership-lost' : 'terminated';
-}
-
-function markerMatchesLiveProcess(marker: AppLogProcessMarker): boolean {
-  if (!marker.startTime || !marker.command) return false;
-  return (
-    readProcessStartTime(marker.pid) === marker.startTime &&
-    readProcessCommand(marker.pid) === marker.command
+  const stop = await stopProcessAndConfirmExit(
+    { pid: marker.pid, identity: markerIdentity(marker) },
+    APP_LOG_STOP_BUDGET,
   );
+  if (stop.status !== 'stopped' || stop.reassigned) return 'ownership-lost';
+  return stop.signal ? 'terminated' : 'already-missing';
 }

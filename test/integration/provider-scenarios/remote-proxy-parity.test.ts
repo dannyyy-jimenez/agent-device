@@ -1,24 +1,19 @@
+import type { DaemonWireRequest } from '@agent-device/contracts/command';
+import type { DaemonResponse } from '@agent-device/kernel/contracts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { test } from 'vitest';
-import { DEFAULT_PROXY_LEASE_TTL_MS } from '@agent-device/contracts/lease-scope';
-import { sendToDaemon } from '../../../src/daemon-client/daemon-client.ts';
-import { LeaseRegistry } from '../../../src/daemon/lease-registry.ts';
-import { createDaemonHttpServer } from '../../../src/daemon/server/http-server.ts';
-import { resolveSessionRequestLogPath } from '../../../src/daemon/session-artifact-paths.ts';
-import type { DaemonRequest, DaemonResponse } from '../../../src/daemon/daemon-request.ts';
-import { createDaemonProxyServer } from '../../../src/remote/daemon-proxy.ts';
+import { test, vi } from 'vitest';
+import { sendToDaemon } from '@agent-device/daemon-client';
 import { AppError, type DaemonError } from '@agent-device/kernel/errors';
-import {
-  closeLoopbackServer,
-  listenOnLoopback,
-  skipWhenLoopbackUnavailable,
-} from '../../../src/__tests__/test-utils/loopback.ts';
-import { PROVIDER_SCENARIO_IOS_SIMULATOR } from './fixtures.ts';
+import { skipWhenLoopbackUnavailable } from '@agent-device/test-kit';
+import { FIRST_SCREEN_NODES, PROVIDER_SCENARIO_IOS_SIMULATOR } from './fixtures.ts';
 import { createProviderScenarioHarness, type ProviderScenarioHarness } from './harness.ts';
+import {
+  createProviderScenarioProxy,
+  type ProviderScenarioForwardedRequest,
+} from './harness-proxy.ts';
 import {
   createAppleRunnerProviderFromTranscript,
   createRecordingAppleToolProvider,
@@ -34,7 +29,7 @@ import { createProviderTranscript, type ProviderScenarioTranscript } from './tra
  * differ are transport timing and request identity.
  */
 
-type ScenarioRequest = Omit<DaemonRequest, 'token'>;
+type ScenarioRequest = Omit<DaemonWireRequest, 'token'>;
 type ScenarioLeg = (request: ScenarioRequest) => Promise<DaemonResponse>;
 
 const SIM = PROVIDER_SCENARIO_IOS_SIMULATOR;
@@ -44,6 +39,7 @@ const VOLATILE_KEYS = new Set([
   'requestId',
   'diagnosticId',
   'logPath',
+  'logPathUnavailable',
   'timing',
   'durationMs',
   'elapsedMs',
@@ -68,6 +64,10 @@ type ParityWorld = {
   close: () => Promise<void>;
 };
 
+function loopbackProxyBaseUrl(port: number): string {
+  return `http://127.0.0.1:${port}/agent-device`;
+}
+
 function scriptedTree() {
   return {
     nodes: [
@@ -89,12 +89,19 @@ function scriptedTree() {
         enabled: true,
         hittable: true,
       },
+      // More rows make this a populated first screen, so the first capture after open settles on one
+      // quiet pair.
+      ...FIRST_SCREEN_NODES.slice(1).map((node, row) => ({
+        ...node,
+        index: row + 2,
+        parentIndex: 1,
+      })),
     ],
     truncated: false,
   };
 }
 
-type ParityWorldOptions = { leaseRegistry?: LeaseRegistry };
+type ParityWorldOptions = { leaseTtlMs?: number };
 
 async function createParityWorld(options: ParityWorldOptions = {}): Promise<ParityWorld> {
   const runnerTranscript = createProviderTranscript([
@@ -112,8 +119,7 @@ async function createParityWorld(options: ParityWorldOptions = {}): Promise<Pari
     ]),
   });
   const daemon = await createProviderScenarioHarness({
-    ...(options.leaseRegistry ? { leaseRegistry: options.leaseRegistry } : {}),
-    platformRuntime: true,
+    ...(options.leaseTtlMs === undefined ? {} : { leaseTtlMs: options.leaseTtlMs }),
     appleRunnerProvider: () =>
       createAppleRunnerProviderFromTranscript(runnerTranscript, 'ios.runner'),
     appleToolProvider: () => appleTool.provider,
@@ -125,7 +131,12 @@ async function createParityWorld(options: ParityWorldOptions = {}): Promise<Pari
 function parityScript(): readonly ScenarioRequest[] {
   const flags = { platform: 'ios', udid: SIM.id } as const;
   return [
-    { session: 'default', command: 'open', positionals: [APP], flags },
+    {
+      session: 'default',
+      command: 'open',
+      positionals: [APP],
+      flags: { ...flags, snapshot: false },
+    },
     {
       session: 'default',
       command: 'snapshot',
@@ -143,7 +154,12 @@ function parityScript(): readonly ScenarioRequest[] {
     { session: 'default', command: 'appstate', positionals: [], flags },
     { session: 'default', command: 'close', positionals: [], flags: {} },
     // A fresh session after cleanup starts its comparison state from nothing.
-    { session: 'default', command: 'open', positionals: [APP], flags },
+    {
+      session: 'default',
+      command: 'open',
+      positionals: [APP],
+      flags: { ...flags, snapshot: false },
+    },
     {
       session: 'default',
       command: 'diff',
@@ -156,31 +172,30 @@ function parityScript(): readonly ScenarioRequest[] {
 
 /**
  * The published form of a response with transport identity removed: JSON drops `undefined`
- * exactly like the wire does, every path under the world's session root becomes the same
- * token, and per-request log files lose the request id in their name.
+ * exactly like the wire does. Normalize the daemon state directory and generated record IDs.
  */
-function stripVolatile(value: unknown, sessionRoot: string): unknown {
-  return stripVolatileKeys(JSON.parse(JSON.stringify(value)), sessionRoot);
+function stripVolatile(value: unknown, stateDir: string): unknown {
+  return stripVolatileKeys(JSON.parse(JSON.stringify(value)), stateDir);
 }
 
-function stripVolatileKeys(value: unknown, sessionRoot: string): unknown {
-  if (Array.isArray(value)) return value.map((entry) => stripVolatileKeys(entry, sessionRoot));
+function stripVolatileKeys(value: unknown, stateDir: string): unknown {
+  if (Array.isArray(value)) return value.map((entry) => stripVolatileKeys(entry, stateDir));
   if (typeof value === 'string') {
     return value
-      .split(sessionRoot)
-      .join('<session-root>')
-      .replace(/\/requests\/[^/]+\.ndjson$/, '/requests/<request>.ndjson');
+      .split(stateDir)
+      .join('<state-dir>')
+      .replace(/\/request-records\/[^/]+\.ndjson$/, '/request-records/<record-id>.ndjson')
+      .replace(
+        /\/session-journals\/[a-f0-9-]{36}\/events\.ndjson$/,
+        '/session-journals/<lifetime-id>/events.ndjson',
+      );
   }
   if (!value || typeof value !== 'object') return value;
   return Object.fromEntries(
     Object.entries(value as Record<string, unknown>)
       .filter(([key]) => !VOLATILE_KEYS.has(key))
-      .map(([key, entry]) => [key, stripVolatileKeys(entry, sessionRoot)]),
+      .map(([key, entry]) => [key, stripVolatileKeys(entry, stateDir)]),
   );
-}
-
-function sessionRootOf(daemon: ProviderScenarioHarness): string {
-  return path.dirname(daemon.sessionDir());
 }
 
 const ERROR_ENVELOPE_KEYS = [
@@ -228,79 +243,82 @@ async function runLeg(leg: ScenarioLeg, legName: string): Promise<DaemonResponse
   return responses;
 }
 
+async function callDaemonCommand(
+  daemon: ProviderScenarioHarness,
+  request: ScenarioRequest,
+): Promise<DaemonResponse> {
+  const response = await daemon.callCommand(request.command, request.positionals, request.flags, {
+    input: request.input,
+    meta: request.meta,
+    runtime: request.runtime,
+    session: request.session,
+  });
+  const result = response.json?.result;
+  if (result) return { ok: true, data: result.data };
+  const error = response.json?.error?.data;
+  if (error) return { ok: false, error: error as DaemonError };
+  throw new Error(`daemon returned no response for ${request.command}`);
+}
+
 async function withProxiedWorld<T>(
-  run: (context: { world: ParityWorld; proxied: ScenarioLeg; upstream: http.Server }) => Promise<T>,
+  run: (context: {
+    world: ParityWorld;
+    proxied: ScenarioLeg;
+    forwarded: ProviderScenarioForwardedRequest[];
+  }) => Promise<T>,
   options: ParityWorldOptions = {},
+  dependencies: {
+    createWorld?: typeof createParityWorld;
+    createProxy?: typeof createProviderScenarioProxy;
+  } = {},
 ): Promise<T> {
-  const world = await createParityWorld(options);
-  const upstream = await createDaemonHttpServer({
-    token: world.daemon.token,
-    handleRequest: world.daemon.handleRequest,
-    // Same composition as the daemon runtime: remote clients localize failure records.
-    resolveRequestDiagnosticsPath: (ref) =>
-      resolveSessionRequestLogPath(world.daemon.sessionDir(ref.session), ref.requestId),
-  });
-  const proxy = createDaemonProxyServer({
-    upstreamBaseUrl: `http://127.0.0.1:${await listenOnLoopback(upstream)}`,
-    upstreamToken: world.daemon.token,
-    clientToken: PROXY_TOKEN,
-  });
-  // The remote client's own state dir: localized failure records land here, not in the
-  // developer's real state dir.
-  const clientStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-device-proxy-parity-'));
+  let world: ParityWorld | undefined;
+  let proxy: Awaited<ReturnType<typeof createProviderScenarioProxy>> | undefined;
+  let clientStateDir: string | undefined;
   try {
-    const daemonBaseUrl = `http://127.0.0.1:${await listenOnLoopback(proxy)}/agent-device`;
+    const activeWorld = await (dependencies.createWorld ?? createParityWorld)(options);
+    world = activeWorld;
+    const activeProxy = await (dependencies.createProxy ?? createProviderScenarioProxy)(
+      activeWorld.daemon,
+      {
+        clientToken: PROXY_TOKEN,
+      },
+    );
+    proxy = activeProxy;
+    const proxyBaseUrl = loopbackProxyBaseUrl(activeProxy.port);
+    const activeClientStateDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'agent-device-proxy-parity-'),
+    );
+    clientStateDir = activeClientStateDir;
     const proxied: ScenarioLeg = async (request) => {
       try {
         return await sendToDaemon(
-          { ...request, flags: { ...request.flags, daemonBaseUrl, stateDir: clientStateDir } },
+          {
+            ...request,
+            flags: {
+              ...request.flags,
+              daemonBaseUrl: proxyBaseUrl,
+              stateDir: activeClientStateDir,
+            },
+          },
           { authToken: PROXY_TOKEN },
         );
       } catch (error) {
         return responseFromClientError(error);
       }
     };
-    return await run({ world, proxied, upstream });
+    return await run({ world: activeWorld, proxied, forwarded: activeProxy.forwarded });
   } finally {
-    await closeLoopbackServer(proxy);
-    await closeLoopbackServer(upstream);
-    await world.close();
-    fs.rmSync(clientStateDir, { recursive: true, force: true });
+    try {
+      await proxy?.close();
+    } finally {
+      try {
+        await world?.close();
+      } finally {
+        if (clientStateDir) fs.rmSync(clientStateDir, { recursive: true, force: true });
+      }
+    }
   }
-}
-
-/**
- * Every request the proxy forwards upstream, in order. Registering a second `request`
- * listener records without displacing the server's own handler, so the daemon behaves
- * exactly as it does untraced.
- */
-function recordUpstreamRequests(upstream: http.Server): { forwarded: ForwardedRequest[] } {
-  const forwarded: ForwardedRequest[] = [];
-  upstream.on('request', (req, res) => {
-    const route = (req.url ?? '').split('?', 1)[0] ?? '';
-    const entry: ForwardedRequest = { method: req.method ?? '', route, body: '' };
-    const end = res.end.bind(res);
-    const write = res.write.bind(res);
-    res.write = ((chunk: unknown, ...rest: unknown[]) => {
-      entry.body += textOf(chunk);
-      return (write as (...args: unknown[]) => boolean)(chunk, ...rest);
-    }) as typeof res.write;
-    res.end = ((chunk?: unknown, ...rest: unknown[]) => {
-      entry.body += textOf(chunk);
-      return (end as (...args: unknown[]) => http.ServerResponse)(chunk, ...rest);
-    }) as typeof res.end;
-    forwarded.push(entry);
-  });
-  return { forwarded };
-}
-
-/** One request the proxy forwarded, with the exact bytes the daemon answered it with. */
-type ForwardedRequest = { method: string; route: string; body: string };
-
-function textOf(chunk: unknown): string {
-  if (typeof chunk === 'string') return chunk;
-  if (chunk instanceof Uint8Array) return Buffer.from(chunk).toString('utf8');
-  return '';
 }
 
 /**
@@ -314,15 +332,18 @@ const PUBLISHED_SNAPSHOT_RESULT_KEYS = ['data', 'ok'] as const;
 const PUBLISHED_SNAPSHOT_DATA_KEYS = [
   'appBundleId',
   'appName',
+  'keyboardDismissServed',
+  'keyboardEnterServed',
   'nodes',
   'refsGeneration',
   'snapshotDiagnostics',
   'truncated',
+  'viewport',
   'visibility',
   'warnings',
 ] as const;
 
-type LegRun = { responses: DaemonResponse[]; sessionRoot: string };
+type LegRun = { responses: DaemonResponse[]; stateDir: string };
 
 function assertPublishedParity(direct: LegRun, proxied: LegRun): void {
   const script = parityScript();
@@ -331,8 +352,8 @@ function assertPublishedParity(direct: LegRun, proxied: LegRun): void {
     const proxiedResponse = proxied.responses[index];
     const step = `${index + 1}:${script[index]?.command}`;
     assert.deepEqual(
-      stripVolatile(proxiedResponse, proxied.sessionRoot),
-      stripVolatile(directResponse, direct.sessionRoot),
+      stripVolatile(proxiedResponse, proxied.stateDir),
+      stripVolatile(directResponse, direct.stateDir),
       `proxy diverged from direct execution at step ${step}`,
     );
     if (directResponse.ok || !proxiedResponse || proxiedResponse.ok) return;
@@ -340,13 +361,18 @@ function assertPublishedParity(direct: LegRun, proxied: LegRun): void {
   });
 }
 
-/**
- * The remote client may add to the envelope (it materializes the failure record locally,
- * which yields a logPath the daemon never published); it may not lose anything.
- */
+/** The proxy may report an unavailable remote log path where direct execution has a local path. */
 function assertErrorEnvelopeKept(direct: DaemonError, proxied: DaemonError, step: string): void {
   for (const key of PRESERVED_ERROR_KEYS) {
     if (direct[key] === undefined) continue;
+    if (key === 'logPath' && proxied.logPathUnavailable !== undefined) {
+      assert.equal(
+        typeof proxied.logPathUnavailable,
+        'string',
+        `missing remote path reason at ${step}`,
+      );
+      continue;
+    }
     assert.equal(
       typeof proxied[key],
       typeof direct[key],
@@ -366,7 +392,7 @@ function assertScriptOutcomes(responses: DaemonResponse[]): void {
   assert.equal(open?.ok, true);
   assert.equal(snapshot?.ok, true);
   assert.equal(raw?.ok, true);
-  assert.equal(baselineInitialized(diff), false);
+  assert.equal(baselineInitialized(diff), true);
   assert.equal(missingRef?.ok, false);
   assert.equal(
     baselineInitialized(freshDiff),
@@ -385,23 +411,107 @@ test(
     try {
       direct = {
         responses: await runLeg(
-          async (request) =>
-            await directWorld.daemon.handleRequest({ ...request, token: directWorld.daemon.token }),
+          async (request) => await callDaemonCommand(directWorld.daemon, request),
           'direct',
         ),
-        sessionRoot: sessionRootOf(directWorld.daemon),
+        stateDir: directWorld.daemon.stateDir,
       };
     } finally {
       await directWorld.close();
     }
 
-    const proxied = await withProxiedWorld(async ({ world, proxied: leg }) => ({
-      responses: await runLeg(leg, 'proxied'),
-      sessionRoot: sessionRootOf(world.daemon),
-    }));
+    const proxied = await withProxiedWorld(async ({ world, proxied: leg, forwarded }) => {
+      const responses = await runLeg(leg, 'proxied');
+      const missingRef = responses[4];
+      assert.equal(missingRef?.ok, false);
+      if (!missingRef || missingRef.ok) throw new Error('expected the missing-ref route to fail');
+      assert.equal(typeof missingRef.error.logPath, 'string');
+      assert.equal(missingRef.error.logPathUnavailable, undefined);
+      assert.equal(
+        forwarded.filter(
+          (entry) => entry.method === 'GET' && /\/requests\/[^/]+\/diagnostics$/.test(entry.route),
+        ).length,
+        1,
+      );
+      return { responses, stateDir: world.daemon.stateDir };
+    });
 
     assertPublishedParity(direct, proxied);
     assertScriptOutcomes(direct.responses);
+  },
+  PARALLEL_PROVIDER_SCENARIO_TIMEOUT_MS,
+);
+
+test(
+  'closes the daemon when proxy startup fails',
+  async (t) => {
+    if (await skipWhenLoopbackUnavailable(t, 'daemon proxy startup cleanup coverage')) return;
+
+    let closeCalls = 0;
+    const startupError = new Error('simulated proxy listen failure');
+    await assert.rejects(
+      withProxiedWorld(
+        async () => {
+          throw new Error('the scenario callback must not run after proxy startup fails');
+        },
+        {},
+        {
+          createWorld: async (options) => {
+            const world = await createParityWorld(options);
+            return {
+              ...world,
+              close: async () => {
+                closeCalls += 1;
+                await world.close();
+              },
+            };
+          },
+          createProxy: async () => {
+            throw startupError;
+          },
+        },
+      ),
+      (error) => error === startupError,
+    );
+    assert.equal(closeCalls, 1);
+  },
+  PARALLEL_PROVIDER_SCENARIO_TIMEOUT_MS,
+);
+
+test(
+  'recording proxy retains upstream errors without exposing them in the response',
+  async (t) => {
+    if (await skipWhenLoopbackUnavailable(t, 'daemon proxy error handling coverage')) return;
+
+    let world: ParityWorld | undefined;
+    let proxy: Awaited<ReturnType<typeof createProviderScenarioProxy>> | undefined;
+    try {
+      const activeWorld = await createParityWorld();
+      world = activeWorld;
+      const activeProxy = await createProviderScenarioProxy(activeWorld.daemon, {
+        clientToken: PROXY_TOKEN,
+      });
+      proxy = activeProxy;
+      await activeWorld.close();
+      const response = await fetch(`${loopbackProxyBaseUrl(activeProxy.port)}/rpc`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${PROXY_TOKEN}`,
+          'content-type': 'application/json',
+        },
+        body: '{}',
+      });
+      assert.equal(response.status, 502);
+      assert.equal(await response.text(), 'upstream request failed');
+
+      assert.equal(activeProxy.forwarded[0]?.upstreamErrorCode, 'ECONNREFUSED');
+    } finally {
+      try {
+        await proxy?.close();
+      } finally {
+        await world?.close();
+      }
+    }
   },
   PARALLEL_PROVIDER_SCENARIO_TIMEOUT_MS,
 );
@@ -417,7 +527,7 @@ test(
         session: 'first',
         command: 'open',
         positionals: [APP],
-        flags,
+        flags: { ...flags, snapshot: false },
         meta: { cwd: '/workspace/first' },
       });
       assert.equal(first.ok, true, JSON.stringify(first));
@@ -428,7 +538,7 @@ test(
         session: 'second',
         command: 'open',
         positionals: [APP],
-        flags,
+        flags: { ...flags, snapshot: false },
         meta: { cwd: '/workspace/second' },
       });
       assert.equal(second.ok, false);
@@ -474,12 +584,17 @@ test(
   },
   async (t) => {
     if (await skipWhenLoopbackUnavailable(t)) return;
-    await withProxiedWorld(async ({ world, proxied, upstream }) => {
+    await withProxiedWorld(async ({ world, proxied, forwarded }) => {
       const flags = { platform: 'ios', udid: SIM.id } as const;
-      await proxied({ session: 'default', command: 'open', positionals: [APP], flags });
+      await proxied({
+        session: 'default',
+        command: 'open',
+        positionals: [APP],
+        flags: { ...flags, snapshot: false },
+      });
 
       // Record only the snapshot: the open above is setup and makes its own calls.
-      const { forwarded } = recordUpstreamRequests(upstream);
+      const forwardedBeforeSnapshot = forwarded.length;
       const response = await proxied({
         session: 'default',
         command: 'snapshot',
@@ -488,21 +603,20 @@ test(
       });
       assert.equal(response.ok, true);
 
-      // The WHOLE wire conversation, not just the RPC, so any new call of any kind breaks
-      // this. `GET /health` is the client's own ADR 0006 protocol-compatibility probe on the
-      // remote path (`ensureRemoteDaemon`); it is not the bridge, and it predates the bridge.
-      // The bridge itself contributes nothing: no helper, admin or acquisition route appears.
+      // The open above established the daemon identity. A persistent client should now
+      // forward only the snapshot RPC, with no additional health or helper request.
+      const snapshotRequests = forwarded.slice(forwardedBeforeSnapshot);
       assert.deepEqual(
-        forwarded.map((entry) => `${entry.method} ${entry.route}`),
-        ['GET /health', 'POST /rpc'],
-        'a proxied snapshot must cross the wire only as the compat probe and the RPC',
+        snapshotRequests.map((entry) => `${entry.method} ${entry.route}`),
+        ['POST /rpc'],
+        'a proxied snapshot must cross the wire as one RPC',
       );
 
       // What crossed, read rather than sized, at every level of the payload. Comparing the
       // wire's `result` against the client's response would prove nothing — the client
       // publishes whatever `result` holds, so both sides move together — so each level is
       // pinned against its declared key set instead.
-      const rpcBody = JSON.parse(forwarded.at(-1)?.body ?? '{}') as {
+      const rpcBody = JSON.parse(snapshotRequests.at(-1)?.responseBody ?? '{}') as {
         result?: { data?: Record<string, unknown> };
       };
       assert.deepEqual(
@@ -520,10 +634,10 @@ test(
         [...PUBLISHED_SNAPSHOT_DATA_KEYS],
         'the published snapshot payload carried a field it does not publish',
       );
-      const sessionRoot = sessionRootOf(world.daemon);
+      const stateDir = world.daemon.stateDir;
       assert.deepEqual(
-        stripVolatile(rpcBody.result, sessionRoot),
-        stripVolatile(response, sessionRoot),
+        stripVolatile(rpcBody.result, stateDir),
+        stripVolatile(response, stateDir),
         'the result on the wire is not the response the client published',
       );
     });
@@ -544,78 +658,103 @@ test(
     if (await skipWhenLoopbackUnavailable(t, 'daemon proxy parity coverage')) return;
 
     let now = 1_000_000;
-    const leaseRegistry = new LeaseRegistry({ now: () => now });
-    await withProxiedWorld(
-      async ({ world, proxied }) => {
-        const session = 'leased';
-        const flags = { platform: 'ios', udid: SIM.id } as const;
-        const allocate = async (): Promise<string> => {
-          const response = await proxied({
-            session,
-            command: 'lease_allocate',
-            positionals: [],
-            flags: {},
-            meta: LEASE_SCOPE,
+    const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      await withProxiedWorld(
+        async ({ proxied }) => {
+          const session = 'leased';
+          const flags = { platform: 'ios', udid: SIM.id } as const;
+          const allocate = async (): Promise<{ leaseId: string; expiresAt: number }> => {
+            const response = await proxied({
+              session,
+              command: 'lease_allocate',
+              positionals: [],
+              flags: {},
+              meta: LEASE_SCOPE,
+            });
+            assert.equal(response.ok, true, JSON.stringify(response));
+            const lease = (response.ok ? response.data : {})?.lease as {
+              leaseId?: string;
+              expiresAt?: number;
+            };
+            assert.equal(typeof lease?.leaseId, 'string');
+            assert.equal(typeof lease?.expiresAt, 'number');
+            return { leaseId: lease.leaseId!, expiresAt: lease.expiresAt! };
+          };
+          const run = async (
+            command: string,
+            positionals: string[],
+            leaseId: string,
+            stepFlags: DaemonWireRequest['flags'] = flags,
+          ) =>
+            await proxied({
+              session,
+              command,
+              positionals,
+              flags: stepFlags,
+              meta: { ...LEASE_SCOPE, leaseId },
+            });
+
+          const firstLease = await allocate();
+          assert.equal(
+            (await run('open', [APP], firstLease.leaseId, { ...flags, snapshot: false })).ok,
+            true,
+          );
+          assert.equal(
+            (await run('snapshot', [], firstLease.leaseId, { snapshotInteractiveOnly: true })).ok,
+            true,
+          );
+          assert.equal(
+            baselineInitialized(
+              await run('diff', ['snapshot'], firstLease.leaseId, {
+                snapshotInteractiveOnly: true,
+              }),
+            ),
+            false,
+            'the leased session holds comparison state before it expires',
+          );
+
+          // The lease lapses without a heartbeat; the next request through the proxy finds it expired.
+          // The jump is the window the lease itself was allocated with — a client that names no ttl
+          // gets the registry default, which is the only window the daemon promises it.
+          now = firstLease.expiresAt + 1;
+          const expired = await run('diff', ['snapshot'], firstLease.leaseId, {
+            snapshotInteractiveOnly: true,
           });
-          assert.equal(response.ok, true, JSON.stringify(response));
-          const leaseId = (response.ok ? response.data : {})?.lease as { leaseId?: string };
-          assert.equal(typeof leaseId?.leaseId, 'string');
-          return leaseId.leaseId!;
-        };
-        const run = async (
-          command: string,
-          positionals: string[],
-          leaseId: string,
-          stepFlags: DaemonRequest['flags'] = flags,
-        ) =>
-          await proxied({
-            session,
-            command,
-            positionals,
-            flags: stepFlags,
-            meta: { ...LEASE_SCOPE, leaseId },
-          });
-
-        const firstLease = await allocate();
-        assert.equal((await run('open', [APP], firstLease)).ok, true);
-        assert.equal(
-          (await run('snapshot', [], firstLease, { snapshotInteractiveOnly: true })).ok,
-          true,
-        );
-        assert.equal(
-          baselineInitialized(
-            await run('diff', ['snapshot'], firstLease, { snapshotInteractiveOnly: true }),
-          ),
-          false,
-          'the leased session holds comparison state before it expires',
-        );
-
-        // The lease lapses without a heartbeat; the next request through the proxy finds it expired.
-        now += DEFAULT_PROXY_LEASE_TTL_MS + 1;
-        const expired = await run('diff', ['snapshot'], firstLease, {
-          snapshotInteractiveOnly: true,
-        });
-        assert.equal(expired.ok, false);
-        if (expired.ok) return;
-        assert.equal(expired.error.code, 'UNAUTHORIZED');
-        assert.equal(expired.error.details?.reason, 'LEASE_NOT_FOUND');
-        assert.equal(typeof expired.error.hint, 'string');
-        assert.equal(world.daemon.session(session), undefined, 'expiry tears the session down');
-
-        const secondLease = await allocate();
-        assert.notEqual(secondLease, firstLease);
-        assert.equal((await run('open', [APP], secondLease)).ok, true);
-        assert.equal(
-          baselineInitialized(
-            await run('diff', ['snapshot'], secondLease, { snapshotInteractiveOnly: true }),
-          ),
-          true,
-          'a reacquired lease must not compare against the expired session tree',
-        );
-        assert.equal((await run('close', [], secondLease, {})).ok, true);
-      },
-      { leaseRegistry },
-    );
+          assert.equal(expired.ok, false);
+          if (expired.ok) return;
+          assert.equal(expired.error.code, 'UNAUTHORIZED');
+          assert.equal(expired.error.details?.reason, 'LEASE_NOT_FOUND');
+          assert.equal(typeof expired.error.hint, 'string');
+          const closed = await run('close', [], firstLease.leaseId, {});
+          assert.equal(closed.ok, false);
+          if (closed.ok) return;
+          assert.equal(closed.error.details?.reason, 'LEASE_NOT_FOUND');
+          assert.deepEqual(closed.error.details?.endedLeases, [
+            { leaseId: firstLease.leaseId, outcome: 'released' },
+          ]);
+          const secondLease = await allocate();
+          assert.notEqual(secondLease.leaseId, firstLease.leaseId);
+          assert.equal(
+            (await run('open', [APP], secondLease.leaseId, { ...flags, snapshot: false })).ok,
+            true,
+          );
+          assert.equal(
+            baselineInitialized(
+              await run('diff', ['snapshot'], secondLease.leaseId, {
+                snapshotInteractiveOnly: true,
+              }),
+            ),
+            true,
+            'a reacquired lease must not compare against the expired session tree',
+          );
+          assert.equal((await run('close', [], secondLease.leaseId, {})).ok, true);
+        },
+        { leaseTtlMs: 5_000 },
+      );
+    } finally {
+      dateSpy.mockRestore();
+    }
   },
   PARALLEL_PROVIDER_SCENARIO_TIMEOUT_MS,
 );
@@ -626,52 +765,55 @@ test(
     if (await skipWhenLoopbackUnavailable(t, 'daemon proxy parity coverage')) return;
 
     let now = 2_000_000;
-    const leaseRegistry = new LeaseRegistry({ now: () => now });
-    await withProxiedWorld(
-      async ({ world, proxied }) => {
-        const session = 'renewed';
-        const flags = { platform: 'ios', udid: SIM.id } as const;
-        const allocated = await proxied({
-          session,
-          command: 'lease_allocate',
-          positionals: [],
-          flags: {},
-          meta: LEASE_SCOPE,
-        });
-        assert.equal(allocated.ok, true, JSON.stringify(allocated));
-        const lease = (allocated.ok ? allocated.data : {})?.lease as { leaseId: string };
-        const meta = { ...LEASE_SCOPE, leaseId: lease.leaseId };
-        const run = async (
-          command: string,
-          positionals: string[],
-          stepFlags: DaemonRequest['flags'],
-        ) => await proxied({ session, command, positionals, flags: stepFlags, meta });
+    const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      await withProxiedWorld(
+        async ({ proxied }) => {
+          const session = 'renewed';
+          const flags = { platform: 'ios', udid: SIM.id } as const;
+          const allocated = await proxied({
+            session,
+            command: 'lease_allocate',
+            positionals: [],
+            flags: {},
+            meta: LEASE_SCOPE,
+          });
+          assert.equal(allocated.ok, true, JSON.stringify(allocated));
+          const lease = (allocated.ok ? allocated.data : {})?.lease as { leaseId: string };
+          const meta = { ...LEASE_SCOPE, leaseId: lease.leaseId };
+          const run = async (
+            command: string,
+            positionals: string[],
+            stepFlags: DaemonWireRequest['flags'],
+          ) => await proxied({ session, command, positionals, flags: stepFlags, meta });
 
-        assert.equal((await run('open', [APP], flags)).ok, true);
-        assert.equal((await run('snapshot', [], { snapshotInteractiveOnly: true })).ok, true);
-        const heartbeatExpiry = async (): Promise<number> => {
-          const heartbeat = await run('lease_heartbeat', [], {});
-          assert.equal(heartbeat.ok, true, JSON.stringify(heartbeat));
-          const renewed = (heartbeat.ok ? heartbeat.data : {})?.lease as { expiresAt: number };
-          return renewed.expiresAt;
-        };
+          assert.equal((await run('open', [APP], { ...flags, snapshot: false })).ok, true);
+          assert.equal((await run('snapshot', [], { snapshotInteractiveOnly: true })).ok, true);
+          const heartbeatExpiry = async (): Promise<number> => {
+            const heartbeat = await run('lease_heartbeat', [], {});
+            assert.equal(heartbeat.ok, true, JSON.stringify(heartbeat));
+            const renewed = (heartbeat.ok ? heartbeat.data : {})?.lease as { expiresAt: number };
+            return renewed.expiresAt;
+          };
 
-        // One explicit heartbeat through the proxy just before the lease would lapse moves the
-        // expiry forward; a request past the old expiry but inside the new window still finds
-        // the session and its diff baseline.
-        const firstExpiry = await heartbeatExpiry();
-        now = firstExpiry - 1_000;
-        const renewedExpiry = await heartbeatExpiry();
-        assert.ok(renewedExpiry > firstExpiry, 'the heartbeat moved the expiry forward');
-        now = firstExpiry + 1_000;
-        const diff = await run('diff', ['snapshot'], { snapshotInteractiveOnly: true });
-        assert.equal(diff.ok, true, JSON.stringify(diff));
-        assert.equal(baselineInitialized(diff), false, 'the renewed session kept its baseline');
-        assert.notEqual(world.daemon.session(session), undefined);
-        assert.equal((await run('close', [], {})).ok, true);
-      },
-      { leaseRegistry },
-    );
+          // One explicit heartbeat through the proxy just before the lease would lapse moves the
+          // expiry forward; a request past the old expiry but inside the new window still finds
+          // the session and its diff baseline.
+          const firstExpiry = await heartbeatExpiry();
+          now = firstExpiry - 1_000;
+          const renewedExpiry = await heartbeatExpiry();
+          assert.ok(renewedExpiry > firstExpiry, 'the heartbeat moved the expiry forward');
+          now = firstExpiry + 1_000;
+          const diff = await run('diff', ['snapshot'], { snapshotInteractiveOnly: true });
+          assert.equal(diff.ok, true, JSON.stringify(diff));
+          assert.equal(baselineInitialized(diff), false, 'the renewed session kept its baseline');
+          assert.equal((await run('close', [], {})).ok, true);
+        },
+        { leaseTtlMs: 5_000 },
+      );
+    } finally {
+      dateSpy.mockRestore();
+    }
   },
   PARALLEL_PROVIDER_SCENARIO_TIMEOUT_MS,
 );

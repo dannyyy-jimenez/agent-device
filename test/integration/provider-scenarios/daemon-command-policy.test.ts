@@ -8,6 +8,7 @@ import { createProviderScenarioHarness, withProviderScenarioResource } from './h
 test('Provider-backed integration daemon command policies gate admission and provider scoping', async () => {
   const adbCalls: string[][] = [];
   let activeRecordingPath: string | undefined;
+  let recordingRunning = false;
   const inactiveLeaseMeta = {
     tenantId: 'tenant-a',
     runId: 'run-a',
@@ -19,15 +20,20 @@ test('Provider-backed integration daemon command policies gate admission and pro
       adbCalls.push([...args]);
       const command = args.join(' ');
       const startedPath = screenRecordingPath(command);
-      if (startedPath) activeRecordingPath = startedPath;
-      return androidAdbResult(args, activeRecordingPath);
+      if (startedPath) {
+        activeRecordingPath = startedPath;
+        recordingRunning = true;
+      }
+      if (command === 'shell kill -2 4321' || command === 'shell kill -9 4321') {
+        recordingRunning = false;
+      }
+      return androidAdbResult(args, activeRecordingPath, recordingRunning);
     },
   };
 
   await withProviderScenarioResource(
     async () =>
       await createProviderScenarioHarness({
-        platformRuntime: true,
         androidAdbProvider: () => adbProvider,
         deviceInventoryProvider: async () => [PROVIDER_SCENARIO_ANDROID],
       }),
@@ -63,7 +69,7 @@ test('Provider-backed integration daemon command policies gate admission and pro
         { platform: 'android' },
         { meta: inactiveLeaseMeta },
       );
-      assertRpcError(blockedSnapshot, 'UNAUTHORIZED', /Lease is not active/);
+      assertRpcError(blockedSnapshot, 401, 'UNAUTHORIZED', /Lease is not active/);
 
       const recordStart = await daemon.callCommand('record', ['start', '/tmp/policy-record.mp4'], {
         recordingScope: 'device',
@@ -75,14 +81,20 @@ test('Provider-backed integration daemon command policies gate admission and pro
       );
     },
   );
-});
+  assert.ok(adbCalls.some((args) => args.join(' ') === 'shell kill -2 4321'));
+  assert.ok(!adbCalls.some((args) => args.join(' ') === 'shell kill -9 4321'));
+}, 15_000);
 
-function androidAdbResult(args: string[], activeRecordingPath: string | undefined): AdbResult {
+function androidAdbResult(
+  args: readonly string[],
+  activeRecordingPath: string | undefined,
+  recordingRunning: boolean,
+): AdbResult {
   const command = args.join(' ');
   return (
     deviceStatusResponse(command) ??
     recordingManifestResponse(command) ??
-    screenRecordingProcessResponse(command, activeRecordingPath) ??
+    screenRecordingProcessResponse(command, activeRecordingPath, recordingRunning) ??
     recordingArtifactResponse(command, activeRecordingPath) ??
     adbResult()
   );
@@ -124,18 +136,22 @@ function recordingManifestResponse(command: string): AdbResult | undefined {
 function screenRecordingProcessResponse(
   command: string,
   activeRecordingPath: string | undefined,
+  recordingRunning: boolean,
 ): AdbResult | undefined {
+  if (command === 'shell test -d /proc/4321') {
+    return adbResult('', recordingRunning ? 0 : 1);
+  }
   if (isAndroidScreenrecordStartCommand(command)) {
-    return adbResult('4321\n');
+    return adbResult('agent-device-screenrecord-pid:4321\n');
   }
   if (command === 'shell cat /proc/4321/stat') {
-    return adbResult(processStat(4321, '424242'));
+    return recordingRunning ? adbResult(processStat(4321, '424242')) : adbResult('', 1);
   }
-  if (command === 'shell cat /proc/4321/cmdline' && activeRecordingPath) {
+  if (command === 'shell cat /proc/4321/cmdline' && activeRecordingPath && recordingRunning) {
     return adbResult(`screenrecord\u0000--bit-rate\u00008000000\u0000${activeRecordingPath}\u0000`);
   }
   if (command === 'shell ps -o pid= -p 4321') {
-    return adbResult('4321\n');
+    return adbResult(recordingRunning ? '4321\n' : '');
   }
   return undefined;
 }
@@ -155,12 +171,17 @@ function recordingArtifactResponse(
 }
 
 function isAndroidScreenrecordStartCommand(command: string): boolean {
-  return command.startsWith('shell screenrecord ') && command.endsWith(' & echo $!');
+  return screenRecordingPath(command) !== undefined;
 }
 
+/**
+ * The artifact path of the launch command. The command also captures the recorder's own startup
+ * output to a sibling file and answers its pid on a marker line, so a refusal reports the
+ * recorder's message and the pid is never confused with the recorder's own output.
+ */
 function screenRecordingPath(command: string): string | undefined {
   const match = command.match(
-    /^shell screenrecord .* (?:'([^']+)'|(\/\S+)) >\/dev\/null 2>&1 & echo \$!$/,
+    /^shell screenrecord .* (?:'([^']+)'|(\/\S+)) >\/dev\/null 2>'(?:[^']+)' & echo agent-device-screenrecord-pid:\$!$/,
   );
   return match?.[1] ?? match?.[2];
 }

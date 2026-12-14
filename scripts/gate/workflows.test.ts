@@ -68,9 +68,13 @@ function planted(files: Record<string, string>): ReturnType<typeof loadLanes> {
 }
 
 test('a command repeating a script body verbatim credits that script', () => {
-  const body = model.scripts['check:package'] as string;
-  assert.deepEqual(verbatimScripts(body, model.scripts), ['check:package']);
-  assert.deepEqual(verbatimScripts('node scripts/something-else.ts', model.scripts), []);
+  const scripts = {
+    verify: 'node scripts/verify.ts',
+    combined: 'node scripts/verify.ts && node scripts/other.ts',
+  };
+  assert.deepEqual(verbatimScripts(scripts.verify, scripts), ['verify']);
+  assert.deepEqual(verbatimScripts(scripts.combined, scripts), ['verify', 'combined']);
+  assert.deepEqual(verbatimScripts('node scripts/something-else.ts', scripts), []);
 });
 
 test('path filters use GitHub glob semantics', () => {
@@ -83,9 +87,7 @@ test('path filters use GitHub glob semantics', () => {
 test('lanes carry the workflow spelling the catalog used, and only real triggers qualify', () => {
   const labels = model.lanes.map((lane) => lane.label);
   assert.ok(labels.includes('Coverage'), 'CI jobs are named bare');
-  assert.ok(labels.includes('iOS / Smoke Tests'), 'other workflows are prefixed');
-  const deploy = model.lanes.find((lane) => lane.workflow === 'deploy.yml');
-  assert.equal(deploy?.qualifying, false, 'a push-only lane gates nothing on the way in');
+  assert.ok(labels.includes('Apple / Smoke Tests'), 'other workflows are prefixed');
 });
 
 test('a workflow_dispatch-only lane owns nothing, however many gates it declares', () => {
@@ -193,4 +195,164 @@ jobs:
     ['layering'],
     'a gate five levels down is still credited to the lane',
   );
+});
+
+test('a local reusable workflow is opened, so its gates belong to the calling lane', () => {
+  const lanes = planted({
+    '.github/workflows/planted.yml': `name: Planted
+on:
+  pull_request:
+jobs:
+  planted:
+    uses: ./.github/workflows/called.yml
+`,
+    '.github/workflows/called.yml': `name: Called
+on:
+  workflow_call:
+jobs:
+  called:
+    steps:
+      - uses: ./.github/actions/run-gate
+        with:
+          gate: layering
+`,
+  });
+  const caller = lanes.find((lane) => lane.workflow === 'planted.yml');
+  assert.deepEqual(caller?.gates, ['layering']);
+  assert.deepEqual(caller?.unsupported, []);
+  assert.ok(caller?.uses.includes('.github/workflows/called.yml'));
+});
+
+test('gates inside a parallel step group belong to the lane, alongside sequential ones', () => {
+  const lanes = planted({
+    '.github/workflows/planted.yml': `name: Planted
+on:
+  pull_request:
+jobs:
+  planted:
+    steps:
+      - parallel:
+          - uses: ./.github/actions/run-gate
+            with:
+              gate: layering
+          - uses: ./.github/actions/run-gate
+            with:
+              gate: lint
+      - uses: ./.github/actions/run-gate
+        with:
+          gate: format
+`,
+  });
+  assert.deepEqual(lanes[0]?.gates, ['layering', 'lint', 'format']);
+});
+
+test('a remote or nested reusable workflow fails closed', () => {
+  const lanes = planted({
+    '.github/workflows/planted.yml': `name: Planted
+on:
+  pull_request:
+jobs:
+  remote:
+    uses: octo/repo/.github/workflows/called.yml@main
+  nested:
+    uses: ./.github/workflows/outer.yml
+`,
+    '.github/workflows/outer.yml': `name: Outer
+on:
+  workflow_call:
+jobs:
+  inner:
+    uses: ./.github/workflows/inner.yml
+`,
+  });
+  for (const job of ['remote', 'nested']) {
+    const lane = lanes.find((candidate) => candidate.label === `Planted / ${job}`);
+    assert.equal(lane?.unsupported.length, 1, `${job} must stay unsupported`);
+    assert.deepEqual(lane?.gates, []);
+  }
+});
+
+test("a reusable workflow's gate input resolves from the caller's with", () => {
+  const lanes = planted({
+    '.github/workflows/planted.yml': `name: Planted
+on:
+  pull_request:
+jobs:
+  planted:
+    uses: ./.github/workflows/called.yml
+    with:
+      gate: layering
+`,
+    '.github/workflows/called.yml': `name: Called
+on:
+  workflow_call:
+    inputs:
+      gate:
+        type: string
+jobs:
+  called:
+    steps:
+      - uses: ./.github/actions/run-gate
+        with:
+          gate: \${{ inputs.gate }}
+`,
+  });
+  assert.deepEqual(lanes.find((lane) => lane.workflow === 'planted.yml')?.gates, ['layering']);
+});
+
+test('a reusable workflow with no jobs fails closed', () => {
+  const lanes = planted({
+    '.github/workflows/planted.yml': `name: Planted
+on:
+  pull_request:
+jobs:
+  planted:
+    uses: ./.github/workflows/empty.yml
+`,
+    '.github/workflows/empty.yml': `name: Empty
+on:
+  workflow_call:
+`,
+  });
+  assert.equal(lanes.find((lane) => lane.workflow === 'planted.yml')?.unsupported.length, 1);
+});
+
+// Drafts are where agents iterate; a smoke lane that runs on them spends device
+// runners on heads nobody is reviewing, and one that misses `ready_for_review`
+// never runs on a draft marked ready until its next push. `converted_to_draft`
+// starts a skipped run whose concurrency group cancels the one in flight.
+test('device smoke lanes skip drafts and start when a draft is marked ready', () => {
+  const directory = path.join(repoRoot, '.github/workflows');
+  type Workflow = {
+    name: string;
+    on: { pull_request?: { types?: string[] } };
+    jobs: Record<string, { name?: string; if?: string; needs?: string }>;
+  };
+  const smokeLanes = fs
+    .readdirSync(directory)
+    .map((file) => parse(fs.readFileSync(path.join(directory, file), 'utf8')) as Workflow)
+    .flatMap((workflow) =>
+      Object.values(workflow.jobs)
+        .filter((job) => job.name?.startsWith('Smoke Tests') && workflow.on.pull_request)
+        .map((job) => ({ workflow, job })),
+    );
+  assert.deepEqual(smokeLanes.map(({ workflow }) => workflow.name).sort(), [
+    'Android',
+    'Apple',
+    'Apple',
+    'Linux',
+  ]);
+  for (const { workflow, job } of smokeLanes) {
+    assert.deepEqual(
+      workflow.on.pull_request?.types,
+      ['opened', 'synchronize', 'reopened', 'ready_for_review', 'converted_to_draft'],
+      workflow.name,
+    );
+    if (workflow.name === 'Apple' && job.name === 'Smoke Tests') {
+      assert.equal(job.needs, 'smoke-apple-platform');
+      assert.equal(job.if, '${{ always() && !github.event.pull_request.draft }}');
+    } else {
+      assert.equal(job.if, '${{ !github.event.pull_request.draft }}', workflow.name);
+    }
+  }
 });

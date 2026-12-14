@@ -1,17 +1,14 @@
+import type { DaemonWireRequest } from '@agent-device/contracts/command';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { test } from 'vitest';
-import {
-  CLOUD_WEBDRIVER_PROVIDERS,
-  createProviderWebDriver,
-} from '@agent-device/provider-webdriver';
+import { test, vi } from 'vitest';
+import { isRequestCanceledError } from '@agent-device/kernel/errors';
+import { BROWSERSTACK_PROVIDER, createBrowserStackRuntime } from './browserstack-runtime.ts';
 import type { CloudArtifact } from '@agent-device/contracts/observability';
 import type { DeviceLease } from '@agent-device/contracts/device';
 import { createProviderDeviceRuntimeRequestProviders } from '../../../src/provider-device-runtime.ts';
-import { createExpiredProviderLeaseReleaser } from '../../../src/daemon/provider-lease-expiry.ts';
-import type { DaemonRequest } from '../../../src/daemon/daemon-request.ts';
-import { assertRpcOk } from './assertions.ts';
+import { assertRpcError, assertRpcOk } from './assertions.ts';
 import {
   createProviderScenarioHarness,
   withProviderScenarioResource,
@@ -27,8 +24,11 @@ import {
   type StartedCloudWebDriverTestServer,
 } from './cloud-webdriver-test-server.ts';
 
-const WEBDRIVER_PROVIDER = CLOUD_WEBDRIVER_PROVIDERS.browserStack;
+const WEBDRIVER_PROVIDER = BROWSERSTACK_PROVIDER;
 const CLIENT_VERSION = '0.20.3-test';
+/** One transparent pixel: enough for a driver answer to be real base64 PNG. */
+const TINY_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 
 test('packaged Cloud WebDriver facade drives provider devices through daemon commands', async () => {
   await withProviderScenarioResource(createCloudWebDriverWorld, async (world) => {
@@ -45,7 +45,9 @@ test('packaged Cloud WebDriver facade drives provider devices through daemon com
         meta: leaseMeta(lease.leaseId),
       });
 
-      const inferredArtifacts = await daemon.callCommand('artifacts');
+      // The lease owner sends only the lease id: the provider scope comes from the session.
+      const ownerOnly = { meta: { leaseId: lease.leaseId } };
+      const inferredArtifacts = await daemon.callCommand('artifacts', [], {}, ownerOnly);
       const inferredData = assertRpcOk<{
         provider?: string;
         status?: string;
@@ -56,7 +58,7 @@ test('packaged Cloud WebDriver facade drives provider devices through daemon com
       assert.equal(inferredData.providerSessionId, 'wd-1');
 
       server.artifactFailuresRemaining = 1;
-      const unavailableArtifacts = await daemon.callCommand('artifacts');
+      const unavailableArtifacts = await daemon.callCommand('artifacts', [], {}, ownerOnly);
       const unavailableData = assertRpcOk<{
         provider?: string;
         status?: string;
@@ -89,6 +91,7 @@ test('packaged Cloud WebDriver release still returns artifacts when session dele
 
     const data = assertRpcOk<{
       released?: boolean;
+      releaseStatus?: 'unknown';
       provider?: {
         provider?: string;
         providerSessionId?: string;
@@ -99,8 +102,18 @@ test('packaged Cloud WebDriver release still returns artifacts when session dele
         };
       };
     }>(release);
-    assert.equal(data.released, true);
+    assert.equal(data.released, false);
     assert.equal(data.provider?.provider, WEBDRIVER_PROVIDER);
+    assert.equal(data.releaseStatus, 'unknown');
+    const overlap = await daemon.callCommand('lease_allocate', [], leaseFlags(), {
+      meta: leaseMeta(),
+    });
+    const unconfirmed = assertRpcError(overlap, 500, 'DEVICE_IN_USE', /release is unknown/);
+    assert.equal(
+      (unconfirmed.details as Record<string, unknown>)?.releaseReason,
+      'provider-release-unconfirmed',
+    );
+
     assert.equal(data.provider?.providerSessionId, 'wd-1');
     assert.equal(data.provider?.warnings?.[0]?.code, 'WEBDRIVER_SESSION_DELETE_FAILED');
     assert.match(data.provider?.warnings?.[0]?.message ?? '', /stale webdriver session/);
@@ -186,43 +199,140 @@ test('packaged Cloud WebDriver orientation surfaces a provider failure instead o
 }, 15_000);
 
 test('packaged Cloud WebDriver expiry releases the live provider session', async () => {
-  await withProviderScenarioResource(createCloudWebDriverWorld, async (world) => {
-    const lease = await allocateWebDriverLease(world.daemon);
-    const releaser = createExpiredProviderLeaseReleaser({
-      leaseLifecycleProvider: world.providers.leaseLifecycleProvider,
-      providerRuntimeIds: world.providers.providerRuntimeIds,
-      recoverableProviderIds: world.providers.recoverableProviderIds,
-    });
-
-    try {
-      await releaser.release(lease);
-      assert.equal(
-        world.server.calls.some(
-          (call) => call.method === 'DELETE' && call.path === '/wd/hub/session/wd-1',
-        ),
-        true,
-      );
-    } finally {
-      releaser.shutdown();
-    }
-  });
+  let now = Date.now();
+  const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  try {
+    await withProviderScenarioResource(
+      async () => await createCloudWebDriverWorld({ leaseTtlMs: 5_000 }),
+      async (world) => {
+        const lease = await allocateWebDriverLease(world.daemon);
+        now = lease.expiresAt + 1;
+        await waitForLeaseExpiry(world.server);
+        assert.ok(
+          world.server.calls.some(
+            (call) => call.method === 'DELETE' && call.path === '/wd/hub/session/wd-1',
+          ),
+        );
+      },
+    );
+  } finally {
+    dateSpy.mockRestore();
+  }
 }, 15_000);
 
-async function createCloudWebDriverWorld() {
+// #2509: on a screen that never goes idle — a looping onboarding video — the driver's
+// page-source read outlived the request that asked for it. The client had given up,
+// but nothing at the wire said so: the read stayed in flight and every command after
+// it, including one that never touches the UI tree, queued behind a capture nobody was
+// waiting for. A capture nobody is waiting for has to end, and the session has to stay
+// usable after it.
+test('packaged Cloud WebDriver cancels an abandoned source capture and keeps its session', async () => {
+  await withProviderScenarioResource(createCloudWebDriverWorld, async (world) => {
+    const { daemon, server } = world;
+    const lease = await openWebDriverSession(daemon);
+    server.sourceBehavior = 'never';
+    const controller = new AbortController();
+
+    try {
+      const capture = daemon.client().capture.snapshot({
+        session: 'default',
+        signal: controller.signal,
+        ...leaseClientOptions(lease.leaseId),
+      });
+      await waitForSourceRequest(server);
+      controller.abort();
+
+      // Bounded on purpose: the bug was that this never returned at all, and a
+      // regression should fail here with its reason rather than as a test timeout.
+      const canceled = await settleWithin(
+        capture,
+        3_000,
+        'the abandoned capture was still running after its client hung up',
+      );
+      assert.fail(`an aborted capture unexpectedly succeeded: ${JSON.stringify(canceled)}`);
+    } catch (error) {
+      assert.equal(isRequestCanceledError(error), true);
+      await waitForSourceAbort(server);
+      assert.equal(
+        sourceCalls(server)[0]?.signal?.aborted,
+        true,
+        'the abandoned read must be hung up at the wire, not left held by our transport',
+      );
+
+      await withProviderScenarioTempDir('agent-device-cloud-webdriver-cancel-', async (tempDir) => {
+        // The command that never walks the UI tree still works on the same session —
+        // the whole user-visible symptom, in one assertion.
+        const shot = await daemon.callCommand(
+          'screenshot',
+          [path.join(tempDir, 'after-cancel.png')],
+          leaseFlags(lease.leaseId),
+          { meta: leaseMeta(lease.leaseId) },
+        );
+        assertRpcOk(shot);
+      });
+    } finally {
+      controller.abort();
+    }
+  });
+}, 20_000);
+
+function sourceCalls(server: FakeWebDriverServer): readonly CloudWebDriverHttpCall[] {
+  return server.calls.filter((call) => call.method === 'GET' && call.path.endsWith('/source'));
+}
+
+async function settleWithin<T>(work: Promise<T>, budgetMs: number, failure: string): Promise<T> {
+  const stillRunning = Symbol('still-running');
+  const settled = await Promise.race([
+    work,
+    new Promise<typeof stillRunning>((resolve) => {
+      setTimeout(() => resolve(stillRunning), budgetMs).unref?.();
+    }),
+  ]);
+  assert.notEqual(settled, stillRunning, failure);
+  return settled as T;
+}
+
+async function waitForSourceRequest(server: FakeWebDriverServer): Promise<void> {
+  for (let attempt = 0; attempt < 200 && sourceCalls(server).length === 0; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(sourceCalls(server).length > 0, 'the driver never received a page-source request');
+}
+
+async function waitForSourceAbort(server: FakeWebDriverServer): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (sourceCalls(server)[0]?.signal?.aborted) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail('the client abort did not reach the WebDriver page-source request');
+}
+
+async function waitForLeaseExpiry(server: FakeWebDriverServer): Promise<void> {
+  for (let attempt = 0; attempt < 250; attempt += 1) {
+    if (
+      server.calls.some((call) => call.method === 'DELETE' && call.path === '/wd/hub/session/wd-1')
+    ) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.fail('expired lease did not release the live WebDriver session');
+}
+
+async function createCloudWebDriverWorld(params: { leaseTtlMs?: number } = {}) {
   const server = await FakeWebDriverServer.start();
-  const providerWebDriver = createProviderWebDriver({
-    clientVersion: CLIENT_VERSION,
-    runHostCommand: async () => {
-      throw new Error('BrowserStack scenario must not run host commands');
-    },
-  });
-  const runtimes = providerWebDriver.createDefaultRuntimes({
-    BROWSERSTACK_USERNAME: 'browser-user',
-    BROWSERSTACK_ACCESS_KEY: 'browser-key',
-    BROWSERSTACK_WEBDRIVER_ENDPOINT: `${server.url}/wd/hub/`,
-    BROWSERSTACK_APP_UPLOAD_ENDPOINT: `${server.url}/app-automate/upload`,
-    BROWSERSTACK_SESSION_DETAILS_ENDPOINT: `${server.url}/app-automate/sessions`,
-  });
+  const runtimes = [
+    await createBrowserStackRuntime({
+      env: {
+        BROWSERSTACK_USERNAME: 'browser-user',
+        BROWSERSTACK_ACCESS_KEY: 'browser-key',
+        BROWSERSTACK_WEBDRIVER_ENDPOINT: `${server.url}/wd/hub/`,
+        BROWSERSTACK_APP_UPLOAD_ENDPOINT: `${server.url}/app-automate/upload`,
+        BROWSERSTACK_SESSION_DETAILS_ENDPOINT: `${server.url}/app-automate/sessions`,
+      },
+      clientVersion: CLIENT_VERSION,
+    }),
+  ];
   const providers = createProviderDeviceRuntimeRequestProviders(runtimes);
   const providerModules = runtimes.map((runtime) =>
     Object.freeze({ runtime, module: runtime.platformRuntimeModule }),
@@ -231,11 +341,11 @@ async function createCloudWebDriverWorld() {
     ...providers,
     deviceInventorySource: providers.deviceInventorySource!,
     platformRuntime: { providerRuntimes: runtimes, providerModules },
+    ...(params.leaseTtlMs === undefined ? {} : { leaseTtlMs: params.leaseTtlMs }),
   });
   return {
     daemon,
     server,
-    providers,
     close: async () => {
       await Promise.allSettled(runtimes.map(async (runtime) => await runtime.shutdown()));
       await daemon.close();
@@ -383,13 +493,21 @@ function assertWebDriverCalls(calls: readonly CloudWebDriverHttpCall[], leaseId:
     'POST /wd/hub/session/wd-1/appium/device/install_app',
     'POST /wd/hub/session/wd-1/appium/device/activate_app',
     'POST /wd/hub/session/wd-1/actions',
-    'POST /wd/hub/session/wd-1/keys',
+    'POST /wd/hub/session/wd-1/element/focused-field/clear',
+    'POST /wd/hub/session/wd-1/element/focused-field/value',
     'GET /wd/hub/session/wd-1/source',
     'DELETE /wd/hub/session/wd-1',
     'GET /app-automate/sessions/wd-1.json',
   ]) {
     assert.ok(paths.includes(expected), `missing WebDriver transcript call: ${expected}`);
   }
+  const clearIndex = paths.indexOf('POST /wd/hub/session/wd-1/element/focused-field/clear');
+  const valueIndex = paths.indexOf('POST /wd/hub/session/wd-1/element/focused-field/value');
+  assert.ok(clearIndex < valueIndex);
+  assert.deepEqual(calls[valueIndex]?.body, {
+    text: 'hello cloud',
+    value: Array.from('hello cloud'),
+  });
   const create = calls.find((call) => call.path === '/wd/hub/session');
   assert.deepEqual(create?.body, {
     capabilities: {
@@ -422,6 +540,13 @@ class FakeWebDriverServer extends CloudWebDriverTestServer {
   artifactFailuresRemaining = 0;
   sessionDeleteFailuresRemaining = 0;
   /**
+   * How the driver answers `GET /source`. `never` is a driver still walking a UI
+   * that never goes idle: the read stays in flight until the caller's own
+   * cancellation reaches it, which is the only way to test what a client giving up
+   * actually does to the session (#2509).
+   */
+  sourceBehavior: 'ok' | 'never' = 'ok';
+  /**
    * How the driver answers `POST /rotation`. `unsupported` is a driver that does not implement the
    * route; `server-error` is one that implements it and failed. Orientation must treat those
    * differently — only the first earns a fallback.
@@ -450,7 +575,11 @@ class FakeWebDriverServer extends CloudWebDriverTestServer {
         }),
       'POST /app-automate/upload': () => cloudWebDriverTestJson({ app_url: 'bs://uploaded-app' }),
       'GET /wd/hub/session/wd-1/source': () =>
-        cloudWebDriverTestJson({ value: fakeWebDriverSource() }),
+        this.sourceBehavior === 'never'
+          ? { body: null, neverAnswers: true }
+          : cloudWebDriverTestJson({ value: fakeWebDriverSource() }),
+      'GET /wd/hub/session/wd-1/screenshot': () =>
+        cloudWebDriverTestJson({ value: TINY_PNG_BASE64 }),
       'GET /wd/hub/session/wd-1/window/rect': () =>
         cloudWebDriverTestJson({ value: { x: 0, y: 0, width: 1080, height: 1920 } }),
       'DELETE /wd/hub/session/wd-1/actions': () =>
@@ -524,7 +653,7 @@ function fakeWebDriverSource(): string {
   );
 }
 
-function leaseFlags(leaseId?: string): DaemonRequest['flags'] {
+function leaseFlags(leaseId?: string): DaemonWireRequest['flags'] {
   return {
     platform: 'android',
     tenant: 'team-a',
@@ -540,7 +669,7 @@ function leaseFlags(leaseId?: string): DaemonRequest['flags'] {
   };
 }
 
-function leaseMeta(leaseId?: string): DaemonRequest['meta'] {
+function leaseMeta(leaseId?: string): DaemonWireRequest['meta'] {
   return {
     tenantId: 'team-a',
     runId: 'run-a',
@@ -549,5 +678,25 @@ function leaseMeta(leaseId?: string): DaemonRequest['meta'] {
     leaseProvider: WEBDRIVER_PROVIDER,
     deviceKey: 'webdriver-android-a',
     clientId: 'client-a',
+  };
+}
+
+function leaseClientOptions(leaseId: string) {
+  return {
+    platform: 'android' as const,
+    target: 'mobile' as const,
+    tenant: 'team-a',
+    runId: 'run-a',
+    leaseId,
+    leaseBackend: 'android-instance' as const,
+    leaseProvider: WEBDRIVER_PROVIDER,
+    deviceKey: 'webdriver-android-a',
+    clientId: 'client-a',
+    device: 'Google Pixel 8',
+    providerApp: 'bs://app-id',
+    providerOsVersion: '14.0',
+    providerProject: 'agent-device',
+    providerBuild: 'run-a',
+    providerSessionName: leaseId,
   };
 }

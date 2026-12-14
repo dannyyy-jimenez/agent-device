@@ -2,7 +2,7 @@ import type { SessionAction } from '@agent-device/contracts/session';
 import fs from 'node:fs';
 import path from 'node:path';
 import { PUBLIC_COMMANDS } from '@agent-device/command-registry/catalog';
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, normalizeError } from '@agent-device/kernel/errors';
 import { redactDiagnosticData } from '@agent-device/kernel/redaction';
 import { emitDiagnostic, getDiagnosticsMeta } from '@agent-device/host-kit/diagnostics';
 import { isRecord } from '@agent-device/kernel/record';
@@ -21,8 +21,10 @@ const SESSION_EVENT_LOG_FILENAME = 'events.ndjson';
 const EVENT_LOG_VERSION = 1;
 const DEFAULT_EVENT_LIMIT = 100;
 const MAX_EVENT_LIMIT = 500;
-const pendingEventLogWrites = new Map<string, Promise<void>>();
-const ensuredEventLogDirs = new Set<string>();
+const MAX_QUEUED_ENTRIES = 128;
+const MAX_QUEUED_BYTES = 16 * 1024 * 1024;
+type EventLogQueue = { pending: Promise<void>; entries: number; bytes: number };
+const pendingEventLogWrites = new Map<string, EventLogQueue>();
 
 export type SessionEventLogEntry = {
   version: 1;
@@ -41,7 +43,13 @@ export type SessionEventLogPage = {
   cursor: string;
   limit: number;
   events: SessionEventLogEntry[];
+  /** Present only when more lines follow this page. */
   nextCursor?: string;
+  /**
+   * The absolute index after the last line this page covered. A tailing reader resumes from it:
+   * it counts lines that did not parse as events, which `cursor + events.length` does not.
+   */
+  endCursor: string;
 };
 
 export type SessionEventLogInput = Omit<SessionEventLogEntry, 'version' | 'ts' | 'session'> & {
@@ -49,6 +57,14 @@ export type SessionEventLogInput = Omit<SessionEventLogEntry, 'version' | 'ts' |
 };
 
 type ReadSessionEventLogOptions = { cursor?: string; limit?: number | string };
+export type BoundJournal = Readonly<{
+  read(options?: ReadSessionEventLogOptions): Promise<SessionEventLogPage>;
+  beginRequest(
+    req: DaemonRequest,
+    startedAtMs: number,
+  ): (req: DaemonRequest, response: DaemonResponse) => void;
+}>;
+
 type RawSessionEventLogEntry = Record<string, unknown> &
   Pick<SessionEventLogEntry, 'version' | 'ts' | 'session' | 'kind'>;
 
@@ -64,6 +80,8 @@ export function appendSessionEvent(
   eventLogPath: string,
   sessionName: string,
   event: SessionEventLogInput,
+  /** The runtime host's environment: the source of the active-file rotation cap. */
+  env: NodeJS.ProcessEnv,
 ): void {
   const entry = redactDiagnosticData({
     version: EVENT_LOG_VERSION,
@@ -71,74 +89,162 @@ export function appendSessionEvent(
     session: sessionName,
     ...event,
   } satisfies SessionEventLogEntry);
-  queueEventLogWrite(eventLogPath, `${JSON.stringify(entry)}\n`);
+  queueEventLogWrite(eventLogPath, `${JSON.stringify(entry)}\n`, env);
 }
 
 export async function flushSessionEventLogWrites(eventLogPath?: string): Promise<void> {
   const pending = eventLogPath
-    ? pendingEventLogWrites.get(eventLogPath)
-    : Promise.all(pendingEventLogWrites.values());
+    ? pendingEventLogWrites.get(eventLogPath)?.pending
+    : Promise.all([...pendingEventLogWrites.values()].map((queue) => queue.pending));
   await pending;
 }
 
-function queueEventLogWrite(eventLogPath: string, line: string): void {
-  const previous = pendingEventLogWrites.get(eventLogPath) ?? Promise.resolve();
-  const pending = previous
-    .catch(() => undefined)
-    .then(async () => {
-      await ensureEventLogDir(eventLogPath);
-      await rotateSessionEventLogIfNeeded(eventLogPath, resolveSessionEventLogMaxBytes());
-      await fs.promises.appendFile(eventLogPath, line, 'utf8');
-    })
-    .catch((error) => {
-      emitDiagnostic({
-        level: 'warn',
-        phase: 'session_event_log_write_failed',
-        data: {
-          path: eventLogPath,
-          error: error instanceof Error ? error.message : String(error),
-        },
-      });
-    })
-    .finally(() => {
-      if (pendingEventLogWrites.get(eventLogPath) === pending) {
-        pendingEventLogWrites.delete(eventLogPath);
-      }
-    });
-  pendingEventLogWrites.set(eventLogPath, pending);
+/** Removes a lifetime's journal after its owner has revoked all access. */
+export async function removeSessionEventLog(eventLogPath: string): Promise<void> {
+  await flushSessionEventLogWrites(eventLogPath);
+  const directory = path.dirname(eventLogPath);
+  fs.rmSync(directory, { recursive: true, force: true });
 }
 
-async function ensureEventLogDir(eventLogPath: string): Promise<void> {
-  const dir = path.dirname(eventLogPath);
-  if (ensuredEventLogDirs.has(dir)) return;
+type EventLogFailureReason =
+  | 'entry-too-large'
+  | 'queue-full'
+  | 'maintenance-failed'
+  | 'append-failed';
+
+function reportEventLogFailure(
+  eventLogPath: string,
+  reason: EventLogFailureReason,
+  operation: string,
+  error?: unknown,
+): void {
+  emitDiagnostic({
+    level: 'warn',
+    phase: 'session_event_log_write_failed',
+    data: {
+      path: eventLogPath,
+      reason,
+      operation,
+      errno:
+        error instanceof AppError ? undefined : (error as NodeJS.ErrnoException | undefined)?.code,
+      error: error === undefined ? undefined : normalizeError(error),
+    },
+  });
+}
+
+async function prepareEventLogAppend(
+  eventLogPath: string,
+  maxBytes: number,
+  lineBytes: number,
+): Promise<boolean> {
   try {
-    await fs.promises.mkdir(dir, { recursive: true });
-    ensuredEventLogDirs.add(dir);
+    await rotateSessionEventLogIfNeeded(eventLogPath, maxBytes, lineBytes);
+    return true;
   } catch (error) {
-    emitDiagnostic({
-      level: 'warn',
-      phase: 'session_event_log_dir_failed',
-      data: {
-        path: eventLogPath,
-        error: error instanceof Error ? error.message : String(error),
-      },
-    });
-    throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      reportEventLogFailure(eventLogPath, 'maintenance-failed', 'rotation', error);
+      return false;
+    }
+    try {
+      const parent = await fs.promises.stat(path.dirname(eventLogPath));
+      if (parent.isDirectory()) {
+        reportEventLogFailure(eventLogPath, 'maintenance-failed', 'rotation', error);
+        return false;
+      }
+    } catch (parentError) {
+      const parentCode = (parentError as NodeJS.ErrnoException).code;
+      if (parentCode !== 'ENOENT' && parentCode !== 'ENOTDIR') {
+        reportEventLogFailure(eventLogPath, 'maintenance-failed', 'rotation', error);
+        return false;
+      }
+    }
   }
+  try {
+    await fs.promises.mkdir(path.dirname(eventLogPath), { recursive: true });
+  } catch (mkdirError) {
+    reportEventLogFailure(eventLogPath, 'maintenance-failed', 'mkdir', mkdirError);
+    return false;
+  }
+  try {
+    await rotateSessionEventLogIfNeeded(eventLogPath, maxBytes, lineBytes);
+  } catch (retryError) {
+    reportEventLogFailure(eventLogPath, 'maintenance-failed', 'rotation', retryError);
+    return false;
+  }
+  return true;
+}
+
+function queueEventLogWrite(eventLogPath: string, line: string, env: NodeJS.ProcessEnv): void {
+  const maxBytes = resolveSessionEventLogMaxBytes(env);
+  const lineBytes = Buffer.byteLength(line, 'utf8');
+  if (lineBytes > Math.min(maxBytes, MAX_QUEUED_BYTES)) {
+    reportEventLogFailure(eventLogPath, 'entry-too-large', 'admission');
+    return;
+  }
+  let queue = pendingEventLogWrites.get(eventLogPath);
+  if (
+    queue &&
+    (queue.entries >= MAX_QUEUED_ENTRIES || queue.bytes + lineBytes > MAX_QUEUED_BYTES)
+  ) {
+    reportEventLogFailure(eventLogPath, 'queue-full', 'admission');
+    return;
+  }
+  if (!queue) {
+    queue = { pending: Promise.resolve(), entries: 0, bytes: 0 };
+    pendingEventLogWrites.set(eventLogPath, queue);
+  }
+  const current = queue;
+  current.entries += 1;
+  current.bytes += lineBytes;
+  current.pending = current.pending
+    .then(async () => {
+      if (!(await prepareEventLogAppend(eventLogPath, maxBytes, lineBytes))) return;
+      try {
+        await fs.promises.appendFile(eventLogPath, line, 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          reportEventLogFailure(eventLogPath, 'append-failed', 'append', error);
+          return;
+        }
+        try {
+          await fs.promises.mkdir(path.dirname(eventLogPath), { recursive: true });
+        } catch (mkdirError) {
+          reportEventLogFailure(eventLogPath, 'maintenance-failed', 'mkdir', mkdirError);
+          return;
+        }
+        try {
+          await fs.promises.appendFile(eventLogPath, line, 'utf8');
+        } catch (retryError) {
+          reportEventLogFailure(eventLogPath, 'append-failed', 'append', retryError);
+        }
+      }
+    })
+    .finally(() => {
+      current.entries -= 1;
+      current.bytes -= lineBytes;
+      if (current.entries === 0) pendingEventLogWrites.delete(eventLogPath);
+    });
 }
 
 export function appendActionEvent(
   eventLogPath: string,
   sessionName: string,
   action: SessionAction,
+  env: NodeJS.ProcessEnv,
 ): void {
-  appendSessionEvent(eventLogPath, sessionName, {
-    kind: 'action.recorded',
-    requestId: getDiagnosticsMeta().requestId,
-    command: action.command,
-    summary: buildActionSummary(action),
-    details: buildActionDetails(action),
-  });
+  appendSessionEvent(
+    eventLogPath,
+    sessionName,
+    {
+      kind: 'action.recorded',
+      requestId: getDiagnosticsMeta().requestId,
+      command: action.command,
+      summary: buildActionSummary(action),
+      details: buildActionDetails(action),
+    },
+    env,
+  );
 }
 
 export function buildRequestStartedEvent(params: { req: DaemonRequest }): SessionEventLogInput {
@@ -201,6 +307,7 @@ export function readSessionEventLog(
     limit,
     events,
     ...(page.nextCursor !== undefined ? { nextCursor: String(page.nextCursor) } : {}),
+    endCursor: String(page.endCursor),
   };
 }
 
@@ -213,9 +320,10 @@ function readSessionEventLogLines(
   files: readonly { path: string; firstLineIndex: number }[],
   cursor: number,
   limit: number,
-): { lines: string[]; nextCursor?: number } {
+): { lines: string[]; nextCursor?: number; endCursor: number } {
   const lines: string[] = [];
   let nextCursor: number | undefined;
+  let lineCount = 0;
   for (const file of files) {
     let lineIndex = file.firstLineIndex;
     scanEventLogLines(file.path, (line) => {
@@ -226,9 +334,12 @@ function readSessionEventLogLines(
       if (lineIndex >= cursor) lines.push(line);
       lineIndex += 1;
     });
+    lineCount = lineIndex;
     if (nextCursor !== undefined) break;
   }
-  return { lines, ...(nextCursor !== undefined ? { nextCursor } : {}) };
+  // A cursor past the end stays where the reader asked to resume; it never moves backward.
+  const endCursor = Math.max(cursor, Math.min(cursor + limit, lineCount));
+  return { lines, ...(nextCursor !== undefined ? { nextCursor } : {}), endCursor };
 }
 
 function normalizeCursor(value: string | undefined): number {

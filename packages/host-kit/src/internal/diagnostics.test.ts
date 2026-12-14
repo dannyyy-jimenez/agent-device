@@ -7,7 +7,11 @@ import {
   flushDiagnosticsToSessionFile,
   registerDiagnosticSensitiveValue,
   withDiagnosticsScope,
+  withDiagnosticTimer,
+  DIAGNOSTIC_STDERR_PREFIX,
+  getDiagnosticsMeta,
 } from './diagnostics.ts';
+import { escapeTerminalText } from '@agent-device/kernel/redaction';
 import { mkdtempForTestSync } from './tmp-dir.fixtures.ts';
 
 test('diagnostics redacts sensitive fields', async () => {
@@ -152,6 +156,40 @@ test('appendDiagnosticLine ensures the log directory once across appended lines'
   }
 });
 
+test('a record names a lease by its fingerprint, and a nested scope keeps the record of its parent', async () => {
+  const logPath = path.join(mkdtempForTestSync('agent-device-diag-lease-'), 'r1.ndjson');
+  const leaseId = 'A1B2C3D4E5F60718293A4B5C6D7E8F90';
+  const recordIds = await withDiagnosticsScope(
+    { session: 'leased', requestId: 'r1', debug: true, logPath, recordId: 'record-1' },
+    async () => {
+      emitDiagnostic({
+        phase: 'leased_session_ended',
+        data: {
+          leaseId,
+          endedLeases: [{ leaseId }],
+          releasedLeaseIds: [leaseId],
+          releaseId: 'r-1',
+        },
+      });
+      const nested = await withDiagnosticsScope(
+        { requestId: 'r1' },
+        () => getDiagnosticsMeta().recordId,
+      );
+      return [getDiagnosticsMeta().recordId, nested];
+    },
+  );
+
+  assert.deepEqual(recordIds, ['record-1', 'record-1']);
+  const record = fs.readFileSync(logPath, 'utf8');
+  assert.equal(record.toLowerCase().includes(leaseId.toLowerCase()), false);
+  assert.deepEqual(JSON.parse(record.split('\n')[0]!).data, {
+    leaseId: 'ff25d238',
+    endedLeases: [{ leaseId: 'ff25d238' }],
+    releasedLeaseIds: ['ff25d238'],
+    releaseId: 'r-1',
+  });
+});
+
 test('a later diagnostics scope recreates a removed log directory', async () => {
   const rootDir = mkdtempForTestSync('agent-device-diag-recreate-');
   const logDir = path.join(rootDir, 'nested');
@@ -173,4 +211,202 @@ test('a later diagnostics scope recreates a removed log directory', async () => 
   } finally {
     mkdirSpy.mockRestore();
   }
+});
+
+for (const startEvent of [undefined, 'start']) {
+  for (const failureKind of ['none', 'throw', 'reject']) {
+    const fails = failureKind !== 'none';
+    test(`diagnostic timer preserves result/error and event contract (start=${startEvent}, failure=${failureKind})`, async () => {
+      const logPath = path.join(mkdtempForTestSync('diagnostic-timer-'), 'request.ndjson');
+      const failure = new Error('fixture phase failure');
+      const result = { prepared: true };
+      await withDiagnosticsScope({ logPath, flushOnSuccess: true }, async () => {
+        const timed = withDiagnosticTimer(
+          'fixture_phase',
+          () => {
+            if (failureKind === 'throw') throw failure;
+            if (failureKind === 'reject') return Promise.reject(failure);
+            return Promise.resolve(result);
+          },
+          { timeoutMs: 100 },
+          startEvent,
+        );
+        if (fails) await assert.rejects(timed, (error: unknown) => error === failure);
+        else assert.equal(await timed, result);
+        flushDiagnosticsToSessionFile();
+      });
+      const rows = fs
+        .readFileSync(logPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      assert.deepEqual(
+        rows.map((row) => [row.phase, row.level, row.data.event]),
+        [
+          ...(startEvent ? [['fixture_phase', 'info', 'start']] : []),
+          ['fixture_phase', fails ? 'error' : 'info', startEvent ? 'settled' : undefined],
+        ],
+      );
+      assert.equal(rows.at(-1).data.timeoutMs, 100);
+      assert.ok(rows.at(-1).durationMs >= 0);
+      assert.equal(rows.at(-1).data.error, fails && !startEvent ? failure.message : undefined);
+    });
+  }
+}
+
+test.each([false, true])('diagnostics preserve bigint precision with debug=%s', async (debug) => {
+  const logPath = path.join(mkdtempForTestSync('agent-device-diag-bigint-'), 'events.ndjson');
+  await withDiagnosticsScope({ debug, logPath }, async () => {
+    emitDiagnostic({
+      phase: 'owner_shutdown_failed',
+      data: {
+        observedAtNs: 9_007_199_254_740_993n,
+        samples: [1n, 42n],
+        authorization: 'Bearer secret',
+      },
+    });
+    assert.equal(flushDiagnosticsToSessionFile({ force: true })?.path, logPath);
+  });
+  const rows = fs
+    .readFileSync(logPath, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0].data, {
+    observedAtNs: '9007199254740993',
+    samples: ['1', '42'],
+    authorization: '[REDACTED]',
+  });
+});
+
+test.each(['toJSON', 'getter'] as const)(
+  'diagnostic %s failure cannot escape emission',
+  async (fault) => {
+    const evidence =
+      fault === 'toJSON'
+        ? {
+            toJSON: () => {
+              throw new Error('serialization hook failed');
+            },
+          }
+        : Object.defineProperty({}, 'value', {
+            enumerable: true,
+            get() {
+              throw new Error('diagnostic getter failed');
+            },
+          });
+    const logPath = path.join(mkdtempForTestSync('agent-device-diag-invalid-'), 'events.ndjson');
+    await withDiagnosticsScope({ debug: true, logPath }, async () => {
+      assert.doesNotThrow(() =>
+        emitDiagnostic({ phase: 'owner_shutdown_failed', data: { evidence } }),
+      );
+      assert.equal(flushDiagnosticsToSessionFile({ force: true })?.path, logPath);
+    });
+    const rows = fs
+      .readFileSync(logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(
+      rows.map(({ phase, data }) => ({ phase, data })),
+      [{ phase: 'owner_shutdown_failed', data: { reason: 'diagnostic-data-unserializable' } }],
+    );
+  },
+);
+
+test.each([false, true])(
+  'invalid data preserves following diagnostic events with debug=%s',
+  async (debug) => {
+    const logPath = path.join(mkdtempForTestSync('agent-device-diag-following-'), 'events.ndjson');
+    await withDiagnosticsScope({ debug, logPath }, async () => {
+      emitDiagnostic({
+        phase: 'bad_metadata',
+        data: {
+          toJSON: () => {
+            throw new Error('serialization hook failed');
+          },
+        },
+      });
+      emitDiagnostic({ phase: 'request_failed', data: { reason: 'original-refusal' } });
+      assert.equal(flushDiagnosticsToSessionFile({ force: true })?.path, logPath);
+    });
+    const rows = fs
+      .readFileSync(logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(
+      rows.map(({ phase, data }) => ({ phase, data })),
+      [
+        { phase: 'bad_metadata', data: { reason: 'diagnostic-data-unserializable' } },
+        { phase: 'request_failed', data: { reason: 'original-refusal' } },
+      ],
+    );
+  },
+);
+
+test.each([
+  [false, false],
+  [false, true],
+  [true, false],
+] as const)(
+  'bigint sensitive literals are redacted (debug=%s, late registration=%s)',
+  async (debug, late) => {
+    const secret = '9007199254740993';
+    const logPath = path.join(
+      mkdtempForTestSync('agent-device-diag-bigint-secret-'),
+      'events.ndjson',
+    );
+    await withDiagnosticsScope({ debug, logPath }, async () => {
+      if (!late) registerDiagnosticSensitiveValue(secret);
+      emitDiagnostic({
+        phase: 'owner_shutdown_failed',
+        data: {
+          direct: 9_007_199_254_740_993n,
+          nested: [4_290_071_992_547_409_937n],
+          generated: { toJSON: () => 9_007_199_254_740_993n },
+        },
+      });
+      if (late) registerDiagnosticSensitiveValue(secret);
+      assert.equal(flushDiagnosticsToSessionFile({ force: true })?.path, logPath);
+    });
+    const raw = fs.readFileSync(logPath, 'utf8');
+    assert.equal(raw.includes(secret), false);
+    const rows = raw
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(rows[0].data, {
+      direct: '[REDACTED]',
+      nested: ['42[REDACTED]7'],
+      generated: '[REDACTED]',
+    });
+  },
+);
+
+test('a --debug diagnostic with no log path is written to stderr escaped and still parses', async () => {
+  let stderr = '';
+  const write = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => {
+    stderr += String(chunk);
+    return true;
+  });
+  try {
+    await withDiagnosticsScope({ debug: true }, () => {
+      emitDiagnostic({
+        level: 'warn',
+        phase: 'cli_parse_failed',
+        data: { argument: 'bad\u009b\u007f' },
+      });
+    });
+  } finally {
+    write.mockRestore();
+  }
+
+  const line = stderr.split('\n').find((candidate) => candidate.includes('cli_parse_failed')) ?? '';
+  assert.equal(escapeTerminalText(line), line);
+  const parsed = JSON.parse(line.slice(DIAGNOSTIC_STDERR_PREFIX.length)) as {
+    data?: { argument?: string };
+  };
+  assert.equal(parsed.data?.argument, 'bad\u009b\u007f');
 });

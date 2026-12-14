@@ -1,16 +1,23 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import os from 'node:os';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+
 import path from 'node:path';
 import { test } from 'vitest';
+import { isCommandTimeoutError } from '@agent-device/host-kit/command';
 import { createSnapshotSourceHost } from './host.ts';
-import { ensureSnapshotBridgeBinary } from './cache.ts';
+import { buildSnapshotBridgeCompileArgv, ensureSnapshotBridgeBinary } from './cache.ts';
+import { SNAPSHOT_BRIDGE_SOURCE_FILENAMES } from './cache-identity.ts';
+import { SnapshotSourceError } from '@agent-device/capture-kit/snapshot-source-channel';
 import { createSnapshotSourceDeadline } from './deadline.ts';
 import { DEFAULT_SNAPSHOT_SOURCE_LIMITS } from './limits.ts';
 import type { SnapshotSourceHost } from './types.ts';
+import { execKillTimeoutError } from '../native-build/__tests__/exec-timeout-fixture.ts';
+import { mkdtempForTest } from '../__tests__/tmp-dir.ts';
+import { SW_VERS_OUTPUT } from '../native-build/__tests__/sw-vers-fixture.ts';
+import { createLiveTestHostEnvironment } from '@agent-device/test-kit';
 
 test('snapshot bridge preparation is cold-once, atomic, and invalidates corrupt or stale entries', async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'agent-device-snapshot-source-'));
+  const root = await mkdtempForTest('agent-device-snapshot-source-');
   const sourceRoot = path.join(root, 'source');
   const cacheRoot = path.join(root, 'cache');
   await writeFile(path.join(root, 'placeholder'), 'unused');
@@ -18,9 +25,14 @@ test('snapshot bridge preparation is cold-once, atomic, and invalidates corrupt 
   await (await import('@agent-device/host-kit/host-file')).ensureHostDirectory(sourceRoot);
   await writeFile(sourceFile, 'native source v1');
   await writeFile(path.join(sourceRoot, 'SnapshotBridgeRuntime.m'), 'native runtime v1');
+  await writeFile(path.join(sourceRoot, 'SnapshotBridgeRequest.h'), 'native runtime v1');
+  await writeFile(path.join(sourceRoot, 'SnapshotBridgeRequest.m'), 'native runtime v1');
   await writeFile(path.join(sourceRoot, 'SnapshotBridgeRuntime.h'), 'native header v1');
   await writeFile(path.join(sourceRoot, 'SnapshotBridgeCapture.h'), 'native header v1');
   await writeFile(path.join(sourceRoot, 'SnapshotBridgeCapture.m'), 'native header v1');
+  await writeFile(path.join(sourceRoot, 'SnapshotBridgeSurfaceHosts.h'), 'surface host source');
+  await writeFile(path.join(sourceRoot, 'SnapshotBridgeSurfaceHosts.m'), 'surface host source');
+  await writeFile(path.join(sourceRoot, 'ForegroundApplicationGeometry.h'), 'shared rule v1');
 
   let builds = 0;
   let xcodeVersion = 'Xcode 16.4\nBuild version 16F6';
@@ -105,6 +117,21 @@ test('snapshot bridge preparation is cold-once, atomic, and invalidates corrupt 
     assert.notEqual(sourceChanged.sourceHash, first.sourceHash);
     assert.equal(builds, 3);
 
+    // The shared full-screen header is compiled into the bridge (SnapshotBridgeRuntime.m includes
+    // it), so changing only the header must bust the cache — a build kept across a rule edit would
+    // ship the old refusal from bytes the fingerprint never read.
+    await writeFile(path.join(sourceRoot, 'ForegroundApplicationGeometry.h'), 'shared rule v2');
+    const headerChanged = await ensureSnapshotBridgeBinary({
+      host,
+      runtime: 'iOS 26.2',
+      limits: DEFAULT_SNAPSHOT_SOURCE_LIMITS,
+      deadline: testDeadline(),
+      sourceRoot,
+      cacheRoot,
+    });
+    assert.notEqual(headerChanged.sourceHash, sourceChanged.sourceHash);
+    assert.equal(builds, 4);
+
     xcodeVersion = 'Xcode 16.5\nBuild version 16F5';
     const toolchainChanged = await ensureSnapshotBridgeBinary({
       host,
@@ -115,22 +142,69 @@ test('snapshot bridge preparation is cold-once, atomic, and invalidates corrupt 
       cacheRoot,
     });
     assert.notEqual(toolchainChanged.cacheKey, sourceChanged.cacheKey);
-    assert.equal(builds, 4);
+    assert.equal(builds, 5);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('the runtime clang build never uses -Werror', () => {
+  const argv = buildSnapshotBridgeCompileArgv({
+    architecture: 'arm64',
+    sourceRoot: '',
+    outputPath: '',
+  });
+  assert.ok(!argv.includes('-Werror'));
+});
+
+test('the bridge source root resolves at the project root and otherwise reports native-source-missing', async () => {
+  const root = await mkdtempForTest('agent-device-snapshot-source-root-');
+  const bridgeRoot = path.join(root, 'apple', 'snapshot-bridge');
+  await mkdir(bridgeRoot, { recursive: true });
+  for (const name of SNAPSHOT_BRIDGE_SOURCE_FILENAMES) {
+    await writeFile(path.join(bridgeRoot, name), 'native source');
+  }
+  const host = createFakeBuildHost('binary');
+  const options = {
+    host,
+    runtime: 'iOS 26.2',
+    limits: DEFAULT_SNAPSHOT_SOURCE_LIMITS,
+    deadline: testDeadline(),
+    cacheRoot: path.join(root, 'cache'),
+  };
+
+  try {
+    const prepared = await ensureSnapshotBridgeBinary({
+      ...options,
+      host: { ...host, projectRoot: () => root },
+    });
+    assert.ok(prepared.path);
+
+    await assert.rejects(
+      ensureSnapshotBridgeBinary({
+        ...options,
+        host: { ...host, projectRoot: () => path.join(root, 'empty') },
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof SnapshotSourceError);
+        assert.equal(error.failureKind, 'unsupported');
+        assert.equal(error.failureCode, 'native-source-missing');
+        return true;
+      },
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
 test('concurrent snapshot bridge preparation publishes one cache entry', async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'agent-device-snapshot-source-concurrent-'));
+  const root = await mkdtempForTest('agent-device-snapshot-source-concurrent-');
   const sourceRoot = path.join(root, 'source');
   const cacheRoot = path.join(root, 'cache');
   await (await import('@agent-device/host-kit/host-file')).ensureHostDirectory(sourceRoot);
-  await writeFile(path.join(sourceRoot, 'SnapshotBridge.m'), 'native source');
-  await writeFile(path.join(sourceRoot, 'SnapshotBridgeRuntime.m'), 'native runtime');
-  await writeFile(path.join(sourceRoot, 'SnapshotBridgeRuntime.h'), 'native header');
-  await writeFile(path.join(sourceRoot, 'SnapshotBridgeCapture.h'), 'native header');
-  await writeFile(path.join(sourceRoot, 'SnapshotBridgeCapture.m'), 'native header');
+  for (const name of SNAPSHOT_BRIDGE_SOURCE_FILENAMES) {
+    await writeFile(path.join(sourceRoot, name), 'native source');
+  }
   let builds = 0;
   const host = createFakeBuildHost(async () => {
     builds += 1;
@@ -160,15 +234,13 @@ test('concurrent snapshot bridge preparation publishes one cache entry', async (
 });
 
 test('an aborted cache waiter does not cancel an independent preparation', async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'agent-device-snapshot-source-abort-'));
+  const root = await mkdtempForTest('agent-device-snapshot-source-abort-');
   const sourceRoot = path.join(root, 'source');
   const cacheRoot = path.join(root, 'cache');
   await (await import('@agent-device/host-kit/host-file')).ensureHostDirectory(sourceRoot);
-  await writeFile(path.join(sourceRoot, 'SnapshotBridge.m'), 'native source');
-  await writeFile(path.join(sourceRoot, 'SnapshotBridgeRuntime.m'), 'native runtime');
-  await writeFile(path.join(sourceRoot, 'SnapshotBridgeRuntime.h'), 'native header');
-  await writeFile(path.join(sourceRoot, 'SnapshotBridgeCapture.h'), 'native header');
-  await writeFile(path.join(sourceRoot, 'SnapshotBridgeCapture.m'), 'native header');
+  for (const name of SNAPSHOT_BRIDGE_SOURCE_FILENAMES) {
+    await writeFile(path.join(sourceRoot, name), 'native source');
+  }
   let builds = 0;
   let buildStarted!: () => void;
   const started = new Promise<void>((resolve) => {
@@ -211,6 +283,102 @@ test('an aborted cache waiter does not cancel an independent preparation', async
   }
 });
 
+test('a bridge build that failed is reported over a cache lock that could not be given back', async () => {
+  const root = await mkdtempForTest('agent-device-snapshot-source-build-failure-');
+  const sourceRoot = path.join(root, 'source');
+  const cacheRoot = path.join(root, 'cache');
+  await (await import('@agent-device/host-kit/host-file')).ensureHostDirectory(sourceRoot);
+  for (const name of SNAPSHOT_BRIDGE_SOURCE_FILENAMES) {
+    await writeFile(path.join(sourceRoot, name), 'native source');
+  }
+  const buildHost = createFakeBuildHost('unused');
+  const host: SnapshotSourceHost = {
+    ...buildHost,
+    run: async (command, args, options) => {
+      if (command !== 'xcrun' || !args.includes('clang')) {
+        return await buildHost.run(command, args, options);
+      }
+      // The lock beside the cache entry loses its record while the build runs, so the release
+      // that follows cannot prove ownership; the build itself fails.
+      const lockDir = (await readdir(cacheRoot)).find((entry) => entry.endsWith('.lock'));
+      assert.ok(lockDir, 'the build runs under the cache lock');
+      const ownerFile = path.join(cacheRoot, lockDir, 'owner.json');
+      await rm(ownerFile);
+      await mkdir(ownerFile);
+      return { stdout: '', stderr: 'clang: error: build failed', exitCode: 1 };
+    },
+  };
+
+  try {
+    await assert.rejects(
+      ensureSnapshotBridgeBinary({
+        host,
+        runtime: 'iOS 26.2',
+        limits: DEFAULT_SNAPSHOT_SOURCE_LIMITS,
+        deadline: testDeadline(),
+        sourceRoot,
+        cacheRoot,
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof SnapshotSourceError);
+        assert.equal(error.failureKind, 'unsupported');
+        assert.equal(error.failureCode, 'native-build-failed');
+        return true;
+      },
+    );
+    // The release really could not verify itself: the lock is still standing.
+    assert.ok((await readdir(cacheRoot)).some((entry) => entry.endsWith('.lock')));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('a compile exec killed at its budget reports the bridge build, not the exec layer', async () => {
+  const root = await mkdtempForTest('agent-device-snapshot-source-build-stall-');
+  const sourceRoot = path.join(root, 'source');
+  const cacheRoot = path.join(root, 'cache');
+  await (await import('@agent-device/host-kit/host-file')).ensureHostDirectory(sourceRoot);
+  for (const name of SNAPSHOT_BRIDGE_SOURCE_FILENAMES) {
+    await writeFile(path.join(sourceRoot, name), 'native source');
+  }
+  const buildHost = createFakeBuildHost('binary');
+  let compileTimeoutMs = 0;
+  const host: SnapshotSourceHost = {
+    ...buildHost,
+    run: async (command, args, options) => {
+      if (command !== 'xcrun' || !args.includes('clang')) {
+        return await buildHost.run(command, args, options);
+      }
+      compileTimeoutMs = options?.timeoutMs ?? 0;
+      throw await execKillTimeoutError();
+    },
+  };
+
+  try {
+    await assert.rejects(
+      ensureSnapshotBridgeBinary({
+        host,
+        runtime: 'iOS 26.2',
+        limits: DEFAULT_SNAPSHOT_SOURCE_LIMITS,
+        deadline: testDeadline(120_000),
+        sourceRoot,
+        cacheRoot,
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof SnapshotSourceError);
+        assert.equal(error.failureKind, 'timeout');
+        assert.equal(error.failureCode, 'native-build-stalled');
+        assert.ok(compileTimeoutMs > 0, 'the compile exec ran and was killed at its budget');
+        assert.equal(error.details?.timeoutMs, compileTimeoutMs, 'says the budget the compile hit');
+        assert.ok(isCommandTimeoutError(error.cause), 'keeps the exec layer kill as the cause');
+        return true;
+      },
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 async function expectRejectedCancellation(value: Promise<unknown>): Promise<void> {
   await assert.rejects(value, (error: unknown) => {
     return (
@@ -232,9 +400,10 @@ function createFakeBuildHost(
   binary: string | (() => string | Promise<string>),
   getXcode: () => string = () => 'Xcode 16.4\nBuild version 16F6',
 ): SnapshotSourceHost {
-  const real = createSnapshotSourceHost();
+  const real = createSnapshotSourceHost(createLiveTestHostEnvironment());
   return {
     ...real,
+    cpuArch: async () => 'arm64',
     run: async (command, args) => {
       if (command === 'xcrun' && args.includes('clang')) {
         const outputPath = args.at(-1)!;
@@ -243,15 +412,7 @@ function createFakeBuildHost(
         return { stdout: '', stderr: '', exitCode: 0 };
       }
       const stdout =
-        command === 'xcodebuild'
-          ? getXcode()
-          : command === 'sw_vers'
-            ? args.includes('-buildVersion')
-              ? '24G90'
-              : '15.6'
-            : command === 'uname'
-              ? 'arm64'
-              : '26.2';
+        command === 'xcodebuild' ? getXcode() : command === 'sw_vers' ? SW_VERS_OUTPUT : '26.2';
       return { stdout, stderr: '', exitCode: 0 };
     },
   };

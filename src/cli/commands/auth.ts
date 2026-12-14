@@ -1,22 +1,40 @@
-import { resolveDaemonPaths } from '../../daemon/config.ts';
+import { resolveDaemonPaths } from '@agent-device/daemon-contracts/daemon-resolution';
 import { AppError } from '@agent-device/kernel/errors';
 import { loginWithDeviceAuth, removeCliSession, summarizeCliSession } from '../auth-session.ts';
+import { readReusableCliSession } from '../auth-session-reuse.ts';
 import { writeCommandOutput } from './shared.ts';
 import type { ClientCommandHandler } from './router-types.ts';
 
-export const authCommand: ClientCommandHandler = async ({ positionals, flags }) => {
+export const authCommand: ClientCommandHandler = async ({ positionals, flags, host }) => {
   const subcommand = positionals[0] ?? 'status';
-  const stateDir = resolveDaemonPaths(flags.stateDir).baseDir;
+  const stateDir = resolveDaemonPaths(flags.stateDir, {
+    cwd: host.cwd,
+    env: host.env,
+  }).baseDir;
   if (subcommand === 'status') {
     const status = summarizeCliSession({ stateDir });
     await writeCommandOutput(flags, status, () => renderAuthStatus(status));
     return true;
   }
   if (subcommand === 'login') {
+    const existing = flags.force
+      ? undefined
+      : await readReusableCliSession({ stateDir, env: host.env, flags });
+    if (existing) {
+      const data = { ...existing, alreadyAuthenticated: true };
+      await writeCommandOutput(flags, data, () =>
+        [
+          `Already authenticated with cloud CLI session${existing.accountId ? ` for account ${existing.accountId}` : ''}.`,
+          'Run agent-device auth login --force to sign in again.',
+        ].join('\n'),
+      );
+      return true;
+    }
     const login = await loginWithDeviceAuth({
       stateDir,
       flags,
       commandLabel: 'agent-device auth login',
+      env: host.env,
     });
     const data = {
       authenticated: true,
@@ -32,7 +50,7 @@ export const authCommand: ClientCommandHandler = async ({ positionals, flags }) 
     return true;
   }
   if (subcommand === 'logout') {
-    const removed = removeCliSession({ stateDir });
+    const removed = await removeCliSession({ stateDir });
     await writeCommandOutput(flags, { authenticated: false, removed }, () =>
       removed ? 'Removed stored cloud CLI session.' : 'No stored cloud CLI session.',
     );

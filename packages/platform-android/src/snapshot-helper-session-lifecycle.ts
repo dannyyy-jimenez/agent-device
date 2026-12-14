@@ -1,15 +1,20 @@
 /**
  * Who owns the device's UiAutomation right now, and how that ownership starts and ends.
  *
- * Android permits ONE UiAutomation owner, so a live helper session is device-exclusive state: this
- * module is the only place that starts one, hands it out, and retires it. Commands run OVER a
- * session (snapshot capture, gestures) live in `snapshot-helper-session.ts`; they acquire through
- * here and never reach the registry themselves.
+ * `am instrument` force-stops whatever is already instrumenting the helper package, so a live helper
+ * session is device-exclusive state: this module is the only place that starts one, hands it out, and
+ * retires it. Commands run OVER a session (snapshot capture, gestures) live in
+ * `snapshot-helper-session.ts`; they acquire through here and never reach the registry themselves.
  */
 import type { AndroidAdbProcess } from './adb-executor.ts';
+import {
+  recordInstrumentationProcess,
+  type AndroidInstrumentationProcessRecord,
+} from './instrumentation-helper.ts';
+import { runtimeSlot } from '@agent-device/host-kit/runtime-slots';
 import { requireAndroidAdbHost } from './adb-host.ts';
 import type { DeviceInfo } from '@agent-device/kernel/device';
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
 import { emitDiagnostic } from '@agent-device/host-kit/diagnostics';
 import {
   androidAdbForwardsDeviceExitStatus,
@@ -17,6 +22,7 @@ import {
 } from './adb-shell-protocol.ts';
 import type {
   AndroidAdbExecutor,
+  AndroidHelperSessionScope,
   AndroidSnapshotHelperCaptureOptions,
 } from './snapshot-helper-types.ts';
 import {
@@ -26,6 +32,7 @@ import {
 } from './snapshot-helper-capture.ts';
 import {
   allocateAndroidSnapshotHelperSessionPort,
+  androidSnapshotHelperSessionLaunchArgs,
   isAndroidSnapshotHelperSessionCommandAcknowledged,
   sendAndroidSnapshotHelperSessionCommand,
   waitForAndroidSnapshotHelperSessionReady,
@@ -35,27 +42,42 @@ import {
   ANDROID_SNAPSHOT_HELPER_DEVICE_RETIREMENT_TIMEOUT_MS,
   ANDROID_SNAPSHOT_HELPER_HOST_PROCESS_EXIT_GRACE_MS,
   getAndroidSnapshotHelperSessionDeviceKey,
-  isAndroidSnapshotHelperRetirementUnconfirmedError,
+  hasAndroidSnapshotHelperProcessEnded,
   observeAndroidSnapshotHelperProcessExit,
-  quarantineAndroidSnapshotHelperRetirement,
   recoverAndroidSnapshotHelperRetirement,
+  recordAndroidSnapshotHelperRelease,
   resetAndroidSnapshotHelperRetirements,
+  settleAndroidSnapshotHelperRetirement,
   settleAndroidSnapshotHelperSessionCleanup,
   stopAndroidSnapshotHelperHostProcess,
   waitForAndroidSnapshotHelperProcessExit,
 } from './snapshot-helper-retirement.ts';
 
-const SESSION_READY_TIMEOUT_MS = 10_000;
 const SESSION_STOP_TIMEOUT_MS = 1_000;
 // SnapshotInstrumentation.finishSafely can spend up to 10 seconds waiting for Android to finish
 // connecting UiAutomation. Let an acknowledged quit complete that release before force-killing adb.
 const SESSION_GRACEFUL_EXIT_TIMEOUT_MS = 11_000;
 const SESSION_PROCESS_EXIT_TIMEOUT_MS = 2_000;
-// Persistent capture is an optimization before the required one-shot path. Keep its native and
-// transport budgets shorter so a wedged UiAutomation connection leaves time for a clean fallback.
+// Persistent capture is an optimization before the required one-shot path. Its native budget only
+// bounds the UiAutomation connect wait, so it stays short: a wedged connection must leave time for
+// a clean fallback. The traversal itself is unbounded device-side and gets its own share of the
+// helper-command budget (`resolveAndroidSnapshotHelperSessionBudgetMs`) rather than a fixed guess.
 const SESSION_CAPTURE_TIMEOUT_MS = 2_000;
 const SESSION_REQUEST_OVERHEAD_MS = 3_000;
 const FORWARD_TIMEOUT_MS = 5_000;
+// A helper that cannot start spends its whole start budget failing, and the one-shot transport that
+// answers afterwards still has to run. Retrying that on the very next command is what made commands
+// on the slow hosts of #2553 take roughly twice as long, so a failed start or session capture keeps
+// the persistent path away for at least this long.
+const SESSION_RETRY_FLOOR_MS = 10_000;
+// …and for no longer than this, however long the failure took. The floor keeps a burst of commands
+// from re-paying an instant failure; the ceiling keeps a host whose helper is simply broken from
+// being written off for longer than a working session would have lasted.
+const SESSION_RETRY_CEILING_MS = 60_000;
+const SNAPSHOT_HELPER_OWNERSHIP_REASONS = {
+  // The helper changed or ended before a non-owning read could use its admitted identity.
+  identityMismatch: { reason: 'android-snapshot-helper-ownership-mismatch' },
+} as const satisfies ReasonTable<'android snapshot helper ownership'>;
 
 export type AndroidSnapshotHelperSessionHelperIdentity = {
   packageName: string;
@@ -70,10 +92,15 @@ export type AndroidSnapshotHelperSession = {
   deviceKey: string;
   helper: AndroidSnapshotHelperSessionHelperIdentity;
   port: number;
+  /** The secret the helper printed at readiness; it proves each connection, and nothing logs it. */
+  secret: Buffer;
   adb: AndroidAdbExecutor;
   process: AndroidAdbProcess;
+  /** What the helper process printed and how it ended, for a session that dies on its own. */
+  processRecord: AndroidInstrumentationProcessRecord;
   startedAtMs: number;
   capturedCount: number;
+  commands: ReadonlySet<string>;
 };
 
 /** A session this caller may run commands on, with the budgets it was started under. */
@@ -83,8 +110,80 @@ export type AndroidSnapshotHelperSessionAcquisition = {
   deviceKey: string;
 };
 
-const sessions = new Map<string, AndroidSnapshotHelperSession>();
-const disabledSessionIdentities = new Map<string, string>();
+const sessionsSlot = Symbol('androidSnapshotHelperSessions');
+const sessions = (): Map<string, AndroidSnapshotHelperSession> =>
+  runtimeSlot(sessionsSlot, () => new Map<string, AndroidSnapshotHelperSession>());
+/**
+ * Capture identity → when this process may start that helper again after a failed start or a failed
+ * session capture. Every entry here is timed, except a build whose reused session went silent twice,
+ * which stays one-shot until reset.
+ */
+const failedSessionsSlot = Symbol('androidSnapshotHelperFailedSessions');
+const failedSessions = (): Map<string, number> =>
+  runtimeSlot(failedSessionsSlot, () => new Map<string, number>());
+/** Capture identities whose reused session went silent and has not answered a reused capture since. */
+const silentReusedSessionsSlot = Symbol('androidSnapshotHelperSilentReusedSessions');
+const silentReusedSessions = (): Set<string> =>
+  runtimeSlot(silentReusedSessionsSlot, () => new Set<string>());
+
+/**
+ * Device key → the operations holding the device and the session generation that was live when the
+ * first of them began. Concurrent and nested operations share one hold.
+ */
+type AndroidSnapshotHelperOperationHold = {
+  holders: number;
+  foundGeneration: AndroidSnapshotHelperSession | undefined;
+};
+const operationHoldsSlot = Symbol('androidSnapshotHelperOperationHolds');
+const operationHolds = (): Map<string, AndroidSnapshotHelperOperationHold> =>
+  runtimeSlot(operationHoldsSlot, () => new Map<string, AndroidSnapshotHelperOperationHold>());
+
+/**
+ * Runs one backend operation as an owner of the session generation its captures start. Inside the
+ * hold, each capture is still a fresh read, but it reuses the held generation instead of releasing
+ * it. Other commands on the device piggyback on the held generation as on any live session; the
+ * operation's own input dispatch decides whether it uses it. Operations that overlap on one device, nested or concurrent, share the hold: the last
+ * holder to return or throw stops the generation the holders started. A generation that was live
+ * when the hold began belongs to another owner and keeps running.
+ */
+export async function holdAndroidSnapshotHelperSessionForOperation<T>(
+  deviceKey: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const hold = operationHolds().get(deviceKey) ?? {
+    holders: 0,
+    foundGeneration: sessions().get(deviceKey),
+  };
+  hold.holders += 1;
+  operationHolds().set(deviceKey, hold);
+  try {
+    return await operation();
+  } finally {
+    hold.holders -= 1;
+    if (hold.holders === 0 && operationHolds().get(deviceKey) === hold) {
+      operationHolds().delete(deviceKey);
+      const current = sessions().get(deviceKey);
+      if (current && current !== hold.foundGeneration) {
+        await stopAndroidSnapshotHelperSession(deviceKey);
+      }
+    }
+  }
+}
+
+/** A capture can start a helper without taking over an existing generation. */
+export async function resolveAndroidSnapshotHelperCaptureOwnership(
+  deviceKey: string,
+  capture: { transient: boolean; helperSessionScope?: AndroidHelperSessionScope },
+): Promise<{ ownsHelperSession: boolean; releaseHelperSession: boolean }> {
+  const daemonOwnsHelper = capture.helperSessionScope === 'daemon-session' && !capture.transient;
+  if (daemonOwnsHelper) return { ownsHelperSession: true, releaseHelperSession: false };
+
+  const ownsHelperSession = (await getLiveAndroidSnapshotHelperSession(deviceKey)) === undefined;
+  return {
+    ownsHelperSession,
+    releaseHelperSession: ownsHelperSession && !operationHolds().has(deviceKey),
+  };
+}
 
 /**
  * Starts (or reuses) the session without capturing, so a helper-backed read that is not a snapshot
@@ -107,18 +206,36 @@ export async function acquireAndroidSnapshotHelperSession(
     adb: options.adb,
     signal: options.signal,
   });
-  if (!isAndroidSnapshotHelperSessionEnabled() || !options.adbProvider?.spawn) {
+  if (!isAndroidSnapshotHelperSessionEnabled()) {
+    emitDiagnostic({
+      phase: 'android_snapshot_helper_session_acquisition',
+      data: { outcome: 'disabled' },
+    });
     return undefined;
   }
-  const resolved = resolvePersistentSessionCaptureOptions(
-    resolveAndroidSnapshotHelperCaptureOptions(options),
-  );
-  const identity = createSessionIdentity(deviceKey, resolved, options);
+  if (!options.adbProvider?.spawn) {
+    emitDiagnostic({
+      phase: 'android_snapshot_helper_session_acquisition',
+      data: { outcome: 'spawn-unavailable' },
+    });
+    return undefined;
+  }
+  const callerResolved = resolveAndroidSnapshotHelperCaptureOptions(options);
+  const resolved = resolveAndroidSnapshotHelperSessionCaptureOptions(callerResolved);
+  const build = {
+    deviceKey,
+    packageName: resolved.packageName,
+    runner: resolved.runner,
+    helperVersion: options.helperVersion,
+    helperVersionCode: options.helperVersionCode,
+    helperSha256: options.helperSha256,
+  };
   const session = await resolveAndroidSnapshotHelperSession({
     deviceKey,
-    identity,
+    identity: createSessionIdentity(build, resolved),
     options,
     resolved,
+    startBudgetMs: resolveAndroidSnapshotHelperSessionBudgetMs(callerResolved.commandTimeoutMs),
   });
   return session ? { session, resolved, deviceKey } : undefined;
 }
@@ -127,10 +244,15 @@ export async function acquireAndroidSnapshotHelperSession(
  * The live session for a device, or `undefined` when none is running. Commands that may only
  * piggyback on an existing session — never start one — read ownership through this.
  */
-export function getLiveAndroidSnapshotHelperSession(
+export async function getLiveAndroidSnapshotHelperSession(
   deviceKey: string,
-): AndroidSnapshotHelperSession | undefined {
-  return sessions.get(deviceKey);
+): Promise<AndroidSnapshotHelperSession | undefined> {
+  const session = sessions().get(deviceKey);
+  if (session && hasAndroidSnapshotHelperProcessEnded(session.process)) {
+    await stopAndroidSnapshotHelperSession(deviceKey, { force: true });
+    return undefined;
+  }
+  return session;
 }
 
 async function resolveAndroidSnapshotHelperSession(params: {
@@ -138,42 +260,171 @@ async function resolveAndroidSnapshotHelperSession(params: {
   identity: string;
   options: AndroidSnapshotHelperCaptureOptions;
   resolved: AndroidSnapshotHelperResolvedCaptureOptions;
+  startBudgetMs: number;
 }): Promise<AndroidSnapshotHelperSession | undefined> {
-  const { deviceKey, identity, options, resolved } = params;
-  if (disabledSessionIdentities.get(deviceKey) === identity) {
+  if (isAndroidSnapshotHelperSessionBackedOff(params.identity)) {
+    emitDiagnostic({
+      phase: 'android_snapshot_helper_session_acquisition',
+      data: { outcome: 'backed-off' },
+    });
     return undefined;
   }
-  let session = sessions.get(deviceKey);
-  if (session && session.identity !== identity) {
-    await stopAndroidSnapshotHelperSession(deviceKey);
-    session = undefined;
+  if (params.options.ownsHelperSession === false) {
+    const live = sessions().get(params.deviceKey);
+    if (live && isReusableAndroidSnapshotHelperSession(live, params.identity)) return live;
+    throw new AppError(
+      'COMMAND_FAILED',
+      'The active Android helper belongs to another capture identity.',
+      {
+        reason: SNAPSHOT_HELPER_OWNERSHIP_REASONS.identityMismatch.reason,
+      },
+    );
   }
-  if (!session) {
-    try {
-      session = await startAndroidSnapshotHelperSession({
-        deviceKey,
-        identity,
-        options,
-        resolved,
-      });
-    } catch (error) {
-      options.signal?.throwIfAborted();
-      disabledSessionIdentities.set(deviceKey, identity);
-      emitDiagnostic({
-        level: 'warn',
-        phase: 'android_snapshot_helper_session_disabled',
-        data: {
-          deviceKey,
-          reason: error instanceof Error ? error.message : String(error),
-        },
-      });
-      if (isAndroidSnapshotHelperRetirementUnconfirmedError(error)) {
-        throw error;
-      }
-      return undefined;
-    }
-  }
+  await retireUnusableAndroidSnapshotHelperSession(params.deviceKey, params.identity);
+  const existing = sessions().get(params.deviceKey);
+  const session = existing ?? (await tryStartAndroidSnapshotHelperSession(params));
+  emitDiagnostic({
+    phase: 'android_snapshot_helper_session_acquisition',
+    data: { outcome: existing ? 'reused' : session ? 'created' : 'start-failed' },
+  });
   return session;
+}
+
+/** Drops a cached session this command cannot write to, so only its forward is left behind. */
+async function retireUnusableAndroidSnapshotHelperSession(
+  deviceKey: string,
+  identity: string,
+): Promise<void> {
+  const cached = sessions().get(deviceKey);
+  if (!cached || isReusableAndroidSnapshotHelperSession(cached, identity)) return;
+  // A process that already exited cannot answer the forwarded port, so there is nothing left to ask
+  // it to quit gracefully.
+  await stopAndroidSnapshotHelperSession(deviceKey, {
+    force: hasAndroidSnapshotHelperProcessEnded(cached.process),
+  });
+}
+
+/**
+ * Starts the helper, or answers `undefined` for a start that failed. A start that failed is not a
+ * command that failed — the caller answers with the one-shot transport. Any failure earns the same
+ * timed backoff under the capture identity, so a burst of commands does not re-pay a slow failure.
+ * An older helper refuses the versioned session mode at launch, so its start fails here like any
+ * other and later commands stay one-shot until the backoff expires. No answer marks a build for good.
+ */
+async function tryStartAndroidSnapshotHelperSession(params: {
+  deviceKey: string;
+  identity: string;
+  options: AndroidSnapshotHelperCaptureOptions;
+  resolved: AndroidSnapshotHelperResolvedCaptureOptions;
+  startBudgetMs: number;
+}): Promise<AndroidSnapshotHelperSession | undefined> {
+  const startedAtMs = Date.now();
+  try {
+    return await startAndroidSnapshotHelperSession(params);
+  } catch (error) {
+    params.options.signal?.throwIfAborted();
+    const reason = error instanceof AppError ? error.details?.reason : undefined;
+    failedSessions().set(
+      params.identity,
+      Date.now() + androidSnapshotHelperSessionRetryAfterMs(Date.now() - startedAtMs),
+    );
+    emitDiagnostic({
+      level: 'warn',
+      phase: 'android_snapshot_helper_session_start_failed',
+      data: {
+        deviceKey: params.deviceKey,
+        reason,
+        instrumentation: error instanceof AppError ? error.details?.instrumentation : undefined,
+        detail: error instanceof Error ? error.message : String(error),
+      },
+    });
+    return undefined;
+  }
+}
+
+/** A helper build whose last start or capture failed is left alone until its backoff has run out. */
+function isAndroidSnapshotHelperSessionBackedOff(identity: string): boolean {
+  const retryAtMs = failedSessions().get(identity);
+  if (retryAtMs === undefined) return false;
+  if (retryAtMs > Date.now()) return true;
+  failedSessions().delete(identity);
+  return false;
+}
+
+/**
+ * How long a failed start or capture earns: as long as it spent failing, because a start that burned
+ * half a minute on a wedged device would burn another half minute on the next command, bounded so a burst
+ * of commands neither re-pays an instant failure nor writes a device off for the rest of the run.
+ */
+function androidSnapshotHelperSessionRetryAfterMs(failureDurationMs: number): number {
+  return Math.min(Math.max(failureDurationMs, SESSION_RETRY_FLOOR_MS), SESSION_RETRY_CEILING_MS);
+}
+
+/**
+ * Tears down a session whose capture failed and keeps its helper build off the persistent path for
+ * as long as a failed start would, counted from when the one-shot capture that answers instead has
+ * had its whole budget. A session that timed out once times out again on the same screen, so
+ * restarting it on the next attempt or command only spends its budget again before the one-shot
+ * transport answers. A cancellation is the caller's deadline, not evidence about the helper, so it
+ * earns no backoff. A reused session that went silent is noted, and one that goes silent again
+ * before any reused capture answered keeps the build one-shot until reset.
+ */
+export async function retireFailedAndroidSnapshotHelperSession(params: {
+  deviceKey: string;
+  /** Helper build of the session whose capture failed. */
+  identity: string;
+  failedAfterMs: number;
+  /** Budget of the one-shot capture that answers in place of the failed session. */
+  fallbackBudgetMs: number;
+  /** The session had already answered a capture, and this one got no answer before its deadline. */
+  reusedSessionTimedOut: boolean;
+  signal?: AbortSignal;
+  cause: unknown;
+}): Promise<void> {
+  await stopAndroidSnapshotHelperSession(params.deviceKey, {
+    force: true,
+    signal: params.signal,
+    cause: params.cause,
+  });
+  if (params.signal?.aborted) return;
+  // A helper that answered and then went silent may have been frozen while idle (#3929: ColorOS
+  // freezes the idle helper, force-stop kills it cleanly, and every restarted helper is frozen
+  // again). One silence can also be a hiccup of the adb transport, so only a second one keeps this
+  // build one-shot until reset.
+  if (params.reusedSessionTimedOut && silentReusedSessions().has(params.identity)) {
+    failedSessions().set(params.identity, Number.POSITIVE_INFINITY);
+    emitDiagnostic({
+      level: 'warn',
+      phase: 'android_snapshot_helper_persistent_session_disabled',
+      data: { deviceKey: params.deviceKey, failedAfterMs: params.failedAfterMs },
+    });
+    return;
+  }
+  if (params.reusedSessionTimedOut) silentReusedSessions().add(params.identity);
+  failedSessions().set(
+    params.identity,
+    Date.now() +
+      params.fallbackBudgetMs +
+      androidSnapshotHelperSessionRetryAfterMs(params.failedAfterMs),
+  );
+}
+
+/** A reused session that answers shows its helper is not frozen, so an earlier silence is dropped. */
+export function recordAndroidSnapshotHelperReusedCapture(identity: string): void {
+  silentReusedSessions().delete(identity);
+}
+
+/**
+ * A cached session is worth writing to only while it belongs to this helper build and its
+ * instrumentation process is still running. The helper binds its session socket inside that
+ * process, so a process that has exited has nobody left to accept on the forwarded port: the
+ * command would die on a dead socket and fall back, instead of starting a helper that can answer.
+ */
+function isReusableAndroidSnapshotHelperSession(
+  session: AndroidSnapshotHelperSession,
+  identity: string,
+): boolean {
+  return session.identity === identity && !hasAndroidSnapshotHelperProcessEnded(session.process);
 }
 
 async function startAndroidSnapshotHelperSession(params: {
@@ -181,27 +432,26 @@ async function startAndroidSnapshotHelperSession(params: {
   identity: string;
   options: AndroidSnapshotHelperCaptureOptions;
   resolved: AndroidSnapshotHelperResolvedCaptureOptions;
+  startBudgetMs: number;
 }): Promise<AndroidSnapshotHelperSession> {
   const port = await allocateAndroidSnapshotHelperSessionPort();
-  await params.options.adb(['forward', `tcp:${port}`, `tcp:${port}`], {
+  // The host names the abstract socket the helper binds, so the forward and the helper cannot end up
+  // describing different sockets, and nothing is left for a helper to derive (#4519).
+  const launch = androidSnapshotHelperSessionLaunchArgs(port);
+  await params.options.adb(['forward', `tcp:${port}`, launch.forwardTarget], {
     allowFailure: false,
     timeoutMs: FORWARD_TIMEOUT_MS,
     signal: params.options.signal,
   });
-  const args = buildAndroidSnapshotHelperArgs({
-    ...params.resolved,
-    outputPath: undefined,
-    emitChunks: false,
-  });
-  const runner = args.at(-1);
-  if (!runner) {
-    throw new AppError('INVALID_ARGS', 'Android snapshot helper runner was not resolved');
-  }
-  const sessionArgs = [...args.slice(0, -1), '-e', 'sessionPort', String(port), runner];
+  const sessionArgs = buildAndroidSnapshotHelperArgs(
+    { ...params.resolved, emitChunks: false },
+    launch,
+  );
   const childProcess = params.options.adbProvider!.spawn!(sessionArgs, {
     allowFailure: true,
     captureOutput: false,
   });
+  const processRecord = recordInstrumentationProcess(childProcess);
   const session: AndroidSnapshotHelperSession = {
     identity: params.identity,
     deviceKey: params.deviceKey,
@@ -213,18 +463,35 @@ async function startAndroidSnapshotHelperSession(params: {
       sha256: params.options.helperSha256,
     },
     port,
+    secret: Buffer.alloc(0),
     adb: params.options.adb,
     process: childProcess,
+    processRecord,
     startedAtMs: Date.now(),
     capturedCount: 0,
+    commands: new Set(),
   };
   try {
-    await waitForAndroidSnapshotHelperSessionReady(
+    // A helper that announces itself late is a slow `am instrument`, which the one-shot transport it
+    // falls back to pays too, so the wait gets a share of the helper-command budget rather than a
+    // smaller guess. The caller's own deadline reaches it as an abort on `options.signal`, which is
+    // what bounds this below the budget when the command itself is short.
+    const ready = await waitForAndroidSnapshotHelperSessionReady(
       childProcess,
-      SESSION_READY_TIMEOUT_MS,
+      params.startBudgetMs,
       params.options.signal,
+      processRecord,
+      launch.socketName,
     );
-    sessions.set(params.deviceKey, session);
+    session.commands = ready.commands;
+    session.secret = ready.secret;
+    sessions().set(params.deviceKey, session);
+    failedSessions().delete(params.identity);
+    // `am instrument` force-stops whatever is already instrumenting this package, so a helper that
+    // reported itself ready is the only helper process the device has left, and the release the
+    // previous teardown could not prove went away with the process that owed it. Leaving the entry
+    // pending would have the next acquire force-stop the session that just started.
+    settleAndroidSnapshotHelperRetirement(params.deviceKey);
     emitDiagnostic({
       phase: 'android_snapshot_helper_session_ready',
       data: {
@@ -242,7 +509,7 @@ async function startAndroidSnapshotHelperSession(params: {
     } catch {
       // Best effort after startup failure.
     }
-    const [, cleanup] = await Promise.all([
+    await Promise.all([
       waitForAndroidSnapshotHelperProcessExit(
         processExit.ended,
         ANDROID_SNAPSHOT_HELPER_HOST_PROCESS_EXIT_GRACE_MS,
@@ -258,47 +525,67 @@ async function startAndroidSnapshotHelperSession(params: {
         forceStopRuntime: true,
       }),
     ]);
-    if (!cleanup.runtimeForceStopped) {
-      quarantineAndroidSnapshotHelperRetirement({
-        deviceKey: params.deviceKey,
-        packageName: session.helper.packageName,
-        cause: error,
-      });
-    }
+    // What this command reports is the failed start, which the caller answers with the one-shot
+    // transport. Whether the device is still owned is a fact the next acquire reads.
+    await recordAndroidSnapshotHelperRelease({
+      deviceKey: params.deviceKey,
+      packageName: session.helper.packageName,
+      adb: session.adb,
+      cause: error,
+    });
     throw error;
   }
 }
 
 function createSessionIdentity(
-  deviceKey: string,
+  build: { deviceKey: string } & AndroidSnapshotHelperSessionHelperIdentity,
   resolved: AndroidSnapshotHelperResolvedCaptureOptions,
-  options: AndroidSnapshotHelperCaptureOptions,
 ): string {
-  const identity = JSON.stringify({
-    deviceKey,
-    packageName: resolved.packageName,
-    runner: resolved.runner,
-    helperVersion: options.helperVersion,
-    helperVersionCode: options.helperVersionCode,
-    helperSha256: options.helperSha256,
+  return JSON.stringify({
+    ...build,
     waitForIdleTimeoutMs: resolved.waitForIdleTimeoutMs,
     waitForIdleQuietMs: resolved.waitForIdleQuietMs,
     timeoutMs: resolved.timeoutMs,
     maxDepth: resolved.maxDepth,
     maxNodes: resolved.maxNodes,
   });
-  return identity;
 }
 
-function resolvePersistentSessionCaptureOptions(
+/**
+ * The budgets a session command runs under. `timeoutMs` is the device-side UiAutomation connect
+ * wait and stays capture-sized; `commandTimeoutMs` is the transport deadline the socket request
+ * waits for, and it is the session's share of the helper-command budget. Deriving that deadline from
+ * the connect wait instead (connect wait plus a fixed overhead, 5 s) is what made a screen that
+ * merely captures slowly look wedged (tester-army/e2e#841): a React Native debug build repainting a
+ * list every second answers ~500 accessibility nodes in 3-12 s, every such capture fell off the
+ * session into force-stop, one-shot instrumentation and a restart, and a 3 s read cost 20-40 s.
+ */
+export function resolveAndroidSnapshotHelperSessionCaptureOptions(
   resolved: AndroidSnapshotHelperResolvedCaptureOptions,
 ): AndroidSnapshotHelperResolvedCaptureOptions {
-  const timeoutMs = Math.min(resolved.timeoutMs, SESSION_CAPTURE_TIMEOUT_MS);
   return {
     ...resolved,
-    timeoutMs,
-    commandTimeoutMs: Math.min(resolved.commandTimeoutMs, timeoutMs + SESSION_REQUEST_OVERHEAD_MS),
+    timeoutMs: Math.min(resolved.timeoutMs, SESSION_CAPTURE_TIMEOUT_MS),
+    commandTimeoutMs: resolveAndroidSnapshotHelperSessionBudgetMs(resolved.commandTimeoutMs),
   };
+}
+
+/**
+ * What one session command (a start, a capture) gets out of the helper-command budget it was built
+ * with: half of it, so a helper that answers later than a capture-sized guess allows is not pushed
+ * off the persistent path, while the one-shot transport that answers a failed session command keeps
+ * the other half. Never less than one session command is worth, never more than the budget.
+ * Production builds that budget from `ANDROID_SNAPSHOT_HELPER_COMMAND_TIMEOUT_MS` (30 s today, so
+ * 15 s here) rather than from the CLI's `--timeout`, whose deadline reaches the wait as an abort.
+ */
+export function resolveAndroidSnapshotHelperSessionBudgetMs(commandTimeoutMs: number): number {
+  return Math.min(
+    commandTimeoutMs,
+    Math.max(
+      Math.floor(commandTimeoutMs / 2),
+      SESSION_CAPTURE_TIMEOUT_MS + SESSION_REQUEST_OVERHEAD_MS,
+    ),
+  );
 }
 
 function isAndroidSnapshotHelperSessionEnabled(): boolean {
@@ -321,9 +608,10 @@ export async function stopAndroidSnapshotHelperSession(
     cause?: unknown;
   } = {},
 ): Promise<boolean> {
-  const session = sessions.get(deviceKey);
+  const session = sessions().get(deviceKey);
   if (!session) return false;
-  sessions.delete(deviceKey);
+  sessions().delete(deviceKey);
+  await reportSessionExitedOnItsOwn(deviceKey, session);
   const processExit = observeAndroidSnapshotHelperProcessExit(session.process);
   const force = options.force === true || options.signal?.aborted === true;
   const graceful = await requestGracefulSessionExit(session, processExit, force, options.signal);
@@ -335,7 +623,7 @@ export async function stopAndroidSnapshotHelperSession(
   // exit status adb forwarded from the device from one adb invented for a closed connection.
   // Anything less is not evidence, and the device-side stop runs.
   const deviceExitObserved = graceful.acknowledged && graceful.exited;
-  const runtimeReleaseConfirmed =
+  const releaseProvenByQuit =
     deviceExitObserved &&
     (await androidAdbForwardsDeviceExitStatus({
       adb: session.adb,
@@ -362,9 +650,18 @@ export async function stopAndroidSnapshotHelperSession(
       port: session.port,
       packageName: session.helper.packageName,
       timeoutMs: cleanupTimeoutMs,
-      forceStopRuntime: options.resetRuntime === true || !runtimeReleaseConfirmed,
+      forceStopRuntime: options.resetRuntime === true || !releaseProvenByQuit,
     }),
   ]);
+  // Teardown never decides what the command reports: what the device said about ownership is
+  // recorded for the next acquire, and a command that already answered stays answered.
+  const release = await recordAndroidSnapshotHelperRelease({
+    deviceKey,
+    packageName: session.helper.packageName,
+    adb: session.adb,
+    cause: options.cause,
+    ...(releaseProvenByQuit ? { release: 'released' as const } : {}),
+  });
   emitDiagnostic({
     phase: 'android_snapshot_helper_session_stop',
     data: {
@@ -373,25 +670,42 @@ export async function stopAndroidSnapshotHelperSession(
       capturedCount: session.capturedCount,
       lifetimeMs: Date.now() - session.startedAtMs,
       quitAcknowledged: graceful.acknowledged,
-      // With the exit observed but the release unconfirmed, the transport is what failed to prove it.
+      // With the exit observed but the release unproven, the transport is what failed to prove it.
       quitExitObserved: deviceExitObserved,
-      runtimeReleaseConfirmed,
+      releaseProvenByQuit,
+      release,
       forceKilled: !hostProcessEnded && processStopped,
       forced: force || options.signal?.aborted === true,
-      runtimeForceStopped: cleanup.runtimeForceStopped,
       externalCleanupTimedOut: cleanup.timedOut,
     },
   });
-  // Either the release was proven or the device-side stop confirmed it. An unproven quit whose
-  // stop also failed leaves ownership unknown, which is what quarantine exists to report.
-  if (!runtimeReleaseConfirmed && !cleanup.runtimeForceStopped) {
-    quarantineAndroidSnapshotHelperRetirement({
-      deviceKey,
-      packageName: session.helper.packageName,
-      cause: options.cause,
-    });
-  }
   return true;
+}
+
+/**
+ * Records the exit result of a session whose helper process ended before this stop. Read before
+ * teardown, so a process this stop ends has no cause of its own to report; a process that exited may
+ * still be flushing its last output, so its streams get a short drain. A running process costs
+ * nothing here.
+ */
+async function reportSessionExitedOnItsOwn(
+  deviceKey: string,
+  session: AndroidSnapshotHelperSession,
+): Promise<void> {
+  if (!hasAndroidSnapshotHelperProcessEnded(session.process)) return;
+  await waitForAndroidSnapshotHelperProcessExit(
+    session.processRecord.closed,
+    ANDROID_SNAPSHOT_HELPER_HOST_PROCESS_EXIT_GRACE_MS,
+  );
+  emitDiagnostic({
+    level: 'warn',
+    phase: 'android_snapshot_helper_session_exited',
+    data: {
+      deviceKey,
+      capturedCount: session.capturedCount,
+      instrumentation: session.processRecord.exitResult() ?? session.processRecord.current(),
+    },
+  });
 }
 
 async function requestGracefulSessionExit(
@@ -408,7 +722,7 @@ async function requestGracefulSessionExit(
   const requestId = `quit-${Date.now()}`;
   try {
     const response = await sendAndroidSnapshotHelperSessionCommand(
-      session.port,
+      session,
       `quit ${requestId}`,
       SESSION_STOP_TIMEOUT_MS,
       signal,
@@ -435,16 +749,20 @@ export async function stopAndroidSnapshotHelperSessionForDevice(
 }
 
 export async function resetAndroidSnapshotHelperSessions(): Promise<void> {
-  const retirements = await Promise.allSettled(
-    [...sessions.keys()].map((deviceKey) => stopAndroidSnapshotHelperSession(deviceKey)),
-  );
-  disabledSessionIdentities.clear();
-  const failures = retirements
-    .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
-    .map((result) => result.reason);
-  if (failures.length > 0) {
-    throw new AggregateError(failures, 'Failed to retire every Android snapshot helper session');
+  try {
+    await Promise.allSettled(
+      [...sessions().keys()].map(async (deviceKey) => {
+        await stopAndroidSnapshotHelperSession(deviceKey);
+      }),
+    );
+  } finally {
+    // One teardown that throws must not leave the next caller believing a session, a pending
+    // retirement, or a failed start is still standing.
+    sessions().clear();
+    failedSessions().clear();
+    silentReusedSessions().clear();
+    operationHolds().clear();
+    resetAndroidSnapshotHelperRetirements();
+    resetAndroidAdbShellProtocolProbes();
   }
-  resetAndroidSnapshotHelperRetirements();
-  resetAndroidAdbShellProtocolProbes();
 }

@@ -1,3 +1,4 @@
+import type { InteractorOperationDefinition } from './interactor-operation-binding.ts';
 import type { AlertInteractorOptions, Interactor, RunnerContext } from './interactor-types.ts';
 import type { RuntimeOperationFact } from './platform-runtime.ts';
 import type { SessionSurface } from './session-surface.ts';
@@ -94,15 +95,27 @@ async function resolveAlertInteractor(
   });
 }
 
-function alertInteractorOptions(input: AlertRuntimeInput): AlertInteractorOptions {
+function alertInteractorOptions(
+  input: AlertRuntimeInput,
+  signal: AbortSignal | undefined,
+): AlertInteractorOptions {
   return {
     ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
     ...(input.appBundleId === undefined ? {} : { appBundleId: input.appBundleId }),
     ...(input.surface === undefined ? {} : { surface: input.surface }),
+    ...(signal ? { signal } : {}),
   };
 }
 
 type AlertLeg = 'readAlert' | 'awaitAlert' | 'acceptAlert' | 'dismissAlert';
+
+/** How a fail-closed refusal names each leg to the caller, matching the command that asked for it. */
+const ALERT_LEG_LABELS = {
+  readAlert: 'alert get',
+  awaitAlert: 'alert wait',
+  acceptAlert: 'alert accept',
+  dismissAlert: 'alert dismiss',
+} as const satisfies Record<AlertLeg, string>;
 
 export function bindAlertLeg<Leg extends AlertLeg>(
   leg: Leg,
@@ -112,7 +125,35 @@ export function bindAlertLeg<Leg extends AlertLeg>(
   return Object.freeze({
     [leg]: async (input: AlertRuntimeInput) => {
       const interactor = await resolveAlertInteractor(signal, resolveInteractor, input);
-      return await interactor[leg](alertInteractorOptions(input));
+      // Loaded on the call rather than at module evaluation because this module's eager closure is
+      // held at its merge-base size (`eager-closure-budgets`); a static edge would grow it.
+      const { requireInteractorMethod } = await import('./interactor-operation-binding.ts');
+      const method = requireInteractorMethod(interactor[leg], ALERT_LEG_LABELS[leg]);
+      return await method.call(interactor, alertInteractorOptions(input, signal));
     },
   }) as Readonly<Record<Leg, (input: AlertRuntimeInput) => Promise<Record<string, unknown>>>>;
 }
+
+/** The family's rows for the interactor-operation adapters: one fact, one bind call. */
+export const ALERT_INTERACTOR_OPERATIONS = [
+  {
+    operation: 'readAlert',
+    label: ALERT_LEG_LABELS.readAlert,
+    bind: (signal, resolve) => bindAlertLeg('readAlert', signal, resolve),
+  },
+  {
+    operation: 'awaitAlert',
+    label: ALERT_LEG_LABELS.awaitAlert,
+    bind: (signal, resolve) => bindAlertLeg('awaitAlert', signal, resolve),
+  },
+  {
+    operation: 'acceptAlert',
+    label: ALERT_LEG_LABELS.acceptAlert,
+    bind: (signal, resolve) => bindAlertLeg('acceptAlert', signal, resolve),
+  },
+  {
+    operation: 'dismissAlert',
+    label: ALERT_LEG_LABELS.dismissAlert,
+    bind: (signal, resolve) => bindAlertLeg('dismissAlert', signal, resolve),
+  },
+] as const satisfies readonly InteractorOperationDefinition<AlertRuntimeOperations>[];

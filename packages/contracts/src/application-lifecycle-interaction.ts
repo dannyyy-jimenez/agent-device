@@ -5,8 +5,12 @@ import {
 } from './launch-console.ts';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { isIosFamily } from '@agent-device/kernel/device';
-import { AppError } from '@agent-device/kernel/errors';
-import type { Interactor, RunnerContext } from './interactor-types.ts';
+import {
+  AppError,
+  INTERACTOR_BINDING_REFUSAL_REASONS,
+  type ReasonTable,
+} from '@agent-device/kernel/errors';
+import type { ApplicationLaunchReport, Interactor, RunnerContext } from './interactor-types.ts';
 import type {
   ApplicationLifecycleExecution,
   ApplicationLifecycleProviderInteractorResolver,
@@ -16,6 +20,12 @@ import type {
   OpenTargetResolution,
   OpenTargetResolutionInput,
 } from './application-lifecycle-runtime.ts';
+
+/** Why `open` refuses before it resolves an interactor for the chosen owner. */
+const APPLICATION_LIFECYCLE_ADMISSION_REFUSAL_REASONS = {
+  // --launch-console was asked for on an app-launch owner that cannot stream a console.
+  launchConsoleUnadmitted: { reason: 'launch-console-owner-unadmitted' },
+} as const satisfies ReasonTable<'open'>;
 
 /**
  * The exact request-bound interactor authority for a lifecycle operation.  It is deliberately
@@ -87,12 +97,26 @@ function bindApplicationLifecycleInteractor(
     resolveInteractor: async (execution, appBundleId) => {
       const runner = applicationLifecycleRunnerContext(execution, appBundleId, signal);
       if (ownership === 'local') return await params.resolveLocalInteractor(device, runner);
+      if (execution.launchConsole) {
+        throw new AppError(
+          'UNSUPPORTED_OPERATION',
+          '--launch-console is supported only for a local or Limrun iOS simulator app launch',
+          {
+            reason: APPLICATION_LIFECYCLE_ADMISSION_REFUSAL_REASONS.launchConsoleUnadmitted.reason,
+            deviceId: device.id,
+            hint: 'Remove --launch-console, or use a local or Limrun iOS simulator for launch output.',
+          },
+        );
+      }
       const interactor = ownership.resolveInteractor(runner);
       if (interactor) return interactor;
       throw new AppError(
         'UNSUPPORTED_OPERATION',
         'Provider-owned application lifecycle operation has no bound provider interactor.',
-        { reason: 'provider-runtime-interactor-missing', deviceId: device.id },
+        {
+          reason: INTERACTOR_BINDING_REFUSAL_REASONS.providerInteractorMissing.reason,
+          deviceId: device.id,
+        },
       );
     },
   });
@@ -142,7 +166,7 @@ export async function invokeApplicationOpen(
     execution: ApplicationLifecycleExecution;
     terminateRunningApp?: boolean;
   }>,
-): Promise<void> {
+): Promise<ApplicationLaunchReport | void> {
   const { device, positionals, execution } = params;
   assertOpenPositionals(positionals);
   const app = positionals[0];
@@ -152,11 +176,8 @@ export async function invokeApplicationOpen(
     return;
   }
   assertOpenDeviceSupport(device, execution);
-  if (url !== undefined) {
-    await invokeApplicationUrlOpen(params, app, url);
-    return;
-  }
-  await invokeApplicationTargetOpen(params, app);
+  if (url !== undefined) return await invokeApplicationUrlOpen(params, app, url);
+  return await invokeApplicationTargetOpen(params, app);
 }
 
 type DirectOpenParameters = Readonly<{
@@ -200,7 +221,7 @@ async function invokeApplicationUrlOpen(
   params: DirectOpenParameters,
   app: string,
   url: string,
-): Promise<void> {
+): Promise<ApplicationLaunchReport | void> {
   if (isDeepLinkTarget(app)) {
     throw new AppError(
       'INVALID_ARGS',
@@ -213,7 +234,7 @@ async function invokeApplicationUrlOpen(
   if (params.execution.launchConsole) {
     throw new AppError('INVALID_ARGS', LAUNCH_CONSOLE_DIRECT_APP_ONLY_MESSAGE);
   }
-  await params.interactor.open(app, {
+  return await params.interactor.open(app, {
     activity: params.execution.activity,
     appBundleId: params.appBundleId,
     launchArgs: params.execution.launchArgs ? [...params.execution.launchArgs] : undefined,
@@ -225,7 +246,7 @@ async function invokeApplicationUrlOpen(
 async function invokeApplicationTargetOpen(
   params: DirectOpenParameters,
   app: string,
-): Promise<void> {
+): Promise<ApplicationLaunchReport | void> {
   const { execution, interactor } = params;
   if (execution.launchConsole && isDeepLinkTarget(app)) {
     throw new AppError('INVALID_ARGS', LAUNCH_CONSOLE_DIRECT_APP_ONLY_MESSAGE);
@@ -239,7 +260,7 @@ async function invokeApplicationTargetOpen(
     }
     await interactor.setSetting('clear-app-state', 'clear', app);
   }
-  await interactor.open(app, {
+  return await interactor.open(app, {
     activity: execution.activity,
     appBundleId: params.appBundleId,
     launchConsole: execution.launchConsole,
@@ -260,8 +281,24 @@ export type DirectApplicationLifecycleParams = Readonly<{
   /** Names the owner in the failure reported for an operation it does not implement. */
   owner: string;
   openTargetIdentity: DirectOpenTargetIdentity;
-  /** Owners whose native open does not replace a running application close it first. */
-  closeBeforeRelaunch?: boolean;
+  /**
+   * How `open --relaunch` restarts a running application. `true`: the binding closes it before the
+   * open, for owners whose native open does not replace a running application. `false`: the
+   * interactor's open receives `terminateRunningApp` and owns the restart.
+   */
+  closeBeforeRelaunch: boolean;
+  /**
+   * Reads which bundle holds the foreground before the dispatch, or `undefined` when no read
+   * answers. Owners whose native launch of an already-foreground app is a passthrough wire their
+   * platform's read here, so the open can say that it re-activated instead of restarted. The read
+   * is advisory: its failure never fails the open it informs. The read receives the request's
+   * deadline beside the signal, so the owner can bound its device read by the budget the open has
+   * left instead of its own fixed one (#4860 follow-up).
+   */
+  readForegroundBundle?: (
+    signal: AbortSignal,
+    requestDeadlineAtMs: number | undefined,
+  ) => Promise<string | undefined>;
   /** Port reverse is the one non-direct operation a provider owner may still implement. */
   configureProviderPortReverse?: ApplicationLifecycleRuntimeOperations['configureProviderPortReverse'];
 }>;
@@ -306,6 +343,7 @@ async function openDirectApplication(
 ): Promise<OpenApplicationOutcome> {
   const { binding } = params;
   const interactor = await binding.resolveInteractor(input.execution, input.appBundleId);
+  const alreadyForeground = await resolveAlreadyForeground(params, input);
   if (params.closeBeforeRelaunch && input.relaunch && input.target !== undefined) {
     await invokeApplicationClose({
       device: binding.device,
@@ -319,6 +357,7 @@ async function openDirectApplication(
     positionals: input.positionals,
     appBundleId: input.appBundleId,
     execution: input.execution,
+    ...(params.closeBeforeRelaunch ? {} : { terminateRunningApp: input.relaunch }),
   });
   const followUpUrl = followUpRuntimeLaunchUrl(input);
   if (followUpUrl) {
@@ -335,7 +374,46 @@ async function openDirectApplication(
       },
     });
   }
-  return { appBundleId: input.appBundleId, timing: {} };
+  return {
+    appBundleId: input.appBundleId,
+    timing: {},
+    ...(alreadyForeground ? { alreadyForeground: true as const } : {}),
+  };
+}
+
+/** The plain app target a foreground read can compare against, when the open has one. */
+function probeableOpenTarget(input: OpenApplicationInput): string | undefined {
+  // An open that stops or replaces the running app re-activates nothing: --clear-app-state
+  // force-stops and cleans first, and --activity can start a different ability than the one
+  // running, so the read has no same-app fact to compare (#4860 review).
+  if (input.execution.clearAppState || input.execution.activity) return undefined;
+  if (input.positionals.length !== 1) return undefined;
+  const target = input.positionals[0];
+  return target !== undefined && !isDeepLinkTarget(target) ? target : undefined;
+}
+
+/**
+ * Whether the open's app target already held the foreground, read before the dispatch through the
+ * owner's probe. Only a plain app target answers: a relaunch intends a restart, --clear-app-state
+ * and --activity can each replace the running app, and a URL pair or a deep link has no foreground
+ * fact to compare. A read that fails or names another app claims nothing, so it cannot fail the
+ * open.
+ */
+async function resolveAlreadyForeground(
+  params: DirectApplicationLifecycleParams,
+  input: OpenApplicationInput,
+): Promise<boolean> {
+  const { readForegroundBundle, binding } = params;
+  if (!readForegroundBundle || input.relaunch) return false;
+  const target = probeableOpenTarget(input);
+  if (!target) return false;
+  try {
+    return (
+      (await readForegroundBundle(binding.signal, input.execution.requestDeadlineAtMs)) === target
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function followUpRuntimeLaunchUrl(input: OpenApplicationInput): string | undefined {
@@ -379,4 +457,32 @@ export async function invokeApplicationClose(
     return;
   }
   await interactor.close(app);
+}
+
+/**
+ * The lifecycle binding of an owner whose interactor drives open and close directly: resolve the
+ * local interactor for the device, then dispatch through {@link bindDirectApplicationLifecycle}.
+ */
+export function bindLocalDirectApplicationLifecycle(
+  params: Readonly<{
+    owner: string;
+    openTargetIdentity: DirectOpenTargetIdentity;
+    host: Readonly<{ resolve: LocalApplicationLifecycleInteractorResolver }>;
+    device: DeviceInfo;
+    signal: AbortSignal;
+    readForegroundBundle?: DirectApplicationLifecycleParams['readForegroundBundle'];
+  }>,
+): ApplicationLifecycleRuntimeOperations {
+  return bindDirectApplicationLifecycle({
+    owner: params.owner,
+    openTargetIdentity: params.openTargetIdentity,
+    // No local direct owner (Linux, web, HarmonyOS, Vega) replaces a running app on open.
+    closeBeforeRelaunch: true,
+    readForegroundBundle: params.readForegroundBundle,
+    binding: bindLocalApplicationLifecycleInteractor({
+      device: params.device,
+      signal: params.signal,
+      resolveInteractor: params.host.resolve,
+    }),
+  });
 }

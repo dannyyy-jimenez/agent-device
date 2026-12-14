@@ -4,14 +4,40 @@ import type {
   AppLogOutputSink,
   AppLogRuntimeHost,
 } from '@agent-device/contracts/app-log-runtime';
-import { deferred, processFixture } from './app-log-pid-process.fixtures.ts';
+import { processFixture } from './app-log-pid-process.fixtures.ts';
 import { createPidScopedAppLogProcess } from './app-log-pid-process.ts';
 
 describe('PID-scoped app-log process lifecycle', () => {
+  test('retries output disposal after an unconfirmed finish', async () => {
+    const output = outputFixture();
+    output.dispose.mockRejectedValueOnce(new Error('Close unavailable'));
+    const started = processFixture(
+      Promise.withResolvers<{ stdout: string; stderr: string; exitCode: number }>(),
+    );
+    const handle = await createPidScopedAppLogProcess({
+      host: hostFixture(output.sink),
+      backend: 'android',
+      outputPath: '/tmp/app.log',
+      pidPath: '/tmp/pid',
+      processStart: async () => started.process,
+      setupSignal: new AbortController().signal,
+      resolvePid: async () => '123',
+      command: () => ({ kind: 'host', request: { executable: 'adb', args: ['logcat'] } }),
+      cleanupFailureMessage: 'cleanup failed',
+    });
+    await expect(handle.finish()).resolves.toMatchObject({ status: 'cleanup-pending' });
+    await handle[Symbol.asyncDispose]();
+    await handle[Symbol.asyncDispose]();
+    expect(output.dispose).toHaveBeenCalledTimes(2);
+  });
   test('cleans a later process that resolves after finish begins', async () => {
-    const initialExit = deferred<{ stdout: string; stderr: string; exitCode: number }>();
-    const laterExit = deferred<{ stdout: string; stderr: string; exitCode: number }>();
-    const laterStart = deferred<AppLogBackgroundProcess>();
+    const initialExit = Promise.withResolvers<{
+      stdout: string;
+      stderr: string;
+      exitCode: number;
+    }>();
+    const laterExit = Promise.withResolvers<{ stdout: string; stderr: string; exitCode: number }>();
+    const laterStart = Promise.withResolvers<AppLogBackgroundProcess>();
     const initial = processFixture(initialExit);
     const later = processFixture(laterExit);
     const output = outputFixture();
@@ -77,7 +103,7 @@ describe('PID-scoped app-log process lifecycle', () => {
   });
 
   test('re-probes the app PID after an empty recovering observation', async () => {
-    const exit = deferred<{ stdout: string; stderr: string; exitCode: number }>();
+    const exit = Promise.withResolvers<{ stdout: string; stderr: string; exitCode: number }>();
     const started = processFixture(exit);
     const output = outputFixture();
     const resolvePid = vi.fn().mockResolvedValueOnce('').mockResolvedValueOnce('456');
@@ -210,3 +236,60 @@ async function testSleep(_milliseconds: number, signal?: AbortSignal): Promise<v
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
+
+describe('PID-scoped app-log capture after a failed PID poll', () => {
+  function startCapture(
+    resolvePid: () => Promise<string>,
+    start: () => Promise<AppLogBackgroundProcess>,
+  ) {
+    return createPidScopedAppLogProcess({
+      host: hostFixture(outputFixture().sink),
+      backend: 'android',
+      outputPath: '/tmp/app.log',
+      pidPath: '/tmp/app-log.pid',
+      processStart: start,
+      setupSignal: new AbortController().signal,
+      resolvePid,
+      command: (pid) => ({
+        kind: 'host',
+        request: { executable: 'adb', args: ['logcat', '--pid', pid] },
+      }),
+      cleanupFailureMessage: 'cleanup failed',
+    });
+  }
+
+  test('keeps the active stream and keeps polling after one rejected poll', async () => {
+    const started = processFixture(
+      Promise.withResolvers<{ stdout: string; stderr: string; exitCode: number }>(),
+    );
+    const resolvePid = vi
+      .fn<() => Promise<string>>()
+      .mockResolvedValueOnce('123')
+      .mockRejectedValueOnce(new Error('adb shell pidof timed out'))
+      .mockResolvedValue('123');
+    const handle = await startCapture(resolvePid, async () => started.process);
+
+    await vi.waitFor(() => expect(resolvePid.mock.calls.length).toBeGreaterThanOrEqual(4));
+    expect(started.dispose).not.toHaveBeenCalled();
+    expect(started.terminate).not.toHaveBeenCalled();
+    await expect(handle.finish()).resolves.toMatchObject({ status: 'completed' });
+    expect(started.terminate).toHaveBeenCalledOnce();
+  });
+
+  test('starts the stream once a rejected waiting poll is followed by a PID', async () => {
+    const started = processFixture(
+      Promise.withResolvers<{ stdout: string; stderr: string; exitCode: number }>(),
+    );
+    const resolvePid = vi
+      .fn<() => Promise<string>>()
+      .mockResolvedValueOnce('')
+      .mockRejectedValueOnce(new Error('adb shell pidof timed out'))
+      .mockResolvedValue('456');
+    const start = vi.fn(async () => started.process);
+    const handle = await startCapture(resolvePid, start);
+
+    await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+    await handle.finish();
+    expect(started.terminate).toHaveBeenCalledOnce();
+  });
+});

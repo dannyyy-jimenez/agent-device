@@ -55,18 +55,16 @@ export type DaemonCodeGraphWalk = {
   readonly absentPaths: readonly string[];
 };
 
-export function resolveDaemonCodeSignature(): string {
-  const entryPath = process.argv[1];
-  if (!entryPath) return 'unknown';
-  return computeDaemonCodeSignature(entryPath);
-}
-
+/** `onWalk` receives the walk the signature is formatted from. */
 export function computeDaemonCodeSignature(
   entryPath: string,
   root: string = findProjectRoot(),
+  onWalk?: (walk: DaemonCodeGraphWalk) => void,
 ): string {
   try {
-    return formatDaemonCodeSignature(walkDaemonCodeGraph(entryPath, root).files);
+    const walk = walkDaemonCodeGraph(entryPath, root);
+    onWalk?.(walk);
+    return formatDaemonCodeSignature(walk.files);
   } catch {
     return 'unknown';
   }

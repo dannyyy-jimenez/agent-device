@@ -3,10 +3,16 @@
 //
 // Ranked target spine, as rank groups lowest to highest. `A ◄ B` means B may not
 // be outranked by A (the back-edge order the gate rejects), NOT that every displayed import exists:
-//   { contracts, request, selectors } ◄ core ◄ { commands, cli-schema }
-//         ◄ { client, daemon-server } ◄ daemon-client ◄ cli
-// (authoritative ranks: `TARGET_DAG_RANK` in model.ts. The former rank-0 kernel
-// zone lives in packages/kernel since #1490 W0; R11 owns its boundary.)
+//   { contracts, selectors, ... } ◄ { core, daemon-contracts } ◄ { commands, command-runtime, command-output }
+//         ◄ { client, daemon-server, platform-runtime, ... } ◄ daemon-client ◄ { sdk, ai-sdk }
+//         ◄ cli ◄ platform-runtime-host ◄ (root)
+// (authoritative ranks: `TARGET_DAG_RANK` in model.ts; root modules declare their zone in
+// root-module-zones.ts. The former rank-0 kernel zone lives in packages/kernel since #1490 W0;
+// R11 owns its boundary.)
+// `commands/schema/` renders the rest of commands/'s facets and reads them; commands never
+// imports it back (#2543). It shares the commands zone (#2679 folded the standalone
+// cli-schema zone into it), so the ranked spine and the R2 zone-policy table cannot see the
+// edge — `commands-schema-boundary.ts` enforces the direction as a folder-scoped rule instead.
 //
 // This gate enforces five things, across four scopes:
 //   - GLOBALLY, across every production source file: the remaining R2 move rule and
@@ -18,7 +24,9 @@
 //   - Over the RANKED SPINE only: rejection of every spine back-edge (R5), i.e.
 //     an import whose source zone outranks its target zone, plus a ratchet on the
 //     same inversion measured over TYPE-ONLY edges (R6).
-//   - Over the DAEMON only: SessionState field ownership (R7), because the session
+//   - Over the ZONE GRAPH: static value imports between zones form no cycle (R80), which R5
+//     cannot see between two zones of the same rank.
+//   - Over the DAEMON and its capture-admission adapters: SessionState field ownership (R7), because the session
 //     record is store-owned mutable state that any daemon module can write; and the terminal
 //     concrete-platform boundary (R65), which rejects every import form into the retired
 //     src/platforms path or a platform package.
@@ -28,20 +36,50 @@
 //   - Across the DAEMON MODULARITY MIGRATION: R7 ownership pressure and external
 //     daemon request/session-state importers only shrink, R9 zone membership cannot grow or absorb
 //     engine files, and planned logical modules start with zero forbidden/internal imports (R10).
-//   - Over the WORKSPACE PACKAGES: no root back-imports, no relative tunnelling past
-//     an exports map, and every workspace specifier declared + exports-named (R11).
+//   - Over the WORKSPACE PACKAGES: every workspace specifier declared, no relative path
+//     leaving its package dir (compiled or not — a planted sibling tunnel tsc -b accepted,
+//     #3289 review), and the full specifier sweep for the scripts/ files the type graph
+//     omits — resolution itself (unknown package, un-exported subpath) is TS2307 under tsc -b
+//     for compiled sources (#3279) (R11).
 //   - Over PLATFORM PACKAGE COMPOSITION: six private metadata façades meet at the exact root
 //     composition file; premature implementation loading and forbidden cross-boundary edges fail (R13).
+//   - Over THE APPLE RUNNER SUBTREE: `runner/**` may not value-import `@agent-device/host-kit/*`
+//     directly (R77) — the subtree sits in the eager closure of seven Apple façade entries the
+//     eager-closure-budgets gate holds at a fixed size, so a direct host-kit edge grows all seven;
+//     host-kit reaches the runner only through `packages/apple-runner/src/host.ts`, bound in `core/runner-host.ts`.
+//   - Over SIMCTL ARGV in production source: `tsc` holds `runXcrun` and the Apple tool port to
+//     branded simctl argv. The plain executors take any string argv, so R79 refuses every array
+//     that names simctl first outside `core/simctl.ts` and `core/tool-provider.ts`, however it
+//     reaches an executor, holds an inline xcrun argv to a literal non-simctl tool name, and keeps
+//     brand casts inside those two modules, so a udid never runs outside the set that holds it.
 //   - Over REQUEST-BOUND RUNTIME EXECUTION: facts remain the only admission authority and daemon
 //     code cannot manufacture or repair a narrowed runtime proof (R66).
+//   - Over THE DAEMON'S INTERIOR: every production file under the daemon root (DAEMON_ROOT) sits
+//     under one of the five layer folders — the first path segment under the daemon root is its
+//     layer — and no
+//     static edge reads up the daemon-local order core < resources < execution < sessions <
+//     server (R81). The global spine
+//     ranks all five layers at daemon-server's rank, so R5/R6/R80 are blind inside the zone.
+//   - Over WORKSPACE PACKAGE EXPORTS: no package but test-kit publishes test support (fixtures,
+//     fakes, mocks, harnesses, `__tests__/`, `./testing/*`); the offender set is a merge-base
+//     ratchet, and production code may not import those exports or test-kit (R83).
+//   - Over UNIT TESTS: each `*.test.ts` under `src/` and `packages/*/src/` is named for a module
+//     beside it; the unmatched set is a merge-base ratchet (R84).
+//   - Over PRODUCTION SOURCES: a reason literal PUBLISHED on the wire (the `reason` property inside
+//     a `new AppError(...)` construction, its subclass's construction, or a subclass's own
+//     `super(...)`) may not name a value the file did not publish at the merge-base; typed internal
+//     `reason` properties are not wire vocabulary and are not measured (R89).
+//   - Over PRODUCTION SOURCES: `Promise.race(` occurrences per package (workspace package or root
+//     `src`) may only shrink against the merge-base (R88) — deadline races go through host-kit's
+//     `settleWithin`, which clears its own timer on every settle path.
 //   - Over CONTRACTS PRODUCTION SOURCE: contracts owns vocabulary only — host, process, and timer
 //     mechanics belong in capture-kit or an adapter (R18).
-// R6, R9, and the R10 R7 counts are ratchets with no written-down reference: each is the same
-// measurement taken over the merge-base with origin/main (`ratchet-reference.ts`), so growth
-// fails, a shrink needs no edit, and no change can bank headroom.
-// `(root)` holds entrypoints and composition roots. The retired `src/utils` zone is deliberately
-// outside the spine and is rejected separately by R14; extracted workspace package zones are
-// classified separately and held behind R11 instead of the src folder spine.
+// R6, R9, the R10 R7 counts, and the R88 race counts are ratchets with no written-down reference:
+// each is the same measurement taken over the merge-base with origin/main (`ratchet-reference.ts`),
+// so growth fails, a shrink needs no edit, and no change can bank headroom.
+// `(root)` holds the executables and ranks above the spine. The retired `src/utils` zone is
+// deliberately outside the spine and is rejected separately by R14; extracted workspace package
+// zones are classified separately and held behind R11 instead of the src folder spine.
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -66,6 +104,8 @@ import {
   type ResolvedImportEdge,
 } from './model.ts';
 import { checkTypeInversions } from './type-inversion-ratchet.ts';
+import { checkPromiseRaceCounts } from './promise-race-ratchet.ts';
+import { checkZoneValueDag } from './zone-value-dag.ts';
 import {
   measureRatchets,
   mergeBaseRatchets,
@@ -82,6 +122,7 @@ import {
 } from './daemon-modularity.ts';
 import {
   checkPackageBoundaries,
+  readTrackedPackageManifests,
   packageBoundariesSummary,
   workspaceSpecifierTargets,
 } from './package-boundaries.ts';
@@ -90,25 +131,42 @@ import {
   checkRetiredPlatformsZone,
   platformPackagePolicySummary,
 } from './platform-package-policy.ts';
+import { appleRunnerHostPortViolations } from './apple-runner-host-port-policy.ts';
+import { appleSimulatorScopeViolations } from './apple-simulator-scope-policy.ts';
 import {
   listUntrackedProductionTypeScriptFiles,
   readTrackedPlatformPackageDeclarations,
 } from './platform-package-repository.ts';
 import { policyLead, policyViolation, ZONE_POLICIES } from './zone-policy.ts';
+import { checkCommandsSchemaBoundary } from './commands-schema-boundary.ts';
 import { contractsImplementationAuthorityViolations } from './contracts-implementation-policy.ts';
 import { substrateDomainShapeViolations } from './substrate-domain-shape.ts';
 import { selectorPipelineOwnershipViolations } from './selector-pipeline-ownership.ts';
 import { recordRuntimeRegistryJoinViolations } from './record-runtime-registry-policy.ts';
 import { recordRuntimeDaemonMechanicsViolations } from './record-runtime-mechanics-policy.ts';
 import { checkDaemonPlatformBoundary } from './daemon-platform-boundary.ts';
+import { checkDaemonPlatformRuntimeInventory } from './daemon-platform-runtime-inventory.ts';
+import { checkDaemonClientEntry } from './daemon-client-entry.ts';
+import { processGlobalsViolations } from './process-globals-policy.ts';
+import { checkDaemonProcessReach } from './daemon-process-reach.ts';
 import {
-  checkDaemonPlatformRuntimeInventory,
-  DAEMON_PLATFORM_RUNTIME_EDGES,
-} from './daemon-platform-runtime-inventory.ts';
+  checkPackageExportSurface,
+  packageExportSurfaceSummary,
+} from './package-export-surface.ts';
+import { checkPackageEntrySurfaces } from './package-entry-surface.ts';
+import { checkTestColocation, testColocationSummary } from './test-colocation.ts';
+import {
+  checkUntypedReasonLiterals,
+  type UntypedReasonLiterals,
+} from './untyped-reason-ratchet.ts';
+import { uniqueExportedTypeNamesViolations } from './unique-exported-type-names.ts';
+import { checkDaemonLayers, DAEMON_ROOT } from './daemon-layers.ts';
 import { checkSessionAuthorityOverlay, handlerOwnedOverlay } from './session-authority-overlay.ts';
 import {
+  DAEMON_SOURCE_ROOT,
   listTrackedPlatformZoneFiles,
   listTrackedProductionSources,
+  listTrackedSourceTreeFiles,
   listTrackedSrcUtilsFiles,
   listTrackedTypeScriptFiles,
 } from './tracked-sources.ts';
@@ -117,6 +175,11 @@ import { sourceExecutionCompatibilityViolations } from './source-execution-polic
 import { sessionResourceOwnershipViolations } from './session-resource-ownership.ts';
 import { applicationLifecycleOwnershipViolations } from './application-lifecycle-policy.ts';
 import { iosSnapshotEngineOwnershipViolations } from './ios-snapshot-engine-policy.ts';
+import {
+  checkPackageIsolation,
+  parseManifests,
+  PLUGIN_FRAMEWORK_ISOLATION,
+} from './package-isolation.ts';
 import { providerSnapshotPresentationViolations } from './provider-snapshot-presentation-policy.ts';
 import { snapshotAssemblyPresentationViolations } from './snapshot-assembly-presentation-policy.ts';
 import { RETIRED_PATH_RULES, retiredPathRuleViolations } from './retired-paths-policy.ts';
@@ -212,14 +275,23 @@ function checkRecordRuntimeOwnership(sources: ReadonlyMap<string, string>): Laye
  * Catches: a value import that runs against the ranked target spine's declared order (a lower
  *   zone importing a higher one) — the runtime-consequential half of what R6 also checks for
  *   type-only edges; neither zone-policy.ts's table nor the cycle check names direction.
- * Evidence: 3d70943550 (#984) introduced the ranked spine and its back-edge check; docs/
- *   dependency-graph-findings.md tracks the count this rule ratchets.
+ * Evidence: 3d70943550 (#984) introduced the ranked spine and its back-edge check. It rejects every
+ *   back-edge outright, so no count is tracked.
  * Cost: not attributed (folded into check.ts's whole-graph pass; no standalone module or
  *   test file to size separately).
  * Kill criterion: none enforced today; retire only by maintainer decision that the ranked spine's
  *   import direction no longer matters. Splitting zones into packages would not replace it: the
  *   A4 spike found an undeclared workspace package still resolves through root node_modules and
  *   a relative tunnel into another package's src still compiles.
+ * Scope: static value imports. Dynamic imports are out of scope for R5 and R80 by decision
+ *   (#3280). An `import()` target never joins the importer's eager closure, so a lazy edge cannot
+ *   cost what a value back-edge costs, and the code places lazy seams exactly where a module
+ *   defers one ranked above it or one that depends back on it: `cli/process-entry.ts` loads
+ *   `cli.ts`, the MCP tools load the typed client, the provider plugin policy loads the host
+ *   capabilities a plugin's `setup` receives, and the platform runtime loads its operation host
+ *   (`loadHost`), which reads daemon session artifacts. Ranking them would reject that pattern
+ *   rather than a mistake; what a lazy edge may load is owned by R13's laziness policy and the
+ *   eager-closure budgets.
  */
 function checkBackEdges(edges: readonly ResolvedImportEdge[]): LayeringViolation[] {
   const seen = new Set<string>();
@@ -245,7 +317,7 @@ function checkSessionStateOwnership(sources: ReadonlyMap<string, string>): Layer
     return [
       {
         rule: 'R7 session-state-ownership',
-        file: 'src/daemon/session-state.ts',
+        file: `${DAEMON_ROOT}/core/session-state.ts`,
         line: 1,
         message: 'no daemon module declares SessionState, so its ownership cannot be checked.',
       },
@@ -298,6 +370,24 @@ function checkSessionStateOwnership(sources: ReadonlyMap<string, string>): Layer
       });
       continue;
     }
+    const syntaxFailures: Readonly<Record<string, string>> = {
+      '[patch-shape]':
+        'Session updates require an explicit patch literal or inline synchronous callback returning named keys. Computed keys, spreads, getters, async callbacks and opaque patches cannot establish field ownership.',
+      '[reentrant-patch]':
+        'A session patch callback must not call back into the store. Read the supplied current record and return named fields synchronously.',
+      '[whole-record-spread]':
+        'Whole SessionState copies are allowed only inside the store or declared draft constructors. Update an existing lifetime through its field owner with a named patch.',
+    };
+    const syntaxFailure = syntaxFailures[write.field];
+    if (syntaxFailure) {
+      violations.push({
+        rule: 'R7 session-state-ownership',
+        file: write.file,
+        line: write.line,
+        message: syntaxFailure,
+      });
+      continue;
+    }
     if (owners === undefined) {
       const storeOwned = STORE_OWNED_SESSION_STATE_FIELDS.has(write.field);
       violations.push({
@@ -307,7 +397,7 @@ function checkSessionStateOwnership(sources: ReadonlyMap<string, string>): Layer
         message: storeOwned
           ? `session.${write.field} is classified store-established ` +
             `(STORE_OWNED_SESSION_STATE_FIELDS), meaning nothing mutates it after construction — ` +
-            `but this is a direct write. Route it through the store, or move the field into ` +
+            `but this is a write. Route it through the store, or move the field into ` +
             `SESSION_STATE_FIELD_OWNERS with this module as its owner.`
           : `session.${write.field} has no declared owner. SessionStore hands out the live ` +
             `record, so this write is durable: name the owning module in ` +
@@ -346,6 +436,11 @@ function checkSessionStateOwnership(sources: ReadonlyMap<string, string>): Layer
   return violations;
 }
 
+/** The total number of wire-published `reason` literal sites a measurement holds. */
+function untypedReasonSiteCount(measurement: UntypedReasonLiterals): number {
+  return Object.values(measurement).reduce((sum, sites) => sum + sites.length, 0);
+}
+
 function report(
   files: readonly string[],
   violations: readonly LayeringViolation[],
@@ -360,10 +455,15 @@ function report(
     const measuredOverlay = handlerOwnedOverlay(ratchets.sessionAuthority);
     const handlerOwnedShapeFiles = measuredOverlay.shapeFiles.length;
     const handlerOwnedAuthorityFiles = measuredOverlay.authorityFiles.length;
+    const remainingRaces = Object.values(ratchets.promiseRaces).reduce(
+      (sum, count) => sum + count,
+      0,
+    );
     process.stdout.write(
       `Layering guard: OK — ${files.length} source files satisfy R2 and contain no ` +
         `value-import cycles (both checked globally); the ranked target spine contains no ` +
-        `back-edges; the ranked spine's type-only inversions hold at or under the merge-base ` +
+        `back-edges and the zone graph no value-import cycle (R80); the ranked spine's ` +
+        `type-only inversions hold at or under the merge-base ` +
         `${reference.ref.slice(0, 10)} per zone pair (R6, ${inversions} remaining); ` +
         `${RETIRED_PATH_RULES.R14.rule} permits no tracked paths under retired src/utils; ` +
         `all ${sessionStateFieldCount()} SessionState fields are classified and every write is ` +
@@ -371,12 +471,27 @@ function report(
         `${ratchets.largestTypeCycle.length} files (R9); ${daemonModularitySummary(reference)}; ` +
         `${packageBoundariesSummary(repoRoot)}; ${platformPackagePolicySummary()}; ` +
         `runtime facts remain the only device-command admission authority and daemon code cannot ` +
-        `manufacture narrowed runtime proof (R66); R65 keeps production src/daemon free of ` +
+        `manufacture narrowed runtime proof (R66); R65 keeps production packages/daemon/src ` +
+        `free of ` +
         `concrete platform imports in every executable and type-only form; ` +
-        `${DAEMON_PLATFORM_RUNTIME_EDGES.length} daemon-to-root platform-runtime edges hold ` +
-        `their #2278 classification (R76); and the handler-owned SessionState/SessionStore ` +
+        `no production daemon file reaches the root platform-runtime family or a hub that ` +
+        `does (R76); the daemon process reaches no caller-side replay source module over ` +
+        `static or dynamic edges (R82); process globals stay at declared entries and ` +
+        `command-host reads stay at command-execution/spawn boundaries (R86); ` +
+        `${packageExportSurfaceSummary(ratchets.testOnlyExports, reference.testOnlyExports)}; ` +
+        `${testColocationSummary(ratchets.unmatchedTests, reference.unmatchedTests)}; ` +
+        `\`Promise.race(\` counts per package hold at or under the merge-base ` +
+        `${reference.ref.slice(0, 10)} (R88, ${remainingRaces} remaining); and ` +
+        `the handler-owned SessionState/SessionStore ` +
         `authority overlay holds at or under the merge-base (R75, ` +
-        `${handlerOwnedShapeFiles} shape / ${handlerOwnedAuthorityFiles} authority files).\n`,
+        `${handlerOwnedShapeFiles} shape / ${handlerOwnedAuthorityFiles} authority files); and ` +
+        `every production daemon file lives under a layer folder with no upward static edges ` +
+        `across core < resources < execution < sessions < server (R81; dynamic cross-layer edges ` +
+        `are reported above when present); and every wire-published reason literal names a value ` +
+        `its file published at the merge-base (${untypedReasonSiteCount(ratchets.untypedReasonLiterals)} sites in ` +
+        `${Object.keys(ratchets.untypedReasonLiterals).length} file(s) against ` +
+        `${untypedReasonSiteCount(reference.untypedReasonLiterals)} in ` +
+        `${Object.keys(reference.untypedReasonLiterals).length}).\n`,
     );
     return 0;
   }
@@ -427,6 +542,7 @@ export type LayeringRule = (context: LayeringContext) => LayeringViolation[];
  */
 export const LAYERING_RULE_IDS = [
   'zone-policies',
+  'commands-schema-boundary',
   'value-import-cycles',
   'runtime-execution-integrity',
   'source-execution-compatibility',
@@ -437,12 +553,15 @@ export const LAYERING_RULE_IDS = [
   'substrate-domain-shape',
   'selector-pipeline-ownership',
   'back-edges',
+  'zone-value-dag',
   'type-spine-inversions',
   'session-state-ownership',
   'daemon-modularity-ratchets',
   'daemon-platform-boundary',
   'package-boundaries',
   'platform-package-policy',
+  'apple-runner-host-port',
+  'apple-simulator-scope',
   'retired-platforms-zone',
   'src-utils-retirement',
   'replay-ownership',
@@ -450,13 +569,24 @@ export const LAYERING_RULE_IDS = [
   'provider-snapshot-presentation-ownership',
   'snapshot-assembly-presentation-neutrality',
   'daemon-platform-runtime-inventory',
+  'process-globals',
+  'daemon-process-reach',
+  'daemon-client-entry',
   'session-authority-overlay',
+  'daemon-layers',
+  'package-export-surface',
+  'plugin-framework-independence',
+  'test-colocation',
+  'unique-exported-type-names',
+  'untyped-reason-literals',
+  'promise-race-ratchet',
 ] as const;
 
 export type LayeringRuleId = (typeof LAYERING_RULE_IDS)[number];
 
 export const LAYERING_RULES: Readonly<Record<LayeringRuleId, LayeringRule>> = {
   'zone-policies': (context) => checkLayeringRules(context.edges),
+  'commands-schema-boundary': (context) => checkCommandsSchemaBoundary(context.edges),
   'value-import-cycles': (context) => checkCycles(context.edges),
   'runtime-execution-integrity': (context) => runtimeExecutionIntegrityViolations(context.sources),
   'source-execution-compatibility': (context) =>
@@ -474,6 +604,7 @@ export const LAYERING_RULES: Readonly<Record<LayeringRuleId, LayeringRule>> = {
   'selector-pipeline-ownership': (context) =>
     selectorPipelineOwnershipViolations(context.edges, workspaceSpecifierTargets(repoRoot)),
   'back-edges': (context) => checkBackEdges(context.edges),
+  'zone-value-dag': (context) => checkZoneValueDag(context.edges),
   'type-spine-inversions': (context) =>
     checkTypeInversions(context.edges, context.reference.typeInversions),
   'session-state-ownership': (context) => checkSessionStateOwnership(context.sources),
@@ -493,6 +624,9 @@ export const LAYERING_RULES: Readonly<Record<LayeringRuleId, LayeringRule>> = {
       readTrackedPlatformPackageDeclarations(repoRoot),
       { untrackedProductionFiles: listUntrackedProductionTypeScriptFiles(repoRoot) },
     ),
+  'apple-runner-host-port': (context) =>
+    appleRunnerHostPortViolations(context.allTypeScriptSources),
+  'apple-simulator-scope': (context) => appleSimulatorScopeViolations(context.allTypeScriptSources),
   'retired-platforms-zone': () => checkRetiredPlatformsZone(listTrackedPlatformZoneFiles(repoRoot)),
   'src-utils-retirement': (context) =>
     retiredPathRuleViolations('R14', context.trackedSrcUtilsFiles),
@@ -507,11 +641,49 @@ export const LAYERING_RULES: Readonly<Record<LayeringRuleId, LayeringRule>> = {
     snapshotAssemblyPresentationViolations(context.sources, context.edges),
   'daemon-platform-runtime-inventory': (context) =>
     checkDaemonPlatformRuntimeInventory(context.edges),
+  'process-globals': (context) => processGlobalsViolations(context.allTypeScriptSources),
+  'daemon-process-reach': (context) => checkDaemonProcessReach(context.sourceFiles, context.edges),
+  'daemon-client-entry': (context) => checkDaemonClientEntry(context.sourceFiles, context.edges),
   'session-authority-overlay': (context) =>
     checkSessionAuthorityOverlay(
       context.ratchets.sessionAuthority,
       context.reference.sessionAuthority,
     ),
+  'daemon-layers': (context) =>
+    checkDaemonLayers(
+      context.sourceFiles.filter((file) => file.startsWith(DAEMON_SOURCE_ROOT)),
+      context.edges,
+    ),
+  'package-export-surface': (context) => [
+    ...checkPackageExportSurface(
+      context.ratchets.testOnlyExports,
+      context.reference.testOnlyExports,
+    ),
+    ...checkPackageEntrySurfaces(
+      parseManifests(readTrackedPackageManifests(repoRoot)),
+      context.allTypeScriptSources,
+    ),
+  ],
+  'plugin-framework-independence': (context) =>
+    checkPackageIsolation(
+      parseManifests(readTrackedPackageManifests(repoRoot)),
+      context.allTypeScriptSources,
+      PLUGIN_FRAMEWORK_ISOLATION,
+    ),
+  'test-colocation': (context) =>
+    checkTestColocation(context.ratchets.unmatchedTests, context.reference.unmatchedTests),
+  'unique-exported-type-names': (context) =>
+    uniqueExportedTypeNamesViolations(
+      [...context.sources].map(([path, source]) => ({ path, source })),
+      workspaceSpecifierTargets(repoRoot),
+    ),
+  'untyped-reason-literals': (context) =>
+    checkUntypedReasonLiterals(
+      context.ratchets.untypedReasonLiterals,
+      context.reference.untypedReasonLiterals,
+    ),
+  'promise-race-ratchet': (context) =>
+    checkPromiseRaceCounts(context.sources, context.reference.promiseRaces),
 };
 
 export function main(): number {
@@ -524,7 +696,10 @@ export function main(): number {
   const parse = memoizedImportParser();
   const edges = resolveImportEdges(sources, workspaceSpecifierTargets(repoRoot), parse);
   // Measured once and threaded: the rules and the success line must report the same numbers.
-  const ratchets = measureRatchets(sources, edges);
+  const ratchets = measureRatchets(sources, edges, {
+    manifests: readTrackedPackageManifests(repoRoot),
+    files: listTrackedSourceTreeFiles(repoRoot),
+  });
   const reference = mergeBaseRatchets(repoRoot, parse);
   const context: LayeringContext = {
     sourceFiles,

@@ -1,13 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CliFlags } from '@agent-device/contracts/command';
-import type { AgentDeviceClient } from '../agent-device-client.ts';
+import type { Lease, LeaseDevice, LeaseDeviceSpec } from '@agent-device/contracts/client';
+import type { AgentDeviceClient } from '@agent-device/command-surface';
 import {
   hashRemoteConfigFile,
   writeRemoteConnectionState,
   type RemoteConnectionState,
-} from '../remote/remote-connection-state.ts';
-import { mkdtempForTestSync } from './test-utils/tmp-dir.ts';
+} from '@agent-device/remote/remote-connection-state';
+import { bindTestCommandHost, mkdtempForTestSync } from '@agent-device/test-kit';
+
+// Every suite that imports this runs its tests as a command host.
+bindTestCommandHost();
 
 export const unexpectedCommandCall = async (): Promise<never> => {
   throw new Error('unexpected call');
@@ -96,6 +100,8 @@ export function createTestClient(
           tenantId: request.tenant,
           runId: request.runId,
           backend: request.leaseBackend ?? 'android-instance',
+          // A daemon that creates the lease for this request says so; see Lease.created.
+          created: true,
         })),
       heartbeat:
         options.heartbeat ??
@@ -104,6 +110,8 @@ export function createTestClient(
           tenantId: request.tenant ?? 'acme',
           runId: request.runId ?? 'run-123',
           backend: request.leaseBackend ?? 'android-instance',
+          // A daemon renews only a lease whose device matches the key the heartbeat names.
+          ...(request.deviceKey ? { deviceKey: request.deviceKey } : {}),
         })),
       release: options.release ?? (async () => ({ released: true })),
     }),
@@ -204,6 +212,7 @@ export function recordedLeaseAllocate(options: {
         leaseProvider: incoming.leaseProvider,
         clientId: incoming.clientId,
         deviceKey: incoming.deviceKey,
+        created: true,
       };
     },
     get request() {
@@ -278,5 +287,67 @@ export function forceConnectFlags(
     session: 'adc-android',
     platform: 'android',
     ...options,
+  };
+}
+
+/** A proxy connection profile, its stored connection state, and the flags a proxy command runs with. */
+export function proxyWorkspace(
+  prefix: string,
+  seed: {
+    leaseId?: string;
+    deviceKey?: string;
+    leaseDeviceSpec?: { leaseId: string; spec: LeaseDeviceSpec; device?: LeaseDevice };
+  } = {},
+) {
+  const workspace = connectionWorkspace(prefix);
+  fs.writeFileSync(
+    workspace.remoteConfigPath,
+    JSON.stringify({ daemonBaseUrl: 'https://daemon.example' }),
+  );
+  seedConnectionState({
+    stateDir: workspace.stateDir,
+    state: {
+      session: 'adc-proxy',
+      remoteConfigPath: workspace.remoteConfigPath,
+      daemon: { baseUrl: 'https://daemon.example' },
+      tenant: 'proxy',
+      runId: 'proxy-client-1',
+      leaseProvider: 'proxy',
+      clientId: 'client-1',
+      ...(seed.leaseId
+        ? { leaseId: seed.leaseId, leaseBackend: 'ios-instance', platform: 'ios' }
+        : {}),
+      ...(seed.deviceKey ? { deviceKey: seed.deviceKey } : {}),
+      ...(seed.leaseDeviceSpec ? { leaseDeviceSpec: seed.leaseDeviceSpec } : {}),
+    },
+  });
+  const flags = {
+    json: true,
+    help: false,
+    version: false,
+    stateDir: workspace.stateDir,
+    remoteConfig: workspace.remoteConfigPath,
+    daemonBaseUrl: 'https://daemon.example',
+    tenant: 'proxy',
+    runId: 'proxy-client-1',
+    session: 'adc-proxy',
+    platform: 'ios',
+  } as const;
+  return { ...workspace, flags };
+}
+
+/** The lease a proxy backend grants for `request`, on the device the request names unless `extra` overrides it. */
+export function grantedLease(request: LeaseAllocateRequest, extra: Partial<Lease> = {}): Lease {
+  return {
+    leaseId: 'lease-1',
+    tenantId: request.tenant,
+    runId: request.runId,
+    backend: request.leaseBackend ?? 'ios-instance',
+    leaseProvider: request.leaseProvider,
+    clientId: request.clientId,
+    deviceKey: request.deviceKey,
+    // These stubs stand for a current daemon, which says whether the request created the lease.
+    created: true,
+    ...extra,
   };
 }

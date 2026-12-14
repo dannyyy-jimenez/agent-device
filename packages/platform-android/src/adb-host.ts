@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AndroidHelperInstallDecision, AndroidImeHelperArtifact } from './helper-artifacts.ts';
+import type { AndroidTestImeFlushRecord } from './ime-recovery-marker.ts';
 import type {
+  AndroidAdbInvocation,
   AndroidAdbExecutor,
   AndroidAdbExecutorOptions,
   AndroidAdbExecutorResult,
@@ -11,7 +13,7 @@ import type {
 
 export type AndroidAdbCommandExecutorOverride = (
   cmd: string,
-  args: string[],
+  args: readonly string[],
   options: AndroidAdbExecutorOptions,
 ) => Promise<AndroidAdbExecutorResult> | undefined;
 
@@ -45,26 +47,18 @@ export type AndroidAdbHost = Readonly<{
   /** Narrow filesystem authority used by Android helper, SDK, and artifact mechanics. */
   files: AndroidAdbFileHost;
   /**
-   * Device-scoped local adb execution for `serial`, escaping any active command-executor
-   * override (a tunnel-backed provider shelling out to adb must not route back into itself)
-   * and owning the host-side process-group/teardown semantics.
+   * Local adb execution for one addressing decision, visible to an installed command-executor
+   * override so a scoped transport can answer for it. A caller that must not be captured — the
+   * device-scoped executor a provider would otherwise re-enter — wraps this in
+   * `withoutAdbCommandExecutorOverride`. The invocation's command is appended verbatim; only
+   * `target` is lowered into adb global options.
    */
-  execSerialAdb(
-    serial: string,
-    args: string[],
+  execAdb(
+    invocation: AndroidAdbInvocation,
     options?: AndroidAdbExecutorOptions,
   ): Promise<AndroidAdbExecutorResult>;
-  /** Device-scoped local adb background spawn for `serial`; the host owns stream wiring. */
-  spawnSerialAdb(
-    serial: string,
-    args: string[],
-    options?: AndroidAdbSpawnOptions,
-  ): AndroidAdbProcess;
-  /** Host-global adb execution (no serial), e.g. `adb devices`. */
-  execHostAdb(
-    args: string[],
-    options?: AndroidAdbExecutorOptions,
-  ): Promise<AndroidAdbExecutorResult>;
+  /** Local adb background spawn for one addressing decision; the host owns stream wiring. */
+  spawnAdb(invocation: AndroidAdbInvocation, options?: AndroidAdbSpawnOptions): AndroidAdbProcess;
   /** Installs `override` as the host command-executor override for the duration of `fn`. */
   withAdbCommandExecutorOverride<T>(
     override: AndroidAdbCommandExecutorOverride,
@@ -82,11 +76,22 @@ export type AndroidAdbHost = Readonly<{
     extra?: Record<string, unknown>,
   ): Record<string, unknown>;
   emitDiagnostic(event: AndroidAdbDiagnosticEvent): void;
+  /**
+   * Host monotonic time in milliseconds, shared by every process on one host boot and moved by
+   * no wall-clock step. Durable test-IME flush deadlines compare across daemon restarts on it.
+   */
+  monotonicNowMs(): number;
   /** Durable per-state-dir test-IME recovery markers (host-side files). */
   imeRecoveryMarkers: Readonly<{
     write(stateDir: string, serial: string): Promise<boolean>;
     clear(stateDir: string, serial: string): Promise<void>;
     read(stateDir: string): Promise<string[]>;
+  }>;
+  /** Durable per-state-dir test-IME flush deadlines (host-side files). */
+  imeFlushRecords: Readonly<{
+    write(stateDir: string, serial: string, record: AndroidTestImeFlushRecord): Promise<void>;
+    clear(stateDir: string, serial: string): Promise<void>;
+    read(stateDir: string, serial: string): Promise<AndroidTestImeFlushRecord | undefined>;
   }>;
   /** Resolves an npm-bundled helper artifact from the packaged install tree. */
   resolveHelperArtifact<Manifest extends { assetName: string }>(options: {
@@ -97,21 +102,22 @@ export type AndroidAdbHost = Readonly<{
   }): Promise<{ apkPath: string; manifest: Manifest }>;
   /** Shared helper APK install/version-check/checksum lifecycle. */
   ensureHelperInstalled(
-    config: Readonly<{ cache: Set<string>; installTimeoutMs: number; helperLabel: string }>,
+    config: Readonly<{ cache: Map<string, string>; installTimeoutMs: number; helperLabel: string }>,
     request: Readonly<{
       adb: AndroidAdbExecutor;
       adbProvider: AndroidAdbProvider;
       artifact: AndroidImeHelperArtifact;
       deviceKey: string;
+      beforeInstall?: () => Promise<void>;
     }>,
   ): Promise<AndroidHelperInstallDecision>;
 }>;
 
 let boundHost: AndroidAdbHost | undefined;
 
-/** Scoped override for host-global and explicitly serial-qualified adb argv. */
+/** Scoped override for host-global and explicitly serial-qualified adb invocations. */
 export type AndroidAdbHostTransport = (
-  args: string[],
+  invocation: AndroidAdbInvocation,
   options?: AndroidAdbExecutorOptions,
 ) => Promise<AndroidAdbExecutorResult>;
 
@@ -138,20 +144,21 @@ export function requireAndroidAdbHost(): AndroidAdbHost {
  * innermost-first and restore automatically.
  */
 export async function runAndroidHostAdb(
-  args: string[],
+  invocation: AndroidAdbInvocation,
   options?: AndroidAdbExecutorOptions,
 ): Promise<AndroidAdbExecutorResult> {
   const host = requireAndroidAdbHost();
   const transport = androidAdbHostTransportScope.getStore();
   const result = host.coerceAdbResult(
     transport
-      ? await transport(args, options)
-      : await host.execHostAdb(args, { ...options, allowFailure: true }),
+      ? await transport(invocation, options)
+      : await host.execAdb(invocation, { ...options, allowFailure: true }),
   );
   if (!options?.allowFailure && result.exitCode !== 0) {
     const { androidAdbResultError } = await import('./adb-failure.ts');
+    const { serializeAndroidAdbInvocation } = await import('./adb-transport.ts');
     throw androidAdbResultError(
-      `adb ${args.join(' ')} exited with code ${result.exitCode}`,
+      `adb ${serializeAndroidAdbInvocation(invocation).join(' ')} exited with code ${result.exitCode}`,
       result,
     );
   }

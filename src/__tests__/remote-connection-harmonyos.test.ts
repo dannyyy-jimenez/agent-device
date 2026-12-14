@@ -1,3 +1,4 @@
+import { bindTestCommandHost, createTestHostEnvironment } from '@agent-device/test-kit';
 import { expect, test } from 'vitest';
 import fs from 'node:fs';
 import {
@@ -6,13 +7,12 @@ import {
   forceConnectFlags,
   seedConnectionState,
 } from './remote-connection.fixtures.ts';
-import {
-  materializeRemoteConnectionForCommand,
-  resolveRequestedLeaseBackend,
-} from '../cli/commands/connection-runtime.ts';
+import { materializeRemoteConnectionForCommand } from './test-utils/materialize-connection.ts';
+import { resolveRequestedLeaseBackend } from '../cli/commands/connection-lease-transaction.ts';
 import { disconnectCommand } from '../cli/commands/connection.ts';
-import { readRemoteConnectionState } from '../remote/remote-connection-state.ts';
-import { LeaseRegistry } from '../daemon/lease-registry.ts';
+import { readRemoteConnectionState } from '@agent-device/remote/remote-connection-state';
+
+bindTestCommandHost();
 
 test('HarmonyOS platform resolves to its proxy lease backend', () => {
   expect(
@@ -26,10 +26,79 @@ test('HarmonyOS platform resolves to its proxy lease backend', () => {
   ).toBe('harmonyos-instance');
 });
 
-test.each(['apple', 'harmonyos', 'ios', 'android'] as const)(
-  'stored Harmony runtime compatibility respects %s selection',
+test('stored Harmony runtime compatibility keeps the HarmonyOS runtime for a HarmonyOS selection', async () => {
+  const { stateDir, remoteConfigPath } = connectionWorkspace('harmonyos-runtime-');
+  fs.writeFileSync(remoteConfigPath, JSON.stringify({ daemonBaseUrl: 'https://daemon.example' }));
+  seedConnectionState({
+    stateDir,
+    state: {
+      session: 'runtime-compat',
+      remoteConfigPath,
+      daemon: { baseUrl: 'https://daemon.example' },
+      tenant: 'proxy',
+      runId: 'compat-run',
+      leaseId: 'compat-existing',
+      leaseBackend: 'harmonyos-instance',
+      runtime: { platform: 'harmonyos', launchUrl: 'demo://open' },
+    },
+  });
+  const materialized = await materializeRemoteConnectionForCommand({
+    host: createTestHostEnvironment(),
+    command: 'snapshot',
+    client: createTestClient(),
+    flags: {
+      json: true,
+      help: false,
+      version: false,
+      stateDir,
+      remoteConfig: remoteConfigPath,
+      session: 'runtime-compat',
+      platform: 'harmonyos',
+    },
+  });
+  expect(materialized.runtime?.platform).toBe('harmonyos');
+});
+
+/**
+ * A backend that rents HarmonyOS devices is the device this connection holds, even when the record
+ * never wrote a platform, so any other family is refused rather than sent along the existing lease
+ * (#2962). Before the backend was read, `apple` silently ran as a HarmonyOS snapshot and `ios` went
+ * out as an `ios` snapshot — both against a `harmonyos-instance` lease.
+ */
+async function expectRejectedSelection(
+  stateDir: string,
+  remoteConfigPath: string,
+  platform: 'apple' | 'ios' | 'android',
+): Promise<void> {
+  await expect(
+    materializeRemoteConnectionForCommand({
+      host: createTestHostEnvironment(),
+      command: 'snapshot',
+      client: createTestClient(),
+      flags: {
+        json: true,
+        help: false,
+        version: false,
+        stateDir,
+        remoteConfig: remoteConfigPath,
+        session: 'runtime-compat',
+        platform,
+      },
+    }),
+  ).rejects.toMatchObject({
+    code: 'INVALID_ARGS',
+    details: {
+      reason: 'CONNECTION_PLATFORM_CONFLICT',
+      platform: 'harmonyos',
+      requestedPlatform: platform,
+    },
+  });
+}
+
+test.each(['apple', 'ios', 'android'] as const)(
+  'a harmonyos-instance lease refuses a %s selection',
   async (platform) => {
-    const { stateDir, remoteConfigPath } = connectionWorkspace('harmonyos-runtime-');
+    const { stateDir, remoteConfigPath } = connectionWorkspace('harmonyos-runtime-reject-');
     fs.writeFileSync(remoteConfigPath, JSON.stringify({ daemonBaseUrl: 'https://daemon.example' }));
     seedConnectionState({
       stateDir,
@@ -44,24 +113,7 @@ test.each(['apple', 'harmonyos', 'ios', 'android'] as const)(
         runtime: { platform: 'harmonyos', launchUrl: 'demo://open' },
       },
     });
-    const materialized = await materializeRemoteConnectionForCommand({
-      command: 'snapshot',
-      client: createTestClient(),
-      flags: {
-        json: true,
-        help: false,
-        version: false,
-        stateDir,
-        remoteConfig: remoteConfigPath,
-        session: 'runtime-compat',
-        platform,
-      },
-    });
-    if (platform === 'apple' || platform === 'harmonyos') {
-      expect(materialized.runtime?.platform).toBe('harmonyos');
-    } else {
-      expect(materialized.runtime).toBeUndefined();
-    }
+    await expectRejectedSelection(stateDir, remoteConfigPath, platform);
   },
 );
 
@@ -80,8 +132,10 @@ test('proxy HarmonyOS inventory materializes a scoped lease and closes that same
       clientId: 'harmony-client',
     },
   });
-  const registry = new LeaseRegistry();
-  const allocated: string[] = [];
+  const leaseId = 'harmony-proxy-lease';
+  let allocationRequest:
+    | Parameters<ReturnType<typeof createTestClient>['leases']['allocate']>[0]
+    | undefined;
   const released: string[] = [];
   const client = createTestClient({
     listDevices: async () => [
@@ -97,18 +151,20 @@ test('proxy HarmonyOS inventory materializes a scoped lease and closes that same
       },
     ],
     allocate: async (request) => {
-      expect(request.leaseBackend).toBe('harmonyos-instance');
-      expect(request.deviceKey).toBe('harmonyos:mobile:127.0.0.1:16001');
-      const lease = registry.allocateLease({ ...request, tenantId: request.tenant });
-      allocated.push(lease.leaseId);
-      return lease;
+      allocationRequest = request;
+      return {
+        leaseId,
+        tenantId: request.tenant,
+        runId: request.runId,
+        backend: request.leaseBackend ?? 'harmonyos-instance',
+        leaseProvider: request.leaseProvider,
+        clientId: request.clientId,
+        deviceKey: request.deviceKey,
+      };
     },
-    heartbeat: async (request) => registry.heartbeatLease({ ...request, tenantId: request.tenant }),
     release: async (request) => {
-      const result = registry.releaseLease({ ...request, tenantId: request.tenant });
-      expect(result.released).toBe(true);
       released.push(request.leaseId);
-      return result;
+      return { released: request.leaseId === leaseId };
     },
   });
   const flags = {
@@ -120,6 +176,7 @@ test('proxy HarmonyOS inventory materializes a scoped lease and closes that same
     session: 'harmony-proxy',
   };
   const materialized = await materializeRemoteConnectionForCommand({
+    host: createTestHostEnvironment(),
     command: 'open',
     flags,
     client,
@@ -127,19 +184,13 @@ test('proxy HarmonyOS inventory materializes a scoped lease and closes that same
   expect(materialized.flags.platform).toBe('harmonyos');
   expect(materialized.flags.serial).toBe('127.0.0.1:16001');
   expect(materialized.flags.leaseBackend).toBe('harmonyos-instance');
-  expect(materialized.flags.leaseId).toBe(allocated[0]);
-  expect(readRemoteConnectionState({ stateDir, session: flags.session })?.leaseId).toBe(
-    allocated[0],
-  );
-  expect(() =>
-    registry.assertLeaseAdmission({
-      leaseId: allocated[0],
-      tenantId: 'proxy',
-      runId: 'harmony-run',
-      leaseBackend: 'android-instance',
-    }),
-  ).toThrow();
-  await disconnectCommand({ positionals: [], flags, client });
-  expect(released).toEqual(allocated);
+  expect(materialized.flags.leaseId).toBe(leaseId);
+  expect(allocationRequest).toMatchObject({
+    leaseBackend: 'harmonyos-instance',
+    deviceKey: 'harmonyos:mobile:127.0.0.1:16001',
+  });
+  expect(readRemoteConnectionState({ stateDir, session: flags.session })?.leaseId).toBe(leaseId);
+  await disconnectCommand({ host: createTestHostEnvironment(), positionals: [], flags, client });
+  expect(released).toEqual([leaseId]);
   expect(readRemoteConnectionState({ stateDir, session: flags.session })).toBeNull();
 });

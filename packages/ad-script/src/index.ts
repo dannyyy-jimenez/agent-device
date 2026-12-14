@@ -1,5 +1,5 @@
 export { parseReplayScriptDetailed, readReplayScriptMetadata } from './internal/script.ts';
-export type { ReplayScriptMetadata } from './internal/script.ts';
+export type { ReplayScriptMetadata } from '@agent-device/contracts/replay-script-data';
 
 export { resolveDeclaredScriptPlatform } from './internal/open-script.ts';
 
@@ -10,6 +10,8 @@ export {
   formatScriptStringLiteral,
   isClickLikeCommand,
   isTouchTargetCommand,
+  SCRIPT_FLAG_COMMANDS,
+  scriptFlagEntries,
   stripRecordedRefGeneration,
 } from './internal/script-utils.ts';
 
@@ -20,7 +22,7 @@ export {
 
 export {
   parseTargetAnnotationV1Payload,
-  serializeTargetAnnotationV1,
+  serializeRawTargetAnnotationV1,
   truncateToUtf8Bytes,
   utf8ByteLength,
   TARGET_ANNOTATION_MAX_ANCESTRY,
@@ -37,6 +39,7 @@ export {
   localIdentitiesEqual,
   matchesAncestryPrefix,
   matchesLocalIdentity,
+  nodeRectByIdentity,
   readNodeLocalIdentity,
   readNodeStructuralDenotation,
   siblingOrdinal,
@@ -50,6 +53,7 @@ export {
   buildReplayVarScope,
   collectReplayScrubbableVarValues,
   collectReplayShellEnv,
+  escapeReplayAction,
   parseReplayCliEnvEntries,
   readReplayCliEnvEntries,
   readReplayShellEnvSource,
@@ -58,13 +62,20 @@ export {
 
 export {
   isMaestroYamlPath,
+  isReplayBackendId,
   maestroBackendRequiredMessage,
   resolveReplayFormat,
+  unsupportedReplayBackendMessage,
+  type ReplayBackendId,
+  type ReplayFormat,
 } from './internal/format.ts';
 
 export {
+  inferFillText,
+  isSensitiveFillText,
   readRecordedInputVariableName,
   recordedInputPlaceholder,
+  sensitiveFillPlaceholder,
   validateRecordedInputVariableName,
 } from './internal/recorded-input.ts';
 

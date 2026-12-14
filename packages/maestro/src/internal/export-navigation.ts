@@ -1,3 +1,4 @@
+import { isDeepLinkTarget } from '@agent-device/contracts/command';
 import type { SessionAction } from '@agent-device/contracts/session';
 import type { ConvertedAction, MaestroExportCommand } from './export-types.ts';
 
@@ -15,12 +16,12 @@ function convertOpenAction(action: SessionAction): ConvertedAction {
   const [first, second] = action.positionals;
   if (!first) return { kind: 'unsupported', message: 'open requires an app id or URL' };
 
-  if (isUrl(first)) {
+  if (isDeepLinkTarget(first)) {
     return { kind: 'commands', commands: [{ openLink: first }] };
   }
 
   const launchApp = buildLaunchAppCommand(action, first);
-  if (second && isUrl(second)) {
+  if (second && isDeepLinkTarget(second)) {
     return { kind: 'config', appId: first, commands: [launchApp, { openLink: second }] };
   }
   if (second) {
@@ -34,10 +35,10 @@ function buildLaunchAppCommand(action: SessionAction, appId: string): MaestroExp
 }
 
 function buildLaunchAppOptions(action: SessionAction): Record<string, unknown> {
-  const launchArgs = action.flags?.launchArgs;
+  const launchArgs = action.flags.launchArgs;
   const options: Record<string, unknown> = {};
-  if (action.flags?.relaunch === true) options.stopApp = true;
-  if (action.flags?.clearAppState === true) options.clearState = true;
+  if (action.flags.relaunch === true) options.stopApp = true;
+  if (action.flags.clearAppState === true) options.clearState = true;
   if (Array.isArray(launchArgs) && launchArgs.length > 0) {
     options.launchArguments = launchArgs;
   }
@@ -51,8 +52,4 @@ function convertKeyboardAction(action: SessionAction): ConvertedAction {
     return { kind: 'commands', commands: [{ pressKey: 'Enter' }] };
   }
   return { kind: 'unsupported', message: `keyboard ${subcommand ?? ''}`.trim() };
-}
-
-function isUrl(value: string): boolean {
-  return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value);
 }

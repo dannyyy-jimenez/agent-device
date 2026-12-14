@@ -1,44 +1,27 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
-import { test } from 'vitest';
-import { createSnapshotSourceHost } from './host.ts';
-import { SnapshotSourceError, snapshotSourceError } from './errors.ts';
-import { createSnapshotSourceDeadline } from './deadline.ts';
-import {
-  encodeSnapshotBridgeFrame,
-  SNAPSHOT_SOURCE_PROTOCOL_VERSION,
-  SNAPSHOT_SOURCE_VERSION,
-} from './protocol.ts';
+import { test, vi } from 'vitest';
+import { SnapshotSourceError } from '@agent-device/capture-kit/snapshot-source-channel';
+import { snapshotSourceError } from './errors.ts';
 import { SnapshotBridgeManager } from './lifecycle.ts';
-import type {
-  SnapshotSourceHost,
-  SnapshotSourceLimits,
-  SnapshotSourceProcess,
-  SnapshotSourceSocket,
-} from './types.ts';
+import { simulatorAddressFor } from '../core/simctl.ts';
+import {
+  limits,
+  simulatorDevice,
+  target,
+  bridge,
+  deadline,
+  waitForDispatch,
+  settleWithin,
+  waitForFixture,
+  createPause,
+  isClosedSourceFailure,
+  isHelperCrashFailure,
+  exitDiagnostics,
+  createLifecycleFixture,
+  installTimerOrderedTime,
+} from './lifecycle.fixtures.ts';
 
-const limits: SnapshotSourceLimits = {
-  maxRequestBytes: 64 * 1024,
-  maxResponseBytes: 4 * 1024,
-  maxNodes: 20,
-  maxTraversalDepth: 10,
-  maxDurationMs: 100,
-};
-
-const target = {
-  udid: 'simulator-1',
-  runtime: 'iOS 26.2',
-  pid: 123,
-  generation: 'generation-1',
-};
-
-const bridge = {
-  path: '/tmp/snapshot-bridge',
-  sourceHash: 'source-hash',
-  cacheKey: 'cache-key',
-  protocolVersion: SNAPSHOT_SOURCE_PROTOCOL_VERSION,
-  sourceVersion: SNAPSHOT_SOURCE_VERSION,
-};
+installTimerOrderedTime();
 
 test('the bridge manager reuses a healthy per-device helper and stops it exactly once', async () => {
   const fixture = createLifecycleFixture();
@@ -51,6 +34,28 @@ test('the bridge manager reuses a healthy per-device helper and stops it exactly
   assert.equal(fixture.sockets.length, 1);
   await manager.close();
   assert.deepEqual(fixture.processes[0]!.signals, ['SIGTERM']);
+});
+
+test('the helper starts inside the simulator set that owns the target', async () => {
+  const fixture = createLifecycleFixture();
+  const manager = new SnapshotBridgeManager(fixture.host);
+  const scopedTarget = {
+    ...target,
+    simulator: simulatorAddressFor({ ...simulatorDevice, simulatorSetPath: '/tmp/scoped-set' }),
+  };
+
+  await manager.request({
+    target: scopedTarget,
+    bridge,
+    limits,
+    maxDepth: 10,
+    deadline: deadline(),
+  });
+
+  assert.deepEqual(fixture.startedTargets, [
+    { udid: 'simulator-1', simulatorSetPath: '/tmp/scoped-set' },
+  ]);
+  await manager.close();
 });
 
 test('a new target generation reuses the healthy helper and carries generation per request', async () => {
@@ -72,8 +77,76 @@ test('a new target generation reuses the healthy helper and carries generation p
   assert.deepEqual(fixture.processes[0]!.signals, ['SIGTERM']);
 });
 
+test.each(['same-generation', 'same-generation-retry', 'new-generation'])(
+  'a late helper crash is consumed once by %s',
+  async (capture) => {
+    vi.useFakeTimers();
+    let connecting = true;
+    const fixture = createLifecycleFixture();
+    const manager = new SnapshotBridgeManager({
+      ...fixture.host,
+      connect: async (...args) => {
+        if (connecting)
+          throw snapshotSourceError('transport-failure', 'bridge-closed-before-connect');
+        return fixture.host.connect(...args);
+      },
+    });
+    try {
+      const first = assert.rejects(
+        manager.request({
+          target,
+          bridge,
+          limits,
+          maxDepth: 10,
+          deadline: deadline(undefined, 5000),
+        }),
+        (error: unknown) =>
+          error instanceof SnapshotSourceError && error.failureKind === 'preparing',
+      );
+      await vi.advanceTimersByTimeAsync(2001);
+      await first;
+      fixture.processes[0]!.crash();
+      await vi.advanceTimersByTimeAsync(20);
+      assert.equal(exitDiagnostics(fixture).length, 1);
+      if (capture !== 'new-generation') {
+        const observed = assert.rejects(
+          manager.request({
+            target,
+            bridge,
+            limits,
+            maxDepth: 10,
+            deadline: deadline(undefined, 5000),
+          }),
+          isHelperCrashFailure,
+        );
+        observed.catch(() => {});
+        await vi.advanceTimersByTimeAsync(2001);
+        await observed;
+        assert.equal(fixture.processes.length, 1);
+      }
+      connecting = false;
+      const generation = capture === 'same-generation-retry' ? target.generation : 'generation-2';
+      const next = { ...target, generation };
+      const retried = manager.request({
+        target: next,
+        bridge,
+        limits,
+        maxDepth: 10,
+        deadline: deadline(undefined, 5000),
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      assert.equal((await retried).generation, next.generation);
+      assert.equal(fixture.processes.length, 2);
+      assert.equal(fixture.sockets[0]?.writes, 1);
+    } finally {
+      await manager.close();
+    }
+  },
+);
+
 test('cancellation while queued prevents a later dispatch', async () => {
-  const fixture = createLifecycleFixture({ responseDelayMs: 200 });
+  const firstResponseDelayMs = 200;
+  const fixture = createLifecycleFixture({ responseDelayMs: firstResponseDelayMs });
   const manager = new SnapshotBridgeManager(fixture.host);
   const first = manager.request({
     target,
@@ -99,7 +172,10 @@ test('cancellation while queued prevents a later dispatch', async () => {
     queued,
     (error: unknown) => error instanceof SnapshotSourceError && error.failureKind === 'cancelled',
   );
-  assert.ok(Date.now() - startedAt < 100);
+  assert.ok(
+    Date.now() - startedAt < firstResponseDelayMs,
+    'the cancelled request waited for the in-flight response',
+  );
   assert.equal(fixture.sockets[0]?.writes, 1);
   await first;
   assert.equal(fixture.sockets.length, 1);
@@ -173,7 +249,8 @@ test('request cancellation after dispatch reaps the exact helper before recovery
     maxDepth: 10,
     deadline: deadline(controller.signal),
   });
-  setTimeout(() => controller.abort(), 10);
+  await waitForDispatch(fixture);
+  controller.abort();
 
   await assert.rejects(
     request,
@@ -337,6 +414,297 @@ test('the manager rejects a cached target replaced before acquisition begins', a
   await manager.close();
 });
 
+test('a close during the bridge directory setup leaves no bridge and refuses the capture', async () => {
+  const paused = createPause();
+  const fixture = createLifecycleFixture({ pauseAtDirectorySetup: paused.wait });
+  const manager = new SnapshotBridgeManager(fixture.host);
+  const request = manager.request({
+    target,
+    bridge,
+    limits,
+    maxDepth: 10,
+    deadline: deadline(undefined, 2000),
+  });
+  await waitForFixture(
+    () => fixture.directorySetups.length === 1,
+    'fixture never reached the bridge directory setup',
+  );
+
+  const closing = manager.close();
+  paused.release();
+
+  await assert.rejects(request, isClosedSourceFailure);
+  await closing;
+  // The creation was refused before it started its helper: nothing was left to reap.
+  assert.equal(fixture.processes.length, 0);
+  await assert.rejects(
+    manager.request({ target, bridge, limits, maxDepth: 10, deadline: deadline(undefined, 2000) }),
+    isClosedSourceFailure,
+  );
+  assert.equal(fixture.processes.length, 0);
+});
+
+test('a close while the bridge is connecting stops the helper it started and refuses the capture', async () => {
+  const paused = createPause();
+  const fixture = createLifecycleFixture({ pauseAtConnect: paused.wait });
+  const manager = new SnapshotBridgeManager(fixture.host);
+  const request = manager.request({
+    target,
+    bridge,
+    limits,
+    maxDepth: 10,
+    deadline: deadline(undefined, 2000),
+  });
+  await waitForFixture(() => fixture.connects.length === 1, 'fixture never reached the connect');
+
+  const closing = manager.close();
+  paused.release();
+
+  await assert.rejects(request, isClosedSourceFailure);
+  await closing;
+  // The helper and its connection were already started, so the refused creation had to stop both.
+  assert.equal(fixture.processes.length, 1);
+  assert.deepEqual(fixture.processes[0]!.signals, ['SIGTERM']);
+  assert.equal(fixture.processes[0]!.alive, false);
+  assert.equal(fixture.sockets.length, 1);
+  assert.equal(fixture.sockets[0]!.destroyed, true);
+  await manager.close();
+  assert.deepEqual(fixture.processes[0]!.signals, ['SIGTERM']);
+});
+
+test('a close refuses a queued capture instead of letting it wait for a stopped bridge', async () => {
+  const paused = createPause();
+  const fixture = createLifecycleFixture({ pauseAtConnect: paused.wait });
+  const manager = new SnapshotBridgeManager(fixture.host);
+  const creating = manager.request({
+    target,
+    bridge,
+    limits: { ...limits, maxDurationMs: 2000 },
+    maxDepth: 10,
+    deadline: deadline(undefined, 2000),
+  });
+  await waitForFixture(() => fixture.connects.length === 1, 'fixture never reached the connect');
+  const queued = manager.request({
+    target,
+    bridge,
+    limits: { ...limits, maxDurationMs: 2000 },
+    maxDepth: 10,
+    deadline: deadline(undefined, 2000),
+  });
+  const closing = manager.close();
+
+  // The queued capture is refused by the close itself, while the creation is still held at the connect:
+  // if the refusal ever waited for that creation, this await would never settle and the test would time
+  // out, so the order is a causal proof and needs no clock bound.
+  await assert.rejects(queued, isClosedSourceFailure);
+  assert.equal(fixture.connects.length, 1);
+  assert.equal(fixture.sockets.length, 0);
+  paused.release();
+
+  await assert.rejects(creating, isClosedSourceFailure);
+  await closing;
+  assert.equal(fixture.processes.length, 1);
+  assert.deepEqual(fixture.processes[0]!.signals, ['SIGTERM']);
+});
+
+test('a close while the helper exit status stays unread ends the capture instead of waiting for it', async () => {
+  const fixture = createLifecycleFixture({ helperGoneAtConnect: true });
+  const manager = new SnapshotBridgeManager(fixture.host);
+  const request = manager.request({
+    target,
+    bridge,
+    limits: { ...limits, maxDurationMs: 2000 },
+    maxDepth: 10,
+    deadline: deadline(undefined, 2000),
+  });
+  await waitForFixture(
+    () => (fixture.processes[0]?.exitStatusReads ?? 0) >= 1,
+    'the manager never asked for the helper exit status',
+  );
+
+  // Settled before the close: this capture is work the close has to wait for.
+  const outcome = request.then(
+    () => ({ refused: false as const }),
+    (error: unknown) => ({ refused: true as const, error }),
+  );
+
+  const closed = await settleWithin(manager.close(), 500);
+
+  assert.equal(closed, 'settled', 'close waited for an exit status that never arrived');
+  const settled = await outcome;
+  assert.equal(settled.refused, true);
+  assert.ok(settled.refused && isClosedSourceFailure(settled.error));
+  // The helper was already gone, so the refused creation had nothing to stop, and its refusal names
+  // the close rather than a crash whose outcome the manager never learned.
+  assert.deepEqual(fixture.processes[0]!.signals, []);
+  assert.equal(fixture.connects.length, 1);
+  assert.equal(fixture.sockets.length, 0);
+  assert.equal(
+    fixture.diagnostics.some((event) => event.phase === 'ios.snapshot-source.bridge-process-exit'),
+    false,
+  );
+});
+
+test('an exit status that answers before the close still reports the helper crash', async () => {
+  const fixture = createLifecycleFixture({ helperGoneAtConnect: true });
+  const helper = () => fixture.processes[0]!;
+  const manager = new SnapshotBridgeManager(fixture.host);
+  const request = manager.request({
+    target,
+    bridge,
+    limits: { ...limits, maxDurationMs: 2000 },
+    maxDepth: 10,
+    deadline: deadline(undefined, 2000),
+  });
+  await waitForFixture(
+    () => helper()?.exitStatusReads >= 1,
+    'the manager never asked for the helper exit status',
+  );
+
+  helper().crash();
+  const closing = manager.close();
+
+  await assert.rejects(request, isHelperCrashFailure);
+  await closing;
+  assert.deepEqual(helper().signals, []);
+  const exitDiagnostic = fixture.diagnostics.filter(
+    (event) => event.phase === 'ios.snapshot-source.bridge-process-exit',
+  );
+  assert.equal(exitDiagnostic.length, 1);
+  assert.equal(exitDiagnostic[0]?.data?.exitCode, 1);
+});
+
+test('a status read that fails before the close still reports the helper crash', async () => {
+  const fixture = createLifecycleFixture({ helperGoneAtConnect: true });
+  const helper = () => fixture.processes[0]!;
+  const manager = new SnapshotBridgeManager(fixture.host);
+  const request = manager.request({
+    target,
+    bridge,
+    limits: { ...limits, maxDurationMs: 2000 },
+    maxDepth: 10,
+    deadline: deadline(undefined, 2000),
+  });
+  await waitForFixture(
+    () => helper()?.exitStatusReads >= 1,
+    'the manager never asked for the helper exit status',
+  );
+
+  helper().exitWithFailedStatus();
+  const closing = manager.close();
+
+  await assert.rejects(request, isHelperCrashFailure);
+  await closing;
+  assert.deepEqual(helper().signals, []);
+});
+
+test('a capture whose exit status stays unread ends at its own deadline without a close', async () => {
+  const fixture = createLifecycleFixture({ helperGoneAtConnect: true });
+  const helper = () => fixture.processes[0]!;
+  const manager = new SnapshotBridgeManager(fixture.host);
+
+  // Virtual time stands still through the host's real directory setup, so the 120 ms budget covers only
+  // the connect retry and the exit wait this test is about, however loaded the run is.
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  const request = manager
+    .request({
+      target,
+      bridge,
+      limits: { ...limits, maxDurationMs: 2000 },
+      maxDepth: 10,
+      deadline: deadline(undefined, 120),
+    })
+    .catch((error: unknown) => error);
+  let settled = false;
+  void request.then(() => (settled = true));
+  while (!settled && fixture.connects.length === 0) await new Promise((r) => setImmediate(r));
+  while (!settled && !(helper()?.exitStatusReads >= 1)) await vi.advanceTimersByTimeAsync(1);
+  await vi.advanceTimersByTimeAsync(120);
+  const failure = await request;
+
+  assert.ok(
+    failure instanceof SnapshotSourceError &&
+      failure.failureKind === 'timeout' &&
+      failure.failureCode === 'bridge-exit-deadline',
+    'the exit wait did not answer the request budget it was given',
+  );
+  assert.equal(exitDiagnostics(fixture).length, 0);
+  await manager.close();
+});
+
+test.each(['close', 'cancel'] as const)(
+  'a %s that ends the exit wait still diagnoses a late exit',
+  async (ending) => {
+    const fixture = createLifecycleFixture({ helperGoneAtConnect: true });
+    const helper = () => fixture.processes[0]!;
+    const manager = new SnapshotBridgeManager(fixture.host);
+    const cancellation = new AbortController();
+    const request = manager.request({
+      target,
+      bridge,
+      limits: { ...limits, maxDurationMs: 2000 },
+      maxDepth: 10,
+      deadline: deadline(cancellation.signal, 2000),
+    });
+    await waitForFixture(
+      () => helper()?.exitStatusReads >= 1,
+      'the manager never asked for the helper exit status',
+    );
+    if (ending === 'close') {
+      assert.equal(await settleWithin(manager.close(), 500), 'settled');
+      await assert.rejects(request, isClosedSourceFailure);
+    } else {
+      cancellation.abort();
+      await assert.rejects(
+        request,
+        (error: unknown) =>
+          error instanceof SnapshotSourceError &&
+          error.failureKind === 'cancelled' &&
+          error.failureCode === 'abort-signal',
+      );
+    }
+    assert.equal(exitDiagnostics(fixture).length, 0);
+    helper().crash();
+    await waitForFixture(
+      () => exitDiagnostics(fixture).length === 1,
+      `the status read left behind by the ${ending} never diagnosed the exit`,
+    );
+    assert.equal(exitDiagnostics(fixture)[0]?.data?.exitCode, 1);
+    assert.equal(exitDiagnostics(fixture)[0]?.data?.stderr, 'fixture log');
+    await manager.close();
+  },
+);
+
+test('a close during a dispatched capture waits only for the capture deadline the helper died on', async () => {
+  const fixture = createLifecycleFixture({ responseDelayMs: 2000 });
+  const manager = new SnapshotBridgeManager(fixture.host);
+  const request = manager.request({
+    target,
+    bridge,
+    limits: { ...limits, maxDurationMs: 2000 },
+    maxDepth: 10,
+    deadline: deadline(undefined, 150),
+  });
+  await waitForDispatch(fixture);
+  fixture.processes[0]!.exitWithoutStatus();
+
+  const closing = manager.close();
+  assert.equal(
+    await settleWithin(closing, 800),
+    'settled',
+    'close waited past the deadline of the capture it adopted',
+  );
+  await assert.rejects(
+    request,
+    (error: unknown) =>
+      error instanceof SnapshotSourceError &&
+      error.failureKind === 'timeout' &&
+      error.failureCode === 'bridge-request-deadline',
+  );
+  assert.deepEqual(fixture.processes[0]!.signals, []);
+  assert.equal(exitDiagnostics(fixture).length, 0);
+});
+
 test('the manager rejects a tree when the target process changes during acquisition', async () => {
   const fixture = createLifecycleFixture({ targetStartTimes: ['start-1', 'start-2'] });
   const manager = new SnapshotBridgeManager(fixture.host);
@@ -362,188 +730,261 @@ test('typed guest failures retain their kind after target validation', async () 
   await manager.close();
 });
 
-type LifecycleFixture = {
-  host: SnapshotSourceHost;
-  processes: FakeProcess[];
-  sockets: FakeSocket[];
-  diagnostics: Array<Parameters<SnapshotSourceHost['emitDiagnostic']>[0]>;
-  socketPaths: string[];
-};
-
-function deadline(signal?: AbortSignal, timeoutMs = limits.maxDurationMs) {
-  return createSnapshotSourceDeadline(timeoutMs, signal);
-}
-
-async function waitForDispatch(fixture: LifecycleFixture): Promise<void> {
-  const startedAt = Date.now();
-  while (fixture.sockets[0]?.writes !== 1) {
-    if (Date.now() - startedAt >= 1000) throw new Error('Fixture request was not dispatched');
-    await new Promise((resolve) => setTimeout(resolve, 1));
-  }
-}
-
-function createLifecycleFixture(
-  options: {
-    connectDelayMs?: number;
-    responseDelayMs?: number;
-    responsePid?: number;
-    responseGeneration?: string;
-    responseErrorKind?: string;
-    targetStartTimes?: Array<string | null>;
-  } = {},
-): LifecycleFixture {
-  const processes: FakeProcess[] = [];
-  const sockets: FakeSocket[] = [];
-  const diagnostics: LifecycleFixture['diagnostics'] = [];
-  const socketPaths: string[] = [];
-  const realHost = createSnapshotSourceHost();
-  const host: SnapshotSourceHost = {
-    ...realHost,
-    emitDiagnostic: (event) => diagnostics.push(event),
-    readTargetProcessStartTime: async () => options.targetStartTimes?.shift() ?? 'target-start',
-    start: (_udid, _bridgePath, socketPath) => {
-      socketPaths.push(socketPath);
-      const process = new FakeProcess(700 + processes.length);
-      processes.push(process);
-      return process;
-    },
-    connect: async (_socketPath, connectOptions) => {
-      if (options.connectDelayMs) {
-        await new Promise<void>((resolve, reject) => {
-          const finish = (error?: SnapshotSourceError) => {
-            clearTimeout(timer);
-            connectOptions.signal?.removeEventListener('abort', onAbort);
-            if (error) reject(error);
-            else resolve();
-          };
-          const timer = setTimeout(() => finish(), options.connectDelayMs);
-          const onAbort = () => {
-            finish(snapshotSourceError('cancelled', 'abort-signal'));
-          };
-          connectOptions.signal?.addEventListener('abort', onAbort, { once: true });
-          if (connectOptions.signal?.aborted) onAbort();
-        });
-      }
-      const socket = new FakeSocket(
-        options.responseDelayMs ?? 0,
-        options.responsePid ?? target.pid,
-        options.responseGeneration,
-        options.responseErrorKind,
-      );
-      sockets.push(socket);
-      return socket;
-    },
-  };
-  return { host, processes, sockets, diagnostics, socketPaths };
-}
-
-class FakeProcess implements SnapshotSourceProcess {
-  alive = true;
-  signals: NodeJS.Signals[] = [];
-  readonly wait: Promise<{ stdout: string; stderr: string; exitCode: number }>;
-  private readonly processId: number;
-  private resolveWait!: (result: { stdout: string; stderr: string; exitCode: number }) => void;
-
-  constructor(pid: number) {
-    this.processId = pid;
-    this.wait = new Promise((resolve) => {
-      this.resolveWait = resolve;
+test('slow helper readiness detaches from a capture and later uses the same process', async () => {
+  vi.useFakeTimers();
+  const fixture = createLifecycleFixture({ connectDelayMs: 3000 });
+  const manager = new SnapshotBridgeManager(fixture.host);
+  try {
+    const first = manager.request({
+      target,
+      bridge,
+      limits,
+      maxDepth: 10,
+      deadline: deadline(undefined, 5000),
     });
+    const rejected = assert.rejects(
+      first,
+      (error: unknown) => error instanceof SnapshotSourceError && error.failureKind === 'preparing',
+    );
+    const concurrent = assert.rejects(
+      manager.request({
+        target,
+        bridge,
+        limits,
+        maxDepth: 10,
+        deadline: deadline(undefined, 5000),
+      }),
+      (error: unknown) => error instanceof SnapshotSourceError && error.failureKind === 'preparing',
+    );
+    await vi.advanceTimersByTimeAsync(2001);
+    await Promise.all([rejected, concurrent]);
+    assert.equal(fixture.processes.length, 1);
+    assert.equal(fixture.sockets.length, 0);
+    await vi.advanceTimersByTimeAsync(1000);
+    const later = manager.request({
+      target,
+      bridge,
+      limits,
+      maxDepth: 10,
+      deadline: deadline(undefined, 5000),
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    await later;
+    assert.equal(fixture.processes.length, 1);
+    assert.equal(fixture.sockets[0]?.writes, 1);
+  } finally {
+    await manager.close();
   }
+});
 
-  get pid(): number {
-    return this.processId;
-  }
-
-  isAlive(): boolean {
-    return this.alive;
-  }
-
-  signal(signal: NodeJS.Signals): void {
-    this.signals.push(signal);
-    this.alive = false;
-    this.resolveWait({ stdout: '', stderr: '', exitCode: signal === 'SIGKILL' ? 137 : 0 });
-  }
-
-  crash(): void {
-    this.alive = false;
-    this.resolveWait({ stdout: '', stderr: 'crashed', exitCode: 1 });
-  }
-
-  readLog(): string {
-    return 'fixture log';
-  }
-}
-
-class FakeSocket extends EventEmitter implements SnapshotSourceSocket {
-  destroyed = false;
-  writes = 0;
-  private readonly responseDelayMs: number;
-  private readonly responsePid: number;
-  private readonly responseGeneration: string | undefined;
-  private readonly responseErrorKind: string | undefined;
-
-  constructor(
-    responseDelayMs: number,
-    responsePid: number,
-    responseGeneration: string | undefined,
-    responseErrorKind?: string,
-  ) {
-    super();
-    this.responseDelayMs = responseDelayMs;
-    this.responsePid = responsePid;
-    this.responseGeneration = responseGeneration;
-    this.responseErrorKind = responseErrorKind;
-  }
-
-  write(frame: Buffer): boolean {
-    this.writes += 1;
-    const bodyLength = frame.readUInt32BE(0);
-    const request = JSON.parse(frame.subarray(4, bodyLength + 4).toString('utf8')) as {
-      requestId: string;
-      pid: number;
-      generation: string;
-    };
-    setTimeout(() => {
-      if (this.destroyed) return;
-      this.emit(
-        'data',
-        encodeSnapshotBridgeFrame(
-          this.responseErrorKind
-            ? {
-                protocolVersion: SNAPSHOT_SOURCE_PROTOCOL_VERSION,
-                sourceVersion: SNAPSHOT_SOURCE_VERSION,
-                requestId: request.requestId,
-                ok: false,
-                pid: this.responsePid || request.pid,
-                generation: this.responseGeneration ?? request.generation,
-                error_kind: this.responseErrorKind,
-                error_code: 'fixture-error',
-              }
-            : {
-                protocolVersion: SNAPSHOT_SOURCE_PROTOCOL_VERSION,
-                sourceVersion: SNAPSHOT_SOURCE_VERSION,
-                requestId: request.requestId,
-                ok: true,
-                pid: this.responsePid || request.pid,
-                generation: this.responseGeneration ?? request.generation,
-                truncated: false,
-                automationEnabled: true,
-                tree: {
-                  XC_kAXXCAttributeElementType: 'Application',
-                  XC_kAXXCAttributeChildren: [],
-                },
-              },
+test.each(['same-generation', 'same-generation-retry', 'new-generation'])(
+  'owned startup expiry delivers its failure once to %s',
+  async (capture) => {
+    vi.useFakeTimers();
+    const options = { connectDelayMs: 20000 };
+    const fixture = createLifecycleFixture(options);
+    const manager = new SnapshotBridgeManager(fixture.host);
+    const caller = new AbortController();
+    try {
+      const first = assert.rejects(
+        manager.request({
+          target,
+          bridge,
           limits,
-        ),
+          maxDepth: 10,
+          deadline: deadline(undefined, 5000),
+        }),
+        (error: unknown) =>
+          error instanceof SnapshotSourceError && error.failureKind === 'preparing',
       );
-    }, this.responseDelayMs);
-    return true;
-  }
+      await vi.advanceTimersByTimeAsync(2001);
+      await first;
+      await vi.advanceTimersByTimeAsync(8000);
+      assert.equal(caller.signal.aborted, false);
+      assert.equal(fixture.processes.length, 1);
+      assert.deepEqual(fixture.processes[0]!.signals, ['SIGTERM']);
+      assert.equal(fixture.sockets.length, 0);
+      if (capture !== 'new-generation') {
+        const observed = assert.rejects(
+          manager.request({
+            target,
+            bridge,
+            limits,
+            maxDepth: 10,
+            deadline: deadline(undefined, 5000),
+          }),
+          (error: unknown) =>
+            error instanceof SnapshotSourceError &&
+            error.failureKind === 'timeout' &&
+            error.failureCode === 'bridge-startup-deadline',
+        );
+        observed.catch(() => {});
+        await vi.advanceTimersByTimeAsync(2001);
+        await observed;
+        assert.equal(fixture.processes.length, 1);
+      }
+      options.connectDelayMs = 0;
+      const generation = capture === 'same-generation-retry' ? target.generation : 'generation-2';
+      const next = { ...target, generation };
+      const retried = manager.request({
+        target: next,
+        bridge,
+        limits,
+        maxDepth: 10,
+        deadline: deadline(caller.signal, 5000),
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      assert.equal((await retried).generation, next.generation);
+      assert.equal(caller.signal.aborted, false);
+      assert.equal(fixture.processes.length, 2);
+      assert.equal(fixture.sockets[0]?.writes, 1);
+    } finally {
+      await manager.close();
+    }
+  },
+);
 
-  destroy(): void {
-    if (this.destroyed) return;
-    this.destroyed = true;
-    queueMicrotask(() => this.emit('close'));
+test('close adopts paused startup, awaits cleanup and refuses future requests', async () => {
+  const fixture = createLifecycleFixture();
+  let release!: () => void;
+  let entered!: () => void;
+  const paused = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const reached = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const manager = new SnapshotBridgeManager({
+    ...fixture.host,
+    ensureDirectory: async () => {
+      entered();
+      await paused;
+    },
+  });
+  const pending = manager.request({
+    target,
+    bridge,
+    limits,
+    maxDepth: 10,
+    deadline: deadline(undefined, 5000),
+  });
+  const refused = assert.rejects(
+    pending,
+    (error: unknown) =>
+      error instanceof SnapshotSourceError && error.failureCode === 'source-closed',
+  );
+  await reached;
+  const closing = manager.close();
+  assert.equal(await settleWithin(closing, 20), 'pending');
+  release();
+  await closing;
+  await refused;
+  assert.equal(fixture.processes.length, 0);
+  await assert.rejects(
+    manager.request({ target, bridge, limits, maxDepth: 10, deadline: deadline() }),
+    /source-closed/,
+  );
+});
+
+test('caller abort cancels only the wait for shared helper readiness', async () => {
+  const fixture = createLifecycleFixture({ connectDelayMs: 80 });
+  const manager = new SnapshotBridgeManager(fixture.host);
+  const controller = new AbortController();
+  const pending = manager.request({
+    target,
+    bridge,
+    limits,
+    maxDepth: 10,
+    deadline: deadline(controller.signal, 1000),
+  });
+  setTimeout(() => controller.abort(), 20);
+  await assert.rejects(
+    pending,
+    (error: unknown) => error instanceof SnapshotSourceError && error.failureKind === 'cancelled',
+  );
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await manager.request({
+    target,
+    bridge,
+    limits,
+    maxDepth: 10,
+    deadline: deadline(undefined, 1000),
+  });
+  assert.equal(fixture.processes.length, 1);
+  assert.deepEqual(fixture.processes[0]?.signals, []);
+  await manager.close();
+});
+
+test('binary time and helper startup consume one readiness allowance', async () => {
+  vi.useFakeTimers();
+  const fixture = createLifecycleFixture({ connectDelayMs: 1500 });
+  const manager = new SnapshotBridgeManager(fixture.host);
+  try {
+    const captureDeadline = deadline(undefined, 5000);
+    const readinessDeadline = deadline(undefined, 2000);
+    await vi.advanceTimersByTimeAsync(1500);
+    const pending = manager.request({
+      target,
+      bridge,
+      limits,
+      maxDepth: 10,
+      deadline: captureDeadline,
+      readinessDeadline,
+    });
+    const rejected = assert.rejects(
+      pending,
+      (error: unknown) => error instanceof SnapshotSourceError && error.failureKind === 'preparing',
+    );
+    await vi.advanceTimersByTimeAsync(501);
+    await rejected;
+    assert.equal(fixture.sockets.length, 0);
+    await vi.advanceTimersByTimeAsync(1000);
+    const callers = [1, 2].map(() =>
+      manager.request({
+        target,
+        bridge,
+        limits,
+        maxDepth: 10,
+        deadline: deadline(undefined, 5000),
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(10);
+    await Promise.all(callers);
+    assert.equal(fixture.processes.length, 1);
+    assert.equal(fixture.sockets[0]?.writes, 2);
+  } finally {
+    await manager.close();
   }
-}
+});
+
+test('close cleans a late connection without publishing it', async () => {
+  const fixture = createLifecycleFixture();
+  let release!: () => void;
+  let entered!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const reached = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const manager = new SnapshotBridgeManager({
+    ...fixture.host,
+    connect: async (...args) => {
+      entered();
+      await gate;
+      return await fixture.host.connect(...args);
+    },
+  });
+  const refused = assert.rejects(
+    manager.request({ target, bridge, limits, maxDepth: 10, deadline: deadline(undefined, 5000) }),
+    (error: unknown) =>
+      error instanceof SnapshotSourceError && error.failureCode === 'source-closed',
+  );
+  await reached;
+  const closing = manager.close();
+  release();
+  await closing;
+  await refused;
+  assert.equal(fixture.sockets[0]?.destroyed, true);
+  assert.deepEqual(fixture.processes[0]?.signals, ['SIGTERM']);
+});

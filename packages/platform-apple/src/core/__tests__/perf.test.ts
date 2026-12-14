@@ -16,7 +16,6 @@ vi.mock('@agent-device/host-kit/command', async (importOriginal) => {
 import {
   buildAppleMemorySnapshotSupport,
   captureAppleMemorySnapshot,
-  parseApplePsOutput,
   sampleAppleFramePerf,
   sampleAppleMemoryPerf,
 } from '../perf.ts';
@@ -45,7 +44,7 @@ import {
 
 const mockRunCmd = vi.mocked(runCmd);
 const mockRunCmdBackground = vi.mocked(runCmdBackground);
-type XcrunMockHandler = (args: string[]) => Promise<MockRunCmdResult | null>;
+type XcrunMockHandler = (args: readonly string[]) => Promise<MockRunCmdResult | null>;
 
 const IOS_SIMULATOR: DeviceInfo = {
   platform: 'apple',
@@ -113,29 +112,6 @@ test('buildAppleMemorySnapshotSupport never emits the internal apple platform', 
       `apple leaked in support for ${device.name}: ${platforms.join(', ')}`,
     );
   }
-});
-
-test('parseApplePsOutput reads pid cpu rss and command columns', () => {
-  const rows = parseApplePsOutput(
-    ['123 12.5 45678 /Applications/Test.app/Contents/MacOS/Test --flag', '456 0.0 2048 Test'].join(
-      '\n',
-    ),
-  );
-
-  assert.deepEqual(rows, [
-    {
-      pid: 123,
-      cpuPercent: 12.5,
-      rssKb: 45678,
-      command: '/Applications/Test.app/Contents/MacOS/Test --flag',
-    },
-    {
-      pid: 456,
-      cpuPercent: 0,
-      rssKb: 2048,
-      command: 'Test',
-    },
-  ]);
 });
 
 test('parseAppleFramePerfSample summarizes app hitches and worst windows', () => {
@@ -735,7 +711,7 @@ function mockXcrunCommands(handlers: XcrunMockHandler[]): void {
   });
 }
 
-async function mockIosDeviceApps(args: string[]): Promise<MockRunCmdResult | null> {
+async function mockIosDeviceApps(args: readonly string[]): Promise<MockRunCmdResult | null> {
   if (!matchesDevicectlInfo(args, 'apps')) return null;
   await writeJsonOutput(args, {
     result: {
@@ -751,7 +727,7 @@ async function mockIosDeviceApps(args: string[]): Promise<MockRunCmdResult | nul
   return emptyRunResult();
 }
 
-async function mockIosDeviceProcesses(args: string[]): Promise<MockRunCmdResult | null> {
+async function mockIosDeviceProcesses(args: readonly string[]): Promise<MockRunCmdResult | null> {
   if (!matchesDevicectlInfo(args, 'processes')) return null;
   await writeJsonOutput(args, {
     result: {
@@ -781,7 +757,9 @@ function mockXctraceRecord(onRecord: () => void): XcrunMockHandler {
   };
 }
 
-async function mockAnimationHitchesRecord(args: string[]): Promise<MockRunCmdResult | null> {
+async function mockAnimationHitchesRecord(
+  args: readonly string[],
+): Promise<MockRunCmdResult | null> {
   if (args[0] !== 'xctrace' || args[1] !== 'record') return null;
   assert.deepEqual(args.slice(2, 10), [
     '--template',
@@ -826,16 +804,14 @@ function mockSequentialExports(xmlPayloads: string[]): XcrunMockHandler {
   };
 }
 
-async function mockFrameTableExports(args: string[]): Promise<MockRunCmdResult | null> {
+async function mockFrameTableExports(args: readonly string[]): Promise<MockRunCmdResult | null> {
   if (args[0] !== 'xctrace' || args[1] !== 'export') return null;
   const xpath = args[args.indexOf('--xpath') + 1] ?? '';
   await fs.writeFile(readOutputPath(args), readFrameTableXml(xpath), 'utf8');
   return emptyRunResult();
 }
 
-async function mockFrameTableExportsWithoutDisplayInfo(
-  args: string[],
-): Promise<MockRunCmdResult | null> {
+const mockFrameTableExportsWithoutDisplayInfo: XcrunMockHandler = async (args) => {
   if (args[0] !== 'xctrace' || args[1] !== 'export') return null;
   const xpath = args[args.indexOf('--xpath') + 1] ?? '';
   if (xpath.includes('device-display-info')) {
@@ -843,7 +819,7 @@ async function mockFrameTableExportsWithoutDisplayInfo(
   }
   await fs.writeFile(readOutputPath(args), readFrameTableXml(xpath), 'utf8');
   return emptyRunResult();
-}
+};
 
 function readFrameTableXml(xpath: string): string {
   if (xpath.includes('hitches-frame-lifetimes')) return makeAppleFrameLifetimesXml(4);
@@ -851,17 +827,17 @@ function readFrameTableXml(xpath: string): string {
   return makeAppleHitchesXml();
 }
 
-function matchesDevicectlInfo(args: string[], subject: 'apps' | 'processes'): boolean {
+function matchesDevicectlInfo(args: readonly string[], subject: 'apps' | 'processes'): boolean {
   return (
     args[0] === 'devicectl' && args[1] === 'device' && args[2] === 'info' && args[3] === subject
   );
 }
 
-async function writeJsonOutput(args: string[], data: unknown): Promise<void> {
+async function writeJsonOutput(args: readonly string[], data: unknown): Promise<void> {
   await fs.writeFile(readOutputPath(args, '--json-output'), JSON.stringify(data), 'utf8');
 }
 
-function readOutputPath(args: string[], flag = '--output'): string {
+function readOutputPath(args: readonly string[], flag = '--output'): string {
   return args[args.indexOf(flag) + 1]!;
 }
 
@@ -977,7 +953,7 @@ function makeAppleHitchesXml(): string {
     '<row>',
     '<start-time fmt="00:00.300">300000000</start-time>',
     '<duration fmt="16.67 ms">16666583</duration>',
-    '<process fmt="OtherApp (5001)"><pid fmt="5001">5001</pid></process>',
+    '<process fmt="ExampleDeviceApp (5001)"><pid fmt="5001">5001</pid></process>',
     '<boolean ref="false"/>',
     '<uint32>3</uint32><string>0x3</string><display-name>Display 1</display-name><string></string>',
     '</row>',

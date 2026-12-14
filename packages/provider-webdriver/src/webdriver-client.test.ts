@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { afterEach, test } from 'vitest';
+import { afterEach, test, vi } from 'vitest';
 import { AppError } from '@agent-device/kernel/errors';
 import { WebDriverClient } from './webdriver-client.ts';
 
@@ -106,6 +106,55 @@ test('installApp aborts an in-flight provider request when its binding is cancel
   }
 });
 
+// #2509: a page-source read that outlived its request was dropped by the client
+// while Appium kept walking the tree server-side. Providers serialize commands
+// per session, so every later request queued behind an orphan nobody was
+// waiting for. Cancellation must reach `/source` the way it reaches `/install_app`.
+test('source aborts an in-flight provider request when its binding is cancelled', async () => {
+  const controller = new AbortController();
+  let requestSignal: AbortSignal | undefined;
+  const client = await connectedClient(
+    async (_input, init) =>
+      await new Promise<Response>((_resolve, reject) => {
+        requestSignal = init?.signal ?? undefined;
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason as Error));
+      }),
+  );
+
+  const pending = client.source({ signal: controller.signal });
+  await Promise.resolve();
+  controller.abort(new Error('request cancelled'));
+
+  await assert.rejects(pending, /request cancelled/);
+  assert.equal(requestSignal?.aborted, true);
+});
+
+// App activation falls back to `mobile: activateApp` only on the driver's own refusal of the route.
+test('app activation falls back on a W3C unknown command but not on a gateway 404 page', async () => {
+  for (const [first, fallsBack] of [
+    [
+      () =>
+        new Response(JSON.stringify({ value: { error: 'unknown command', message: 'x' } }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      true,
+    ],
+    [() => new Response('<html>Not Found</html>', { status: 404 }), false],
+  ] as const) {
+    const routes: string[] = [];
+    const client = await connectedClient(async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      routes.push(url.pathname.endsWith('/execute/sync') ? 'sibling' : 'route');
+      return routes.length === 1 ? first() : webDriverResponse(200, { value: null })(input, init);
+    });
+    const activation = client.activateApp('com.example.app');
+    if (fallsBack) await activation;
+    else await assert.rejects(activation);
+    assert.deepEqual(routes, fallsBack ? ['route', 'sibling'] : ['route']);
+  }
+});
+
 // #1774: `POST /session` is the one non-idempotent request, and a retry after a
 // failed create is a second billed device session. A 5xx that the transport
 // would retry on any other route must reach the caller unretried here.
@@ -120,6 +169,7 @@ test('createSession does not retry a transient create failure', async () => {
   };
   const client = new WebDriverClient({
     clientVersion: '0.0.0-test',
+    env: {},
     endpoint: 'http://cloud-webdriver.test/wd/hub/',
     // A retry-enabled policy would double a normal request; createSession must
     // still refuse to retry regardless of the client's retry budget.
@@ -152,6 +202,7 @@ test('createSession waits on its own budget, not the per-request default', async
   };
   const client = new WebDriverClient({
     clientVersion: '0.0.0-test',
+    env: {},
     endpoint: 'http://cloud-webdriver.test/wd/hub/',
     // A create bound by this 20ms default would abort before the 60ms answer;
     // the dedicated session-create budget is what keeps it alive.
@@ -179,6 +230,7 @@ test('createSession is bounded by the operation deadline when it is shorter', as
   };
   const client = new WebDriverClient({
     clientVersion: '0.0.0-test',
+    env: {},
     endpoint: 'http://cloud-webdriver.test/wd/hub/',
     requestPolicy: { timeoutMs: 30_000, retryAttempts: 0, sessionCreateTimeoutMs: 180_000 },
   });
@@ -194,6 +246,18 @@ test('createSession is bounded by the operation deadline when it is shorter', as
       return true;
     },
   );
+});
+
+// The pre-tap lookup consumes identity only; geometry must not be requested here.
+test('activeElementReference reads only the focused identity, not its geometry', async () => {
+  const paths: string[] = [];
+  const client = await connectedClient(async (input) => {
+    paths.push(new URL(String(input instanceof Request ? input.url : input)).pathname);
+    return Response.json({ value: { [W3C_ELEMENT_KEY]: 'el-1' } });
+  });
+
+  assert.deepEqual(await client.activeElementReference(), { id: 'el-1' });
+  assert.deepEqual(paths, ['/wd/hub/session/wd-1/element/active']);
 });
 
 // The focused element is the only signal that can say WHICH field took focus,
@@ -339,6 +403,58 @@ test('activeElement bounds its two sequential requests by one shared budget', as
   );
 });
 
+test('element clear and replacement address the same encoded element reference', async () => {
+  const calls: Array<{ path: string; method: string | undefined; body: unknown }> = [];
+  const client = await connectedClient(async (input, init) => {
+    calls.push({
+      path: new URL(String(input)).pathname,
+      method: init?.method,
+      body: init?.body === undefined ? undefined : JSON.parse(String(init.body)),
+    });
+    return new Response(JSON.stringify({ value: null }), { status: 200 });
+  });
+
+  await client.clearElement('field/one');
+  await client.sendElementKeys('field/one', 'a😀');
+
+  assert.deepEqual(calls, [
+    { path: '/wd/hub/session/wd-1/element/field%2Fone/clear', method: 'POST', body: {} },
+    {
+      path: '/wd/hub/session/wd-1/element/field%2Fone/value',
+      method: 'POST',
+      body: { text: 'a😀', value: ['a', '😀'] },
+    },
+  ]);
+});
+
+for (const operation of ['clear', 'replace'] as const) {
+  test(`element ${operation} does not retry a provider failure`, async () => {
+    let calls = 0;
+    globalThis.fetch = webDriverResponse(200, { value: { sessionId: 'wd-1', capabilities: {} } });
+    const client = new WebDriverClient({
+      clientVersion: '0.0.0-test',
+      env: {},
+      endpoint: 'http://cloud-webdriver.test/wd/hub/',
+      requestPolicy: { retryAttempts: 3 },
+    });
+    await client.createSession({ platformName: 'iOS' });
+    globalThis.fetch = async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ value: { message: 'provider unavailable' } }), {
+        status: 503,
+      });
+    };
+
+    await assert.rejects(
+      operation === 'clear'
+        ? client.clearElement('field')
+        : client.sendElementKeys('field', 'replacement'),
+      /provider unavailable/,
+    );
+    assert.equal(calls, 1);
+  });
+}
+
 const W3C_ELEMENT_KEY = 'element-6066-11e4-a52e-4f735466cecf';
 
 /** Dispatches by URL suffix, since `activeElement` makes two round trips. */
@@ -366,6 +482,7 @@ async function connectedClient(respond: typeof globalThis.fetch): Promise<WebDri
   });
   const client = new WebDriverClient({
     clientVersion: '0.0.0-test',
+    env: {},
     endpoint: 'http://cloud-webdriver.test/wd/hub/',
     requestPolicy: { timeoutMs: 30_000, retryAttempts: 0 },
   });
@@ -381,3 +498,41 @@ function webDriverResponse(status: number, body: unknown): typeof globalThis.fet
       headers: { 'Content-Type': 'application/json' },
     });
 }
+
+test('windowRect honors a bounded single-attempt probe and forwards cancellation', async () => {
+  vi.useFakeTimers();
+  try {
+    let calls = 0;
+    let requestSignal: AbortSignal | undefined;
+    const client = await connectedClient(async (_input, init) => {
+      calls += 1;
+      requestSignal = init?.signal ?? undefined;
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason as Error));
+      });
+    });
+    const timedOut = assert.rejects(
+      client.windowRect({ timeoutMs: 25, retryAttempts: 0 }),
+      (error: AppError) => {
+        assert.equal(error.details?.reason, 'webdriver_request_timeout');
+        assert.equal(error.details?.timeoutMs, 25);
+        return true;
+      },
+    );
+    await vi.advanceTimersByTimeAsync(25);
+    await timedOut;
+    assert.equal(calls, 1);
+    const controller = new AbortController();
+    const cancelled = assert.rejects(
+      client.windowRect({ timeoutMs: 1000, retryAttempts: 0, signal: controller.signal }),
+      /request cancelled/,
+    );
+    await Promise.resolve();
+    controller.abort(new Error('request cancelled'));
+    await cancelled;
+    assert.equal(requestSignal?.aborted, true);
+    assert.equal(calls, 2);
+  } finally {
+    vi.useRealTimers();
+  }
+});

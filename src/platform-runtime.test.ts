@@ -1,3 +1,4 @@
+import { bindTestCommandHost, createLiveTestHostEnvironment } from '@agent-device/test-kit';
 import { PLATFORMS } from '@agent-device/kernel/device';
 import { describe, expect, test, vi } from 'vitest';
 
@@ -30,10 +31,30 @@ vi.mock('./platform-runtime-host.ts', () => {
   };
 });
 
+import { webSelectionFixture } from './platform-runtime-web-provider.fixtures.ts';
+import { vegaSelectionFixture } from './platform-runtime-vega-provider.fixtures.ts';
+import { harmonySelectionFixture } from './platform-runtime-harmonyos-provider.fixtures.ts';
+import { linuxSelectionFixture } from './platform-runtime-linux-provider.fixtures.ts';
+import { composePlatformPlugins } from './platform-runtime/platform-plugins.ts';
 import {
   createPlatformDeviceInventoryGateways,
-  platformModuleRegistry,
+  createPlatformModuleRegistryForHost,
 } from './platform-runtime.ts';
+
+bindTestCommandHost();
+
+// All four optional families that ship as platform plugins are supplied here, so the registry
+// covers the whole canonical family tuple.
+const platformSelection = composePlatformPlugins(
+  [
+    webSelectionFixture().get(),
+    vegaSelectionFixture().get(),
+    harmonySelectionFixture().get(),
+    linuxSelectionFixture().get(),
+  ],
+  [],
+);
+const platformModuleRegistry = createPlatformModuleRegistryForHost({}, platformSelection);
 
 describe('platform module metadata composition', () => {
   test('registers each canonical family exactly once in canonical order', () => {
@@ -61,27 +82,34 @@ describe('platform module metadata composition', () => {
       diagnostics: { emit: () => {} },
       progress: { report: () => {} },
     } as const;
-    const providerGateways = createPlatformDeviceInventoryGateways({
-      discover: async () => ({
-        kind: 'inventory',
-        devices: [
-          {
-            platform: 'web',
-            id: 'provider-web',
-            name: 'Provider Web',
-            kind: 'device',
-            target: 'desktop',
-            booted: true,
-          },
-        ],
-      }),
-    });
+    const providerGateways = await createPlatformDeviceInventoryGateways(
+      createLiveTestHostEnvironment(),
+      {
+        discover: async () => ({
+          kind: 'inventory',
+          devices: [
+            {
+              platform: 'web',
+              id: 'provider-web',
+              name: 'Provider Web',
+              kind: 'device',
+              target: 'desktop',
+              booted: true,
+            },
+          ],
+        }),
+      },
+    );
     expect(await providerGateways.providerFirst.discover({ platform: 'web' }, scope)).toHaveLength(
       1,
     );
     expect(hostAdapter.evaluations).toBe(0);
 
-    const localGateways = createPlatformDeviceInventoryGateways();
+    const localGateways = await createPlatformDeviceInventoryGateways(
+      createLiveTestHostEnvironment(),
+      undefined,
+      platformSelection,
+    );
     expect(await localGateways.localOnly.discover({ platform: 'web' }, scope)).toHaveLength(1);
     expect(hostAdapter.evaluations).toBe(0);
 

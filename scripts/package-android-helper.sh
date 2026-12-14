@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 
+if [ "${AGENT_DEVICE_ANDROID_HELPER_UNSIGNED:-}" = "1" ]; then
+  echo "Cannot package an unsigned Android helper APK." >&2
+  exit 1
+fi
+
 HELPER="${AGENT_DEVICE_ANDROID_HELPER:-}"
 if [ -z "$HELPER" ]; then
   HELPER="${1:-}"
@@ -8,7 +13,7 @@ if [ -z "$HELPER" ]; then
 fi
 
 # Only the snapshot helper publishes a GitHub release asset, so only it takes a release
-# tag and only it gets a releaseTag/apkUrl/checksumName/installArgs manifest.
+# tag and only it gets a releaseTag/apkUrl/checksumName manifest.
 case "$HELPER" in
   snapshot) HAS_RELEASE_TAG=1 ;;
   ime) HAS_RELEASE_TAG=0 ;;
@@ -39,6 +44,12 @@ else
 fi
 
 PROJECT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+node "$SCRIPT_DIR/release-version.mjs" asset-tag "v$VERSION"
+if [ "$HAS_RELEASE_TAG" = 1 ]; then
+  node "$SCRIPT_DIR/release-version.mjs" asset-tag "$RELEASE_TAG"
+fi
 
 case "$HELPER" in
   snapshot) PACKAGE_NAME="com.callstack.agentdevice.snapshothelper" ;;
@@ -73,6 +84,17 @@ if [ ! -f "$APK_PATH" ]; then
 fi
 
 SHA256="$(shasum -a 256 "$APK_PATH" | awk '{print $1}')"
+
+# The manifest declares the helper's wire capabilities through the version its source reports, so a
+# provider artifact can be told apart from one that predates a capability (such as `doubleTap`).
+HELPER_API_VERSION="$(sed -n 's/.*static final String HELPER_API_VERSION = "\([0-9][0-9]*\)".*/\1/p' \
+  "$PROJECT_DIR/android/snapshot-helper/src/main/java/com/callstack/agentdevice/snapshothelper/HelperProtocol.java")"
+case "$HELPER_API_VERSION" in
+  '' | *[!0-9]*)
+    echo "Could not read HELPER_API_VERSION from HelperProtocol.java" >&2
+    exit 1
+    ;;
+esac
 printf '%s  %s\n' "$SHA256" "$APK_BASENAME" > "$CHECKSUM_PATH"
 
 case "$HELPER" in
@@ -83,43 +105,16 @@ case "$HELPER" in
       APK_URL=""
     fi
 
-    {
-      printf '{\n'
-      printf '  "name": "android-snapshot-helper",\n'
-      printf '  "version": "%s",\n' "$VERSION"
-      printf '  "releaseTag": "%s",\n' "$RELEASE_TAG"
-      printf '  "assetName": "%s",\n' "$APK_BASENAME"
-      if [ -n "$APK_URL" ]; then
-        printf '  "apkUrl": "%s",\n' "$APK_URL"
-      else
-        printf '  "apkUrl": null,\n'
-      fi
-      printf '  "sha256": "%s",\n' "$SHA256"
-      printf '  "checksumName": "%s",\n' "$CHECKSUM_BASENAME"
-      printf '  "packageName": "%s",\n' "$PACKAGE_NAME"
-      printf '  "versionCode": %s,\n' "$VERSION_CODE"
-      printf '  "instrumentationRunner": "%s/.SnapshotInstrumentation",\n' "$PACKAGE_NAME"
-      printf '  "minSdk": %s,\n' "$MIN_SDK"
-      printf '  "targetSdk": %s,\n' "$TARGET_SDK"
-      printf '  "outputFormat": "uiautomator-xml",\n'
-      printf '  "statusProtocol": "android-snapshot-helper-v1",\n'
-      printf '  "installArgs": ["install", "-r", "-t"]\n'
-      printf '}\n'
-    } > "$MANIFEST_PATH"
+    node - "$VERSION" "$RELEASE_TAG" "$APK_BASENAME" "$APK_URL" "$SHA256" "$CHECKSUM_BASENAME" "$PACKAGE_NAME" "$VERSION_CODE" "$MIN_SDK" "$TARGET_SDK" "$HELPER_API_VERSION" > "$MANIFEST_PATH" <<'NODE'
+const [version, releaseTag, assetName, apkUrl, sha256, checksumName, packageName, versionCode, minSdk, targetSdk, helperApiVersion] = process.argv.slice(2);
+console.log(JSON.stringify({ name: 'android-snapshot-helper', version, releaseTag, assetName, apkUrl: apkUrl || null, sha256, checksumName, packageName, versionCode: Number(versionCode), instrumentationRunner: `${packageName}/.SnapshotInstrumentation`, minSdk: Number(minSdk), targetSdk: Number(targetSdk), helperApiVersion: Number(helperApiVersion), outputFormat: 'uiautomator-xml', statusProtocol: 'android-snapshot-helper-v1' }, null, 2));
+NODE
     ;;
   ime)
-    {
-      printf '{\n'
-      printf '  "name": "android-ime-helper",\n'
-      printf '  "version": "%s",\n' "$VERSION"
-      printf '  "assetName": "%s",\n' "$APK_BASENAME"
-      printf '  "sha256": "%s",\n' "$SHA256"
-      printf '  "packageName": "%s",\n' "$PACKAGE_NAME"
-      printf '  "versionCode": %s,\n' "$VERSION_CODE"
-      printf '  "serviceComponent": "%s/.TestInputMethodService",\n' "$PACKAGE_NAME"
-      printf '  "broadcastProtocol": "android-ime-helper-v1"\n'
-      printf '}\n'
-    } > "$MANIFEST_PATH"
+    node - "$VERSION" "$APK_BASENAME" "$SHA256" "$PACKAGE_NAME" "$VERSION_CODE" > "$MANIFEST_PATH" <<'NODE'
+const [version, assetName, sha256, packageName, versionCode] = process.argv.slice(2);
+console.log(JSON.stringify({ name: 'android-ime-helper', version, assetName, sha256, packageName, versionCode: Number(versionCode), serviceComponent: `${packageName}/.TestInputMethodService`, broadcastProtocol: 'android-ime-helper-v2' }, null, 2));
+NODE
     ;;
 esac
 

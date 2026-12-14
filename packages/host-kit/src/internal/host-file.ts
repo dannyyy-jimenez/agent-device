@@ -7,6 +7,18 @@ export function hostHomeDirectory(): string {
   return os.homedir();
 }
 
+/**
+ * The home directory a named host names for itself: its own HOME (or USERPROFILE on Windows).
+ * Returns undefined when the host env names no home; callers must fail closed or skip the
+ * home-bound lookup, never fall back to `os.homedir()`, because the process home is an ambient
+ * read that #3753 forbids. Derive per-runtime home config through this (#3794).
+ */
+export function hostHomeDirectoryFromEnv(
+  env: Record<string, string | undefined>,
+): string | undefined {
+  return env['HOME'] ?? env['USERPROFILE'];
+}
+
 export function hostTemporaryDirectory(): string {
   return os.tmpdir();
 }
@@ -111,6 +123,16 @@ export function hostFileExistsSync(filePath: string): boolean {
   return fs.existsSync(filePath);
 }
 
+/** Whether the host has a file at `path`, whatever its permissions, without reading it. */
+export async function hostFileExists(filePath: string): Promise<boolean> {
+  try {
+    await fsPromises.access(filePath, fs.constants.F_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function hostFileStatSync(filePath: string): fs.Stats {
   return fs.statSync(filePath);
 }
@@ -133,4 +155,8 @@ export function createHostDirectoryLinkSync(targetPath: string, linkPath: string
 
 export function readHostDirectorySync(directoryPath: string): string[] {
   return fs.readdirSync(directoryPath);
+}
+
+export function realHostPathSync(filePath: string): string {
+  return fs.realpathSync.native(filePath);
 }

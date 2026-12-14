@@ -3,14 +3,10 @@ import { createDurableResourceEnvelope } from '@agent-device/capture-kit';
 import type { JsonObject } from '@agent-device/contracts/client';
 import { localRuntimeOwner } from '@agent-device/contracts/platform-runtime';
 import { deviceIdentity } from '@agent-device/kernel/device';
-import { screenRecordingResourceStore } from '../../../src/daemon/screen-recording-resource-store.ts';
+import { screenRecordingResourceStore } from '@agent-device/capture-kit/screen-recording-resource-store';
 import type { AndroidRecordingManifestFixture } from './android-recording-manifest-fixtures.ts';
 import { PROVIDER_SCENARIO_ANDROID } from './fixtures.ts';
-import {
-  createProviderScenarioHarness,
-  restoreEnv,
-  withProviderScenarioTempDir,
-} from './harness.ts';
+import { createProviderScenarioHarness, withProviderScenarioTempDir } from './harness.ts';
 
 export type ProviderScenarioDaemon = Awaited<ReturnType<typeof createProviderScenarioHarness>>;
 export type ProviderScenarioRpcResult = Awaited<ReturnType<ProviderScenarioDaemon['callCommand']>>;
@@ -25,34 +21,35 @@ export async function stopAndroidRecording(
   });
 }
 
+/**
+ * The daemon's host for an Android recording scenario: no real tool on its PATH, so the Swift
+ * helpers cannot compile. The harness gives each scenario a Swift cache of its own.
+ */
+function androidRecordingHostEnv(tmpDir: string): Readonly<Record<string, string>> {
+  return { PATH: tmpDir };
+}
+
 export async function createAndroidRecordingScenarioHarness(
   deps: Parameters<typeof createProviderScenarioHarness>[0],
+  tmpDir: string,
 ): Promise<ProviderScenarioDaemon> {
-  return await createProviderScenarioHarness({ ...deps, platformRuntime: true });
+  return await createProviderScenarioHarness({
+    ...deps,
+    env: { ...androidRecordingHostEnv(tmpDir), ...deps.env },
+  });
 }
 
 export async function withAndroidRecordingScenario<T>(
   prefix: string,
   run: (tmpDir: string) => Promise<T>,
 ): Promise<T> {
-  return await withProviderScenarioTempDir(prefix, async (tmpDir) => {
-    const previousPath = process.env.PATH;
-    const previousSwiftCacheDir = process.env.AGENT_DEVICE_SWIFT_CACHE_DIR;
-    process.env.PATH = tmpDir;
-    process.env.AGENT_DEVICE_SWIFT_CACHE_DIR = path.join(tmpDir, 'swift-cache');
-    try {
-      return await run(tmpDir);
-    } finally {
-      restoreEnv('PATH', previousPath);
-      restoreEnv('AGENT_DEVICE_SWIFT_CACHE_DIR', previousSwiftCacheDir);
-    }
-  });
+  return await withProviderScenarioTempDir(prefix, run);
 }
 
 export function seedAndroidRecordingResource(
   daemon: ProviderScenarioDaemon,
   manifest: AndroidRecordingManifestFixture,
-  options: { descriptor?: JsonObject } = {},
+  options: { descriptor?: JsonObject; recorderBootId?: string } = {},
 ): void {
   const remotePath = manifest.chunks.at(-1)?.remotePath ?? manifest.pendingRemotePath;
   if (!remotePath) throw new Error('Android recording fixture needs a native remote path');
@@ -68,17 +65,22 @@ export function seedAndroidRecordingResource(
       lifecycle: 'open',
       descriptor: {
         version: 1,
-        body: options.descriptor ?? {
-          backend: 'adb-screenrecord',
-          manifestPath,
-          outputPath: manifest.outputPath,
-          scope: manifest.scope,
-          showTouches: manifest.showTouches,
-          recordOnlySession: manifest.recordOnlySession,
-          ...(manifest.exportQuality === undefined
+        body: {
+          ...(options.descriptor ?? {
+            backend: 'adb-screenrecord',
+            manifestPath,
+            outputPath: manifest.outputPath,
+            scope: manifest.scope,
+            showTouches: manifest.showTouches,
+            recordOnlySession: manifest.recordOnlySession,
+            ...(manifest.exportQuality === undefined
+              ? {}
+              : { exportQuality: manifest.exportQuality }),
+            transportMode: manifest.transportMode,
+          }),
+          ...(options.recorderBootId === undefined
             ? {}
-            : { exportQuality: manifest.exportQuality }),
-          transportMode: manifest.transportMode,
+            : { recorderBootId: options.recorderBootId }),
         },
       },
     }),

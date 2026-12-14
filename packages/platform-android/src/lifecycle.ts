@@ -2,7 +2,7 @@ import {
   type ApplicationLifecycleRuntimeOperations,
   type OpenApplicationInput,
   type OpenApplicationOutcome,
-  hasRuntimeTransportHintValues,
+  type OpenApplicationTiming,
 } from '@agent-device/contracts/application-lifecycle-runtime';
 import type { PlatformRuntimeHost } from '@agent-device/contracts/platform-runtime-operations';
 import {
@@ -11,7 +11,9 @@ import {
   invokeApplicationClose,
   invokeApplicationOpen,
 } from '@agent-device/contracts/application-lifecycle-interaction';
-import { ensureAndroidReady } from './readiness/runtime.ts';
+import { isDeepLinkTarget } from '@agent-device/contracts/command';
+import { observeAndroidLaunch } from './launch-observation.ts';
+import { confirmAndroidDeviceOnline, ensureAndroidReady } from './readiness/runtime.ts';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { AppError } from '@agent-device/kernel/errors';
 
@@ -51,8 +53,16 @@ export function bindAndroidApplicationLifecycle(
     resolveOpenTarget: async (input) =>
       await host.androidApplications.resolveOpenTarget(device, input),
     prepareApplicationOpen: async (input) => {
-      await ensureAndroidReady(host, device, { headless: false }, signal);
-      void input;
+      if (!input.hasExistingSession && device.booted === true) {
+        await confirmAndroidDeviceOnline(host, device, input.execution.startupDeadlineAtMs, signal);
+        return;
+      }
+      await ensureAndroidReady(
+        host,
+        device,
+        { headless: false, deadlineAtMs: input.execution.startupDeadlineAtMs },
+        signal,
+      );
     },
     openApplication: async (input) => await openAndroidApplication(host, binding, input),
     applyRuntimeHints: async (input) =>
@@ -63,6 +73,13 @@ export function bindAndroidApplicationLifecycle(
       if (input.ensureReady) {
         await ensureAndroidReady(host, device, { headless: false }, signal);
       }
+      if (input.mode === 'kill') {
+        const [target] = input.positionals;
+        if (!target) throw new AppError('INVALID_ARGS', 'Kill requires an app target');
+        const { killAndroidApp } = await import('./app-lifecycle.ts');
+        await killAndroidApp(device, target);
+        return;
+      }
       await invokeApplicationClose({
         device,
         interactor: await binding.resolveInteractor(input.execution, input.appBundleId),
@@ -70,8 +87,12 @@ export function bindAndroidApplicationLifecycle(
       });
     },
     finalizeApplicationClose: async (input) => {
+      // The restore absorbs the settings-provider flush window before an emulator kill starts
+      // (#3318); it must not run concurrently with the shutdown.
       await host.androidApplications.restoreTestIme(device, {
         stateDir: input.stateDir,
+        shutdownTarget: input.shutdownTarget === true && device.kind === 'emulator',
+        signal,
       });
       const shutdown =
         input.shutdownTarget && device.kind === 'emulator'
@@ -90,36 +111,31 @@ async function openAndroidApplication(
   input: OpenApplicationInput,
 ): Promise<OpenApplicationOutcome> {
   const timing: MutableOpenTiming = {};
-  if (input.relaunch && input.target) {
+  const relaunching = input.relaunch && Boolean(input.target);
+  const relaunchOwner = relaunching ? input.appBundleId : undefined;
+  if (relaunchOwner) {
     const closeStartedAtMs = Date.now();
     await invokeApplicationClose({
       device: binding.device,
-      interactor: await binding.resolveInteractor(input.execution, input.appBundleId),
-      positionals: [input.appBundleId ?? input.target],
+      interactor: await binding.resolveInteractor(input.execution, relaunchOwner),
+      positionals: [relaunchOwner],
     });
     timing.relaunchCloseDurationMs = elapsed(closeStartedAtMs);
   }
-  if (hasRuntimeTransportHintValues(input.runtimeHints)) {
-    if (!input.applyRuntimeHints) {
-      throw new AppError(
-        'COMMAND_FAILED',
-        'Runtime hint operation was not admitted for this open.',
-        {
-          reason: 'runtime-hints-operation-missing',
-        },
-      );
-    }
+  const runtimeHints = input.runtimeHints;
+  if (runtimeHints) {
     const hintsStartedAtMs = Date.now();
-    await input.applyRuntimeHints({ appId: input.appBundleId, values: input.runtimeHints });
+    await runtimeHints.apply({ appId: input.appBundleId, values: runtimeHints.values });
     timing.runtimeHintsDurationMs = elapsed(hintsStartedAtMs);
   }
   const openStartedAtMs = Date.now();
-  await invokeApplicationOpen({
+  const launch = await invokeApplicationOpen({
     device: binding.device,
     interactor: await binding.resolveInteractor(input.execution, input.appBundleId),
     positionals: input.positionals,
     appBundleId: input.appBundleId,
     execution: input.execution,
+    terminateRunningApp: relaunching && !relaunchOwner,
   });
   timing.openDispatchDurationMs = elapsed(openStartedAtMs);
   if (input.enableTestIme) {
@@ -160,12 +176,33 @@ async function openAndroidApplication(
     binding.device,
     input.target,
     input.appBundleId,
+    launch?.launchedAppBundleId,
   );
   if (appBundleId) {
     await host.androidApplications.resetFramePerfStats(binding.device, appBundleId);
   }
-  timing.postOpenSettleDurationMs = 0;
+  const settleStartedAtMs = Date.now();
+  Object.assign(timing, await observeOpenedApp(binding, input, appBundleId));
+  timing.postOpenSettleDurationMs = elapsed(settleStartedAtMs);
   return { appBundleId, timing };
+}
+
+/** A URL or deep-link open has no launched app of its own to observe, so it reports nothing. */
+async function observeOpenedApp(
+  binding: ReturnType<typeof bindLocalApplicationLifecycleInteractor>,
+  input: OpenApplicationInput,
+  appBundleId: string | undefined,
+): Promise<Pick<OpenApplicationTiming, 'postOpenObservation' | 'postOpenObservationFailure'>> {
+  if (!input.target || isDeepLinkTarget(input.target)) return {};
+  if (!appBundleId) return { postOpenObservation: 'app-unidentified' };
+  const launch = await observeAndroidLaunch(
+    await binding.resolveInteractor(input.execution, appBundleId),
+    appBundleId,
+    binding.signal,
+  );
+  return launch.observation === 'probe-failed'
+    ? { postOpenObservation: 'probe-failed', postOpenObservationFailure: launch.failure }
+    : { postOpenObservation: launch.observation };
 }
 
 function elapsed(startedAtMs: number): number {

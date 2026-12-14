@@ -28,6 +28,8 @@ export type SessionAction = {
     noRecord?: boolean;
   };
   result?: Record<string, unknown>;
+  /** Retain authored plan observations or explicitly recorded repair observations. */
+  publicationIntent?: 'authored' | 'explicit-record';
   /**
    * ADR 0012 decision 3: parsed or record-time-computed `target-v1`
    * evidence, written as a comment immediately before this action's line.
@@ -36,4 +38,10 @@ export type SessionAction = {
   targetEvidence?: TargetAnnotationV1;
   /** `targets-v1` evidence for dual-endpoint interactions such as drag. */
   targetEvidences?: MultiTargetAnnotationV1;
+  /**
+   * The variable names whose `${NAME}` placeholders the recorder inserted in this action: a
+   * `--record-as` fill's own text, and session echo protection (ADR 0017). A written script keeps
+   * exactly these placeholders live and escapes every other recorded `${`.
+   */
+  livePlaceholders?: string[];
 };

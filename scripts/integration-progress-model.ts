@@ -1,23 +1,37 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { PUBLIC_COMMANDS } from '@agent-device/command-registry/catalog';
-import { listCommandMetadata } from '../src/commands/command-metadata.ts';
-import { getFlagDefinitions } from '../src/commands/cli-grammar/flag-registry.ts';
+import { listCommandMetadata } from '@agent-device/command-surface';
+import { getFlagDefinitions } from '@agent-device/command-registry/flag-registry';
+import { LEASE_DEVICE_SPEC_KEYS } from '@agent-device/contracts/lease-scope';
 import { walkFiles } from './lib/walk-files.ts';
 
-const EMPTY_COVERAGE_METRIC = { pct: 0 };
-const EMPTY_STATEMENT_COVERAGE = { covered: 0, pct: 0, total: 0 };
+type CoverageMetricKey = 'statements' | 'branches' | 'functions' | 'lines';
+type CoverageMetric = { covered?: number; pct?: number; total?: number };
+/** One entry of Istanbul's `json-summary` report: `total` or a file path. */
+type CoverageSummaryEntry = Partial<Record<CoverageMetricKey, CoverageMetric>>;
+type CoverageSummaryJson = Record<string, CoverageSummaryEntry>;
+
+export type IntegrationProgressModel = ReturnType<typeof buildIntegrationProgressModel>;
+
+const EMPTY_COVERAGE_METRIC: CoverageMetric = { pct: 0 };
+const EMPTY_STATEMENT_COVERAGE: CoverageMetric = { covered: 0, pct: 0, total: 0 };
 
 export function buildIntegrationProgressModel({ root = process.cwd() } = {}) {
   const coverageSummary = path.join(root, 'coverage/coverage-summary.json');
-  const handlerTestDir = path.join(root, 'src/daemon/handlers/__tests__');
+  const handlerTestDirs = [
+    path.join(root, 'packages/daemon/src/sessions/handlers/__tests__'),
+    path.join(root, 'packages/daemon/src/execution/handlers/__tests__'),
+  ];
   const providerScenarioDir = path.join(root, 'test/integration/provider-scenarios');
-  const commandContractFiles = walkFiles(path.join(root, 'src/commands'), (file) =>
+  const commandContractFiles = walkFiles(path.join(root, 'packages/command-surface/src'), (file) =>
     isCommandContractSource(file),
   );
   const clientCommandMethods = readClientCommandMethods(commandContractFiles);
 
-  const handlerTests = walkFiles(handlerTestDir, (file) => file.endsWith('.test.ts'));
+  const handlerTests = handlerTestDirs.flatMap((dir) =>
+    walkFiles(dir, (file) => file.endsWith('.test.ts')),
+  );
   const providerScenarioTests = walkFiles(providerScenarioDir, (file) => file.endsWith('.test.ts'));
   const providerScenarioSources = walkFiles(providerScenarioDir, (file) => file.endsWith('.ts'));
   const providerScenarioSupportSources = providerScenarioSources.filter(
@@ -108,8 +122,13 @@ export function buildIntegrationProgressModel({ root = process.cwd() } = {}) {
   };
 }
 
-export function buildIntegrationProgressFailures(progress) {
-  const failures = [];
+export function buildIntegrationProgressFailures(
+  progress: Pick<
+    IntegrationProgressModel,
+    'missingPublicCommands' | 'missingFlagRows' | 'unclassifiedFlagKeys'
+  >,
+): string[] {
+  const failures: string[] = [];
   if (progress.missingPublicCommands.length > 0) {
     failures.push(
       `missing Provider-backed integration command coverage: ${progress.missingPublicCommands.map((row) => row.command).join(', ')}`,
@@ -126,8 +145,8 @@ export function buildIntegrationProgressFailures(progress) {
   return failures;
 }
 
-function summarizeProviderScenarioFlagCoverage(files) {
-  const flagTargets = [
+function summarizeProviderScenarioFlagCoverage(files: readonly string[]) {
+  const flagTargets: [key: string, reason: string, aliases?: string[]][] = [
     ['platform', 'selection across platform-specific provider-backed integration flows'],
     ['target', 'target-class routing such as tv/mobile/desktop'],
     ['device', 'human-readable device selection'],
@@ -147,7 +166,8 @@ function summarizeProviderScenarioFlagCoverage(files) {
     ['header', 'install-from-source URL headers', ['headers']],
     ['retainPaths', 'retained install-source materialization'],
     ['retentionMs', 'install-source materialization TTL'],
-    ['count', 'repeated press/click/swipe input'],
+    ['count', 'repeated press/click/swipe/gesture tap input'],
+    ['modifiers', 'keyboard shortcut modifiers delivered to the Apple runner'],
     ['pointerCount', 'one- vs two-pointer pan gesture topology'],
     ['fps', 'recording frame-rate request'],
     ['quality', 'recording quality scaling'],
@@ -156,14 +176,17 @@ function summarizeProviderScenarioFlagCoverage(files) {
     ['intervalMs', 'repeated press interval'],
     ['delayMs', 'typing/fill delay'],
     ['recordAs', 'parameterized fill publication for recorded scripts'],
+    ['keyframes', 'timed fold trajectory'],
     ['durationMs', 'scroll, gesture, and TV remote duration'],
-    ['holdMs', 'press hold duration'],
+    ['holdMs', 'press, gesture tap, and gesture pan hold duration'],
     ['jitterPx', 'press jitter'],
     ['pixels', 'scroll distance'],
+    ['until', 'scroll-until-visible stop condition'],
+    ['maxPasses', 'scroll-until-visible gesture budget'],
     ['doubleTap', 'double tap gesture'],
     ['clickButton', 'desktop mouse button selection', ['button']],
     ['backMode', 'explicit app/system back behavior', ['mode']],
-    ['pauseMs', 'swipe repeat pause'],
+    ['pauseMs', 'swipe and gesture tap repeat pause'],
     ['pattern', 'swipe repeat pattern'],
     ['snapshotInteractiveOnly', 'interactive snapshot/ref refresh', ['interactiveOnly']],
     ['snapshotDepth', 'scoped snapshot depth', ['depth']],
@@ -195,6 +218,7 @@ function summarizeProviderScenarioFlagCoverage(files) {
     ['verify', 'descriptor post-action evidence capture'],
     ['settle', 'descriptor post-action settled-diff observation'],
     ['settleQuietMs', 'settle quiet-window tuning'],
+    ['postGestureStabilization', 'scroll movement check and stabilization wait opt-out'],
   ];
   const sources = files.map((file) => fs.readFileSync(file, 'utf8')).join('\n');
   return flagTargets.map(([key, reason, aliases = []]) => {
@@ -206,7 +230,7 @@ function summarizeProviderScenarioFlagCoverage(files) {
   });
 }
 
-function countFlagReferences(text, key) {
+function countFlagReferences(text: string, key: string): number {
   const escaped = key.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
   return text.match(new RegExp(`\\b${escaped}\\s*:`, 'g'))?.length ?? 0;
 }
@@ -241,7 +265,32 @@ function summarizeProviderScenarioFlagExclusions() {
     {
       name: 'remote connection and session-lock policy',
       owner: 'connection/runtime/request policy tests',
-      keys: ['force', 'noLogin', 'sessionLock'],
+      keys: [
+        'force',
+        'forget',
+        'noLogin',
+        'sessionLock',
+        'vendor',
+        'maxMinutes',
+        'maxUsd',
+        'appUrl',
+        'needs',
+        'showViewer',
+        'live',
+        'form',
+      ],
+    },
+    {
+      // The device spec is honoured by a backend in front of the daemon; the daemon only refuses it.
+      name: 'proxy lease device spec',
+      owner: 'proxy allocate-by-spec, request-router refusal, and lease-scope tests',
+      keys: LEASE_DEVICE_SPEC_KEYS,
+    },
+    {
+      // `takeover hold` rides the admitted lease RPC, so no provider scenario reaches it.
+      name: 'takeover lease hold',
+      owner: 'takeover command tests',
+      keys: ['reason', 'ttlMs'],
     },
     {
       name: 'cloud artifact provider lookup',
@@ -252,12 +301,14 @@ function summarizeProviderScenarioFlagExclusions() {
         'providerSessionId',
         'providerApp',
         'providerOsVersion',
+        'providerDeviceType',
         'providerProject',
         'providerBuild',
         'providerSessionName',
         'providerDeviceOrientation',
         'providerGeoLocation',
         'providerTimezone',
+        'providerAppiumVersion',
         'providerLanguage',
         'providerLocale',
         'providerNetworkProfile',
@@ -266,6 +317,7 @@ function summarizeProviderScenarioFlagExclusions() {
         'providerLocal',
         'providerLocalIdentifier',
         'providerNetworkLogs',
+        'providerNetworkHosts',
         'awsProjectArn',
         'awsDeviceArn',
         'awsAppArn',
@@ -297,10 +349,14 @@ function summarizeProviderScenarioFlagExclusions() {
       ],
     },
     {
+      name: 'host-only iOS simulator runner cache preparation',
+      owner: 'runner artifact, prepare handler, and fresh request lock-planning tests',
+      keys: ['prepareBuildOnly'],
+    },
+    {
       name: 'Apple launch and perf artifact options',
       owner: 'iOS platform, observability command, and parser tests',
       keys: [
-        'deviceHub',
         'kind',
         'launchArgs',
         'perfTemplate',
@@ -315,7 +371,6 @@ function summarizeProviderScenarioFlagExclusions() {
       keys: [
         'artifact',
         'dsym',
-        'githubActionsArtifact',
         'snapshotDiff',
         'snapshotForceFull',
         'baseline',
@@ -328,8 +383,11 @@ function summarizeProviderScenarioFlagExclusions() {
         'shardSplit',
         'searchPath',
         'stepsFile',
+        'textStdin',
         'proxyHost',
         'proxyPort',
+        'publicOrigin',
+        'mcpStructured',
         'stale',
       ],
     },
@@ -344,14 +402,34 @@ function summarizeProviderScenarioFlagExclusions() {
       keys: ['headless', 'testIme'],
     },
     {
-      name: 'open foreground auto-resolution (RFC prototype)',
-      owner: 'daemon session-open-foreground lifecycle unit tests',
-      keys: ['foreground'],
+      // Provider inventory never picks, so no provider-backed flow can observe this flag.
+      name: 'local boot tie-break',
+      owner: 'device-selection resolver and boot handler unit tests',
+      keys: ['pick'],
     },
     {
+      name: 'open snapshot opt-out',
+      owner: 'daemon session-open-snapshot lifecycle unit tests',
+      keys: ['snapshot'],
+    },
+    {
+      // Contention is this daemon's session store and this host's device-claim files. A
+      // provider scenario allocates a device of its own, so no provider-backed flow can be
+      // refused as busy and there is nothing for a scenario lane to observe.
+      name: 'local device contention waiting',
+      owner: 'daemon session-open contention unit tests',
+      keys: ['waitMs'],
+    },
+    {
+      // A provider scenario has no XCTest runner capture to select, so these stay on the owner's tests.
       name: 'Apple simulator screenshot rendering options',
       owner: 'iOS platform and screenshot-diff runtime tests',
-      keys: ['screenshotNormalizeStatusBar', 'screenshotPixelDensity'],
+      keys: [
+        'screenshotNormalizeStatusBar',
+        'screenshotPixelDensity',
+        'screenshotScreenMask',
+        'screenshotCaptureBackend',
+      ],
     },
     {
       // Reading accessibility custom actions has no provider-scenario surface:
@@ -363,6 +441,13 @@ function summarizeProviderScenarioFlagExclusions() {
       name: 'Apple simulator private-AX capture options',
       owner: 'runner XCTest unit, snapshot-lines, and snapshot-quality tests',
       keys: ['snapshotCustomActions'],
+    },
+    {
+      // Observe-only capture is admitted only for a local iOS runner session; provider-owned
+      // sessions refuse it before capture, so no provider scenario can reach the observed path.
+      name: 'local iOS observe-only snapshot',
+      owner: 'Apple interactor observe-only and runner XCTest dispatch tests',
+      keys: ['snapshotObserveOnly'],
     },
     {
       // The crop is daemon-level post-processing: the platform write happens first, then the
@@ -384,7 +469,7 @@ function readPublicCliFlagKeys() {
   );
 }
 
-function isCommandContractSource(file) {
+function isCommandContractSource(file: string): boolean {
   return (
     file.endsWith('.ts') &&
     !file.endsWith('.test.ts') &&
@@ -392,7 +477,7 @@ function isCommandContractSource(file) {
   );
 }
 
-function summarizeFiles(files) {
+function summarizeFiles(files: readonly string[]) {
   let lines = 0;
   let tests = 0;
   for (const file of files) {
@@ -403,7 +488,7 @@ function summarizeFiles(files) {
   return { files: files.length, lines, tests };
 }
 
-function summarizeMockHeavyHandlerFiles(root, files) {
+function summarizeMockHeavyHandlerFiles(root: string, files: readonly string[]) {
   return files
     .map((file) => {
       const text = fs.readFileSync(file, 'utf8');
@@ -417,7 +502,7 @@ function summarizeMockHeavyHandlerFiles(root, files) {
     .slice(0, 12);
 }
 
-function summarizeProviderPressure(files) {
+function summarizeProviderPressure(files: readonly string[]) {
   const surfaces = [
     {
       name: 'Android ADB provider',
@@ -504,7 +589,7 @@ function buildAppleGenericHostToolPattern(): RegExp {
   );
 }
 
-function countSurfaceReferences(files, pattern) {
+function countSurfaceReferences(files: readonly string[], pattern: RegExp) {
   let references = 0;
   let filesWithReferences = 0;
   for (const file of files) {
@@ -515,11 +600,14 @@ function countSurfaceReferences(files, pattern) {
   return { references, files: filesWithReferences };
 }
 
-function countPatternReferences(text, pattern) {
+function countPatternReferences(text: string, pattern: RegExp): number {
   return text.match(pattern)?.length ?? 0;
 }
 
-function summarizePublicCommandCoverage(files, clientCommandMethods) {
+function summarizePublicCommandCoverage(
+  files: readonly string[],
+  clientCommandMethods: ReadonlyMap<string, string>,
+) {
   const publicCommands = readPublicCommands();
   const commandRefsByFile = files.map((file) => ({
     file,
@@ -553,8 +641,8 @@ function readPublicCommands() {
     .sort();
 }
 
-function readClientCommandMethods(commandContractFiles) {
-  const commands = new Map();
+function readClientCommandMethods(commandContractFiles: readonly string[]): Map<string, string> {
+  const commands = new Map<string, string>();
   for (const file of commandContractFiles) {
     const text = fs.readFileSync(file, 'utf8');
     for (const block of readCommandContractBlocks(text)) {
@@ -568,20 +656,23 @@ function readClientCommandMethods(commandContractFiles) {
   return commands;
 }
 
-function readCommandContractBlocks(text) {
-  const constants = new Map();
+function readCommandContractBlocks(text: string): { name: string; source: string }[] {
+  const constants = new Map<string, string>();
   for (const match of text.matchAll(/\bconst\s+([A-Z0-9_]+)\s*=\s*['"]([^'"]+)['"]/g)) {
-    constants.set(match[1], match[2]);
+    constants.set(match[1]!, match[2]!);
   }
-  const nameOf = (token) => token.match(/^['"]([^'"]+)['"]$/)?.[1] ?? constants.get(token);
+  const nameOf = (token: string): string | undefined =>
+    token.match(/^['"]([^'"]+)['"]$/)?.[1] ?? constants.get(token);
 
   const starts = [
-    ...text.matchAll(/defineCommandFacet\(\s*\{[\s\S]*?\bname:\s*([A-Za-z0-9_]+|['"][^'"]+['"])/g),
+    ...text.matchAll(
+      /define(?:Parameterless)?CommandFacet\(\s*\{[\s\S]*?\bname:\s*([A-Za-z0-9_]+|['"][^'"]+['"])/g,
+    ),
     ...text.matchAll(/defineFieldCommand\(\s*(['"][^'"]+['"])/g),
     ...text.matchAll(/defineCommand\(\s*\{[\s\S]*?\bname:\s*(['"][^'"]+['"])/g),
   ]
     .flatMap((match) => {
-      const name = nameOf(match[1]);
+      const name = nameOf(match[1]!);
       return name ? [{ index: match.index ?? 0, name }] : [];
     })
     .sort((a, b) => a.index - b.index);
@@ -595,25 +686,32 @@ function readCommandContractBlocks(text) {
   });
 }
 
-function extractProviderScenarioCommandReferences(text, clientCommandMethods) {
+function extractProviderScenarioCommandReferences(
+  text: string,
+  clientCommandMethods: ReadonlyMap<string, string>,
+): string[] {
   return [
     ...extractLiteralCommandReferences(text),
     ...extractClientCommandReferences(text, clientCommandMethods),
   ];
 }
 
-function extractLiteralCommandReferences(text) {
-  const commands = [];
+function extractLiteralCommandReferences(text: string): string[] {
+  const commands: string[] = [];
   for (const match of text.matchAll(
     /\bcommand:\s*['"]([^'"]+)['"]|\.callCommand\(\s*['"]([^'"]+)['"]/g,
   )) {
-    commands.push(match[1] ?? match[2]);
+    const command = match[1] ?? match[2];
+    if (command) commands.push(command);
   }
   return commands;
 }
 
-function extractClientCommandReferences(text, clientCommandMethods) {
-  const commands = [];
+function extractClientCommandReferences(
+  text: string,
+  clientCommandMethods: ReadonlyMap<string, string>,
+): string[] {
+  const commands: string[] = [];
   for (const [method, command] of clientCommandMethods) {
     const escapedMethod = method.replace('.', String.raw`\.`);
     const matches = countPatternReferences(text, new RegExp(`\\.${escapedMethod}\\s*\\(`, 'g'));
@@ -622,11 +720,11 @@ function extractClientCommandReferences(text, clientCommandMethods) {
   return commands;
 }
 
-function countTestDeclarations(text) {
+function countTestDeclarations(text: string): number {
   return [...text.matchAll(/(?:^|[^\w.])test\(/g)].length;
 }
 
-function readCoverageSummary(coverageSummary) {
+function readCoverageSummary(coverageSummary: string) {
   const total = readCoverageSummaryJson(coverageSummary)?.total;
   if (!total) return null;
   return {
@@ -637,7 +735,7 @@ function readCoverageSummary(coverageSummary) {
   };
 }
 
-function readLowCoverageFiles(root, coverageSummary) {
+function readLowCoverageFiles(root: string, coverageSummary: string) {
   const summary = readCoverageSummaryJson(coverageSummary);
   if (!summary) return [];
   return Object.entries(summary)
@@ -648,16 +746,16 @@ function readLowCoverageFiles(root, coverageSummary) {
     .slice(0, 10);
 }
 
-function readCoverageSummaryJson(coverageSummary) {
+function readCoverageSummaryJson(coverageSummary: string): CoverageSummaryJson | null {
   if (!fs.existsSync(coverageSummary)) return null;
   return JSON.parse(fs.readFileSync(coverageSummary, 'utf8'));
 }
 
-function readCoveragePercent(total, key) {
+function readCoveragePercent(total: CoverageSummaryEntry, key: CoverageMetricKey): number {
   return Number((total[key] ?? EMPTY_COVERAGE_METRIC).pct);
 }
 
-function readLowCoverageFile(root, file, value) {
+function readLowCoverageFile(root: string, file: string, value: CoverageSummaryEntry) {
   const statements = value.statements ?? EMPTY_STATEMENT_COVERAGE;
   const statementTotal = Number(statements.total);
   const statementCovered = Number(statements.covered);
@@ -669,11 +767,11 @@ function readLowCoverageFile(root, file, value) {
   };
 }
 
-function ratio(numerator, denominator) {
+function ratio(numerator: number, denominator: number): string {
   if (denominator === 0) return 'n/a';
   return `${((numerator / denominator) * 100).toFixed(1)}%`;
 }
 
-export function formatPercent(value) {
+export function formatPercent(value: number): string {
   return `${value.toFixed(2)}%`;
 }

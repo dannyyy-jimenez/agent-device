@@ -4,6 +4,6 @@ export {
   findIosSimulatorInstalledApp,
   invalidateIosAppResolutionCache,
   resolveIosApp,
-  resolveIosAppAlias,
   resolveIosSimulatorDeepLinkBundleId,
+  resolveMacOsAppDeviceOpenTarget,
 } from './core/app-resolution.ts';

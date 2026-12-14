@@ -1,18 +1,20 @@
+import { createLocalAppleToolProvider } from '@agent-device/platform-apple/tool-provider';
 import type { AppleRunnerScreenRecordingTransport } from '../../../src/platform-runtime-screen-recording-apple-runner-transport.ts';
-import type { AppleRunnerProvider, RunnerCommand } from '@agent-device/platform-apple/runner';
+import type { AppleRunnerProvider, RunnerCommand } from '@agent-device/apple-runner';
 import type {
   AppleMacOsHostProvider,
   ApplePlistProvider,
   AppleToolProvider,
   AppleToolSubcommandExecutor,
 } from '@agent-device/platform-apple/tool-provider';
-import { type ExecResult } from '@agent-device/host-kit/command';
+import { isDeepStrictEqual } from 'node:util';
+import { type ExecOptions, type ExecResult } from '@agent-device/host-kit/command';
 import type { ProviderScenarioTranscript } from './transcript.ts';
 
 export type FlatToolCall = [string, ...string[]];
 
 type RecordingAppleToolHandlers = {
-  simctl?: AppleToolSubcommandExecutor;
+  simctl?: AppleToolProvider['simctl']['run'];
   devicectl?: AppleToolSubcommandExecutor;
   macosHelper?: AppleToolSubcommandExecutor;
   macosHost?: AppleMacOsHostProvider;
@@ -24,13 +26,37 @@ export function createAppleRunnerProviderFromTranscript(
   commandPrefix: 'ios.runner' | 'macos.runner' | 'tvos.runner',
 ): AppleRunnerProvider {
   return {
-    runCommand: async (device, command) =>
-      transcript.next(`${commandPrefix}.${command.command}`, stripRunnerCommandId(command), {
+    runCommand: async (device, command) => {
+      if (command.command === 'touchReceiver')
+        return touchReceiverReachesTarget(transcript, command);
+      return transcript.next(`${commandPrefix}.${command.command}`, stripRunnerCommandId(command), {
         deviceId: device.id,
         platform: device.platform,
-      }) as Record<string, unknown>,
+      }) as Record<string, unknown>;
+    },
     // A scripted runner has no startup: the transcript answers every command directly.
     hasLiveSession: () => true,
+  };
+}
+
+// Scenarios are not about the pre-press hit test, so it reaches the target: the node at
+// `targetRect` in the latest snapshot the transcript served.
+function touchReceiverReachesTarget(
+  transcript: ProviderScenarioTranscript,
+  command: { targetRect?: unknown },
+): Record<string, unknown> {
+  const snapshot = [...transcript.calls]
+    .reverse()
+    .find((call) => call.command.endsWith('.snapshot'));
+  const nodes = (snapshot?.result as { nodes?: unknown } | undefined)?.nodes;
+  const target = (Array.isArray(nodes) ? nodes : []).find((node: { rect?: unknown }) =>
+    isDeepStrictEqual(node.rect, command.targetRect),
+  ) as { identifier?: string; label?: string } | undefined;
+  return {
+    receiverRead: 'measured',
+    receiverChain: [
+      { identifier: target?.identifier, label: target?.label, rect: command.targetRect },
+    ],
   };
 }
 
@@ -107,7 +133,7 @@ export function createRecordingAppleToolProvider(handlers: RecordingAppleToolHan
   };
   return {
     calls,
-    provider: {
+    provider: createLocalAppleToolProvider({
       whichCommand: async () => true,
       runCommand: async (cmd, args) => {
         calls.push([cmd, ...args]);
@@ -149,19 +175,12 @@ export function createRecordingAppleToolProvider(handlers: RecordingAppleToolHan
             },
           }
         : undefined,
-    },
+    }),
   };
 }
 
-const SIMULATOR_HOST_OPEN_COMMANDS = new Set([
-  '-a Device Hub',
-  '-a Simulator',
-  '-g -a Device Hub',
-  '-g -a Simulator',
-]);
-
-function isSimulatorHostOpenCommand(cmd: string, args: string[]): boolean {
-  return cmd === 'open' && SIMULATOR_HOST_OPEN_COMMANDS.has(args.join(' '));
+function isSimulatorHostOpenCommand(cmd: string, args: readonly string[]): boolean {
+  return cmd === 'open' && args.join(' ') === '-a Simulator';
 }
 
 function createRecordingMacOsHostProvider(
@@ -222,7 +241,7 @@ function simctlListDevicesJson(
 export function simctlDeviceLifecycleHandler(
   runtime: string,
   devices: Array<{ name: string; udid: string; state?: string; isAvailable?: boolean }>,
-): AppleToolSubcommandExecutor {
+): (args: readonly string[], options?: ExecOptions) => Promise<ExecResult> {
   return async (args) => {
     const result = simctlListDevicesResult(args, runtime, devices);
     if (result) return result;
@@ -244,11 +263,12 @@ export function unexpectedProviderCall(platform: string, command: readonly strin
 }
 
 export function simctlListDevicesResult(
-  args: string[],
+  args: readonly string[],
   runtime: string,
   devices: Array<{ name: string; udid: string; state?: string; isAvailable?: boolean }>,
 ): ExecResult | undefined {
-  if (args.join(' ') !== 'list devices -j') {
+  const listing = args.join(' ');
+  if (listing !== 'list devices -j' && listing !== 'list -j') {
     return undefined;
   }
   return simctlListDevicesJson(runtime, devices);

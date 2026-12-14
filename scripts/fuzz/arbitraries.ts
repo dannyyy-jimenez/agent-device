@@ -8,7 +8,7 @@
 // reaches deep parser branches that uniformly random noise never gets past the first token of.
 
 import fc from 'fast-check';
-import { replayScriptArb } from '../../src/__tests__/test-utils/property-arbitraries.ts';
+import { replayScriptArb } from '../../src/commands/replay/replay-script.fixtures.ts';
 import type { FuzzTarget, FuzzTargetName } from './target-types.ts';
 
 const SELECTOR_VALUE_HAZARDS = [
@@ -43,6 +43,7 @@ const BOOLEAN_SELECTOR_KEYS = [
   'hidden',
   'editable',
   'selected',
+  'checked',
   'focused',
   'enabled',
   'hittable',
@@ -180,6 +181,9 @@ const STRUCTURED_BASES: Partial<Record<FuzzTargetName, fc.Arbitrary<string>>> = 
   selector: selectorChainArb.map((chain) => chain.expression),
   'replay-script': replayScriptArb,
   'batch-steps': fc.json({ maxDepth: 3 }),
+  maestro: fc
+    .tuple(fc.constantFrom(...Object.getOwnPropertyNames(Object.prototype)), fc.boolean())
+    .map(([name, asMap]) => (asMap ? `- ${name}: null` : `[${name}]`)),
 };
 
 /** The case distribution for one target: mostly near-miss, some valid, some pure noise. */

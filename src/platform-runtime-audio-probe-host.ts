@@ -1,4 +1,6 @@
+import type { WebPlatformSelection } from '@agent-device/contracts/platform-plugin';
 import { isIosFamily, type DeviceInfo } from '@agent-device/kernel/device';
+import type { HostEnvironment } from '@agent-device/kernel/source-value';
 import type {
   AudioProbeRuntimeHost,
   HostAudioCaptureProcess,
@@ -19,11 +21,12 @@ import {
  * ScreenCaptureKit sampler taps host system audio whether the session is a macOS app, an iOS
  * simulator, or an Android emulator. The owner packages state which of their cells reach it.
  */
-export function createAudioProbeRuntimeHost(
-  options: {
-    ownedProcesses?: OwnedProcessRecordWriter;
-  } = {},
-): AudioProbeRuntimeHost {
+export function createAudioProbeRuntimeHost(options: {
+  ownedProcesses?: OwnedProcessRecordWriter;
+  host: HostEnvironment;
+  web?: WebPlatformSelection;
+}): AudioProbeRuntimeHost {
+  const host = options.host;
   const ownedProcesses: OwnedProcessRecordWriter =
     options.ownedProcesses ??
     Object.freeze({
@@ -43,16 +46,14 @@ export function createAudioProbeRuntimeHost(
         bucketMs: number;
         statusPath: string;
       }): Promise<HostAudioCaptureProcess> => {
-        const { startMacOsAudioProbeProcess } = await import('@agent-device/platform-apple/macos');
-        const probe = await startMacOsAudioProbeProcess(input);
-        const marker = await resolveManagedProcessIdentity(probe.child.pid ?? undefined);
+        // The sampler is the macOS helper's, so the installed macOS leaf starts it for every family.
+        const { macOsDesktop } = await import('@agent-device/platform-apple/macos-desktop');
+        const probe = await (await macOsDesktop()).startAudioProbe({ ...input, env: host.env });
+        const marker = await resolveManagedProcessIdentity(probe.pid);
         return Object.freeze({
           ...(marker === undefined ? {} : { marker }),
           wait: probe.wait,
-          terminate: async () => {
-            probe.child.kill('SIGTERM');
-            await probe.wait.catch(() => {});
-          },
+          terminate: probe.terminate,
         });
       },
       inspectProcess: async (marker: ManagedProcessIdentity) => inspectManagedProcess(marker),
@@ -62,9 +63,8 @@ export function createAudioProbeRuntimeHost(
     web: Object.freeze({
       resolve: async (device: DeviceInfo): Promise<WebAudioProbeTransport | undefined> => {
         if (device.platform !== 'web') return undefined;
-        const { resolveWebProvider } = await import('@agent-device/platform-web');
-        const provider = await resolveWebProvider();
-        const probeAudio = provider.probeAudio?.bind(provider);
+        const provider = await options.web?.get().operations.resolveRequestProvider();
+        const probeAudio = provider?.probeAudio?.bind(provider);
         if (!probeAudio) return undefined;
         return Object.freeze({
           probe: async (input) =>

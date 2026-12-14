@@ -1,10 +1,12 @@
 import type { DaemonArtifactType } from '@agent-device/kernel/contracts';
+import type { DeviceRotation } from './device-rotation.ts';
 
 const CLOUD_ARTIFACT_KINDS = [
   'video',
   'appium-log',
   'device-log',
   'automation-log',
+  'network',
   'provider-session',
   'raw',
 ] as const;
@@ -45,6 +47,14 @@ export type DaemonArtifactInventoryEntry = {
   sizeBytes: number;
   createdAt: string;
   expiresAt: string;
+  /** Display rotation a screenshot was rendered in; absent when the capture reported none. */
+  displayRotation?: DeviceRotation;
+  /**
+   * Public name of the session that produced the artifact, without a tenant prefix. Present on an
+   * artifact the daemon registered outside a request reply, such as a recording kept when its
+   * leased session was torn down.
+   */
+  sessionName?: string;
 };
 
 export type DaemonArtifactsResult = {

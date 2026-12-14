@@ -11,13 +11,23 @@ export type {
   ResolvedMetroKind,
 } from '../metro.ts';
 export type {
+  ConnectionProviderCapabilities,
   ProviderConnectionResource,
   ProviderConnectionVerification,
 } from '../provider-connection.ts';
-export { PROVIDER_DEVICE_ORIENTATIONS } from '../remote-config-fields.ts';
+export {
+  DAEMON_RPC_MODES,
+  PROVIDER_DEVICE_ORIENTATIONS,
+  PROVIDER_DEVICE_TYPES,
+  PROVIDER_PROFILE_FIELD_FLAG_ALIASES,
+  PROVIDER_PROFILE_FIELD_FLAGS,
+} from '../remote-config-fields.ts';
 export type {
   CloudProviderProfileFields,
+  DaemonRpcMode,
   ProviderDeviceOrientation,
+  ProviderDeviceType,
   RemoteConfigMetroOptions,
+  RemoteConfigProfile,
   RemoteConnectionProfileFields,
 } from '../remote-config-fields.ts';

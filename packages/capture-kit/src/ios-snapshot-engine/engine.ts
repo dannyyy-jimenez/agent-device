@@ -9,10 +9,15 @@ import type {
   IosSnapshotPublication,
   IosSnapshotRequest,
 } from '@agent-device/contracts/ios-snapshot';
-import { attachRefs, type RawSnapshotNode } from '@agent-device/kernel/snapshot';
+import {
+  annotateIosTabOwnership,
+  attachRefs,
+  type RawSnapshotNode,
+} from '@agent-device/kernel/snapshot';
 import { buildIosInteractiveSnapshotPresentation } from './semantic-index.ts';
 import { validateIosSnapshotGraph } from './graph.ts';
 import { foldIosSnapshot } from './geometry.ts';
+import { collectPresentedSurface, type PresentedSurfaceCompleteness } from './geometry-policy.ts';
 import { resolveIosViewport, validateIosPayload } from './invariants.ts';
 import { projectIosQualitySnapshot, projectIosSnapshot } from './projection.ts';
 import { presentIosRunnerSnapshot } from './runner-presentation.ts';
@@ -39,14 +44,38 @@ export function publishIosSnapshot(
     input.stage === 'acquired' ? input.acquisition.truncated : input.presentation.payload.truncated;
   return {
     payload: {
-      nodes: attachRefs(presentation.nodes),
+      nodes: attachRefs(presentation.nodes, 'dense', 'apple'),
       ...(truncated === undefined ? {} : { truncated }),
     },
     presentationKey,
+    ...(presentation.qualityNotes ? { qualityNotes: presentation.qualityNotes } : {}),
     comparisonIdentity: buildIosSnapshotComparisonIdentity(input, request),
     residue:
       input.stage === 'acquired' ? [...input.acquisition.residue] : [...input.validation.residue],
+    ...(presentation.validatedViewport
+      ? { validatedViewport: presentation.validatedViewport }
+      : {}),
+    ...(input.stage === 'acquired'
+      ? {
+          presentedSurface: collectPresentedSurface(
+            input.acquisition.nodes,
+            acquisitionCompleteness(input.acquisition),
+          ),
+        }
+      : {}),
   };
+}
+
+/**
+ * What an acquisition claims about its own completeness, from the producer's truncation statement and
+ * never from the tree: a producer that reports nothing about truncation has stated nothing, and a
+ * presented-surface classification may not read a silent field as "complete" (#2188 invariant 5).
+ */
+function acquisitionCompleteness(
+  acquisition: IosSnapshotAcquisition,
+): PresentedSurfaceCompleteness {
+  if (acquisition.truncated === undefined) return 'unstated';
+  return acquisition.truncated ? 'capped' : 'complete';
 }
 
 export function presentIosSnapshot(
@@ -62,15 +91,17 @@ export function presentIosSnapshot(
 }
 
 function presentAcquiredSnapshot(
-  acquisition: IosSnapshotAcquisition,
+  acquired: IosSnapshotAcquisition,
   request: IosSnapshotRequest,
   foldPolicy: IosSnapshotFoldPolicy,
 ): IosSnapshotEnginePresentation {
+  // Tab ownership is proven on the complete tree, before folding or scoping can drop the owner.
+  const acquisition = { ...acquired, nodes: annotateIosTabOwnership(acquired.nodes) };
   const expectedHint = deriveIosCaptureHint(request);
   assertCaptureHintMatches(acquisition, expectedHint);
 
   if (request.projection === 'raw') {
-    validateIosSnapshotGraph(acquisition.nodes);
+    validateIosSnapshotGraph(acquisition.nodes, 'acquired');
     const sourceNodes = acquisition.nodes.map((raw) => ({ raw, sourceIndex: raw.index }));
     const projected = projectIosSnapshot({
       nodes: sourceNodes,
@@ -101,6 +132,7 @@ function presentAcquiredSnapshot(
         presentedNodeCount: projected.nodes.length,
         sourceNodeCount: acquisition.nodes.length,
         parentClipLookups: 0,
+        modalContainedNodeCount: 0,
       },
     };
   }
@@ -126,6 +158,7 @@ function presentAcquiredSnapshot(
       };
   const validation = validateIosPayload(
     compacted.nodes,
+    'presented',
     'regular',
     viewport,
     foldPolicy,
@@ -142,6 +175,8 @@ function presentAcquiredSnapshot(
         }).nodes;
   return {
     nodes: compacted.nodes,
+    validatedViewport: viewport,
+    ...(folded.qualityNotes ? { qualityNotes: folded.qualityNotes } : {}),
     ...(qualityNodes ? { qualityNodes } : {}),
     presentedIndexesBySourceIndex: remapPresentedIndexes(
       acquisition.nodes,
@@ -153,6 +188,7 @@ function presentAcquiredSnapshot(
       presentedNodeCount: compacted.nodes.length,
       sourceNodeCount: acquisition.nodes.length,
       parentClipLookups: folded.stats.parentClipLookups + validation.parentClipLookups,
+      modalContainedNodeCount: folded.stats.modalContainedNodeCount,
     },
   };
 }

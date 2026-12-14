@@ -1,4 +1,5 @@
 import type { AndroidSnapshotHelperArtifact } from '@agent-device/platform-android/mechanics';
+import { trustedInstalledSnapshotHelperResult as installedHelperResult } from '@agent-device/test-kit';
 import { fileURLToPath } from 'node:url';
 
 const SNAPSHOT_HELPER_PACKAGE = 'com.callstack.agentdevice.snapshothelper';
@@ -22,11 +23,19 @@ export const ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT: AndroidSnapshotHelperArti
     targetSdk: 36,
     outputFormat: 'uiautomator-xml',
     statusProtocol: 'android-snapshot-helper-v1',
-    installArgs: ['install', '-r', '-t'],
   },
 };
 
-export function androidSnapshotHelperOutput(xml: string): string {
+export function trustedInstalledSnapshotHelperResult(
+  args: readonly string[],
+): { exitCode: number; stdout: string; stderr: string } | undefined {
+  return installedHelperResult(args, ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT);
+}
+
+export function androidSnapshotHelperOutput(
+  xml: string,
+  options: { pixelDensity?: number } = {},
+): string {
   return [
     'INSTRUMENTATION_STATUS: agentDeviceProtocol=android-snapshot-helper-v1',
     'INSTRUMENTATION_STATUS: helperApiVersion=1',
@@ -38,6 +47,9 @@ export function androidSnapshotHelperOutput(xml: string): string {
     'INSTRUMENTATION_RESULT: agentDeviceProtocol=android-snapshot-helper-v1',
     'INSTRUMENTATION_RESULT: helperApiVersion=1',
     'INSTRUMENTATION_RESULT: ok=true',
+    ...(options.pixelDensity === undefined
+      ? []
+      : [`INSTRUMENTATION_RESULT: pixelDensity=${options.pixelDensity}`]),
     'INSTRUMENTATION_CODE: 0',
   ].join('\n');
 }

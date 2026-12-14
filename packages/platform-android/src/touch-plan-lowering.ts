@@ -1,7 +1,8 @@
+import type { ScrollReleaseBehavior } from '@agent-device/contracts/scroll-command';
 import {
-  interpolateGesturePoint,
-  sampleGestureOffsets,
-} from '@agent-device/contracts/gesture-plan';
+  GESTURE_SAMPLE_INTERVAL_MS,
+  densifyGesturePath,
+} from '@agent-device/gestures/gesture-plan';
 import type {
   GesturePlan,
   MultiTouchGesturePlan,
@@ -18,7 +19,9 @@ export type AndroidLongPressTouchPlan = {
   pointers: readonly [PointerTrajectory];
 };
 
-export type AndroidTouchPlan = GesturePlan | AndroidLongPressTouchPlan;
+export type AndroidTouchPlan =
+  | (GesturePlan & { releaseBehavior?: ScrollReleaseBehavior })
+  | AndroidLongPressTouchPlan;
 
 /**
  * Transport samples are strictly denser than the canonical endpoint pair, so the shared plan a
@@ -55,43 +58,27 @@ export type AndroidProviderTouchPlan =
   | (AndroidLongPressTouchPlan & { viewport: Rect });
 
 export function lowerAndroidTouchPlan(plan: AndroidTouchPlan): AndroidLoweredTouchPlan {
-  if (plan.topology === 'two' || plan.intent === 'longPress') return plan;
+  if (plan.topology !== 'single' || plan.intent === 'longPress') return plan;
 
-  const [{ pointerId, samples: canonicalSamples }] = plan.pointers;
-  const offsets = [
-    ...new Set([
-      ...sampleGestureOffsets(plan.durationMs, 'android'),
-      ...canonicalSamples.map(({ offsetMs }) => offsetMs),
-    ]),
-  ].sort((left, right) => left - right);
-  let segmentIndex = 0;
-  const dense = offsets.map((offsetMs) => {
-    while (
-      segmentIndex < canonicalSamples.length - 2 &&
-      offsetMs > canonicalSamples[segmentIndex + 1]!.offsetMs
-    ) {
-      segmentIndex += 1;
-    }
-    const start = canonicalSamples[segmentIndex]!;
-    const end = canonicalSamples[segmentIndex + 1]!;
-    const segmentDurationMs = end.offsetMs - start.offsetMs;
-    return {
-      offsetMs,
-      point:
-        offsetMs === end.offsetMs || segmentDurationMs === 0
-          ? end.point
-          : interpolateGesturePoint(
-              start.point,
-              end.point,
-              (offsetMs - start.offsetMs) / segmentDurationMs,
-            ),
-    };
-  });
+  const { releaseBehavior, ...gesturePlan } = plan;
+  const [{ pointerId, samples: canonicalSamples }] = gesturePlan.pointers;
+  const dense = densifyGesturePath(canonicalSamples, 'android', (progress, segmentDurationMs) =>
+    releaseBehavior === 'controlled'
+      ? controlledScrollProgress(progress, segmentDurationMs)
+      : progress,
+  );
   // The sampler floors the frame count at three, so `dense` always holds at least four samples.
   const samples: AndroidTransportSamples = [dense[0]!, dense[1]!, dense[2]!, ...dense.slice(3)];
 
   return {
-    ...plan,
+    ...gesturePlan,
     pointers: [{ pointerId, samples }],
   };
+}
+
+function controlledScrollProgress(progress: number, durationMs: number): number {
+  const accelerationFraction = Math.min(GESTURE_SAMPLE_INTERVAL_MS / durationMs, 0.5);
+  return progress < accelerationFraction
+    ? progress ** 2 / accelerationFraction
+    : 1 - (1 - progress) ** 2 / (1 - accelerationFraction);
 }

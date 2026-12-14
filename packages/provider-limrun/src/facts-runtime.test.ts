@@ -16,6 +16,17 @@ test('limrunAppLogFacts admits the live-session app-log cells', () => {
   expect(facts.operations.networkDump).toEqual({ available: true });
 });
 
+test('limrunAppLogFacts reports the canonical device shape beside its provider mode', () => {
+  const facts = limrunAppLogFacts(limrunOwnerOptions(), device);
+  expect(facts.device).toStrictEqual({
+    family: 'apple',
+    appleOs: 'ios',
+    kind: 'simulator',
+    target: 'mobile',
+    providerMode: 'provider-runtime',
+  });
+});
+
 test('limrunAppLogRecoveryFacts closes the live-only cells but keeps reattach/cleanup available', () => {
   const facts = limrunAppLogRecoveryFacts(limrunOwnerOptions(), device);
   expect(facts.operations.appLogInspect).toEqual(liveSessionUnavailable);
@@ -73,4 +84,16 @@ test('limrunLifecycleFacts gates port reverse to a live Android session', () => 
     available: false,
     hint: 'Limrun port reverse requires an active Android Limrun session.',
   });
+});
+
+test('screen recording rides the provider recorder on a live session and closes with it', () => {
+  const live = limrunAppLogFacts(limrunOwnerOptions(), device).operations;
+  expect(live.screenRecordingStart).toEqual({ available: true });
+  expect(live.screenRecordingReattach).toEqual({ available: true });
+  expect(live.screenRecordingCleanup).toEqual({ available: true });
+
+  const recovery = limrunAppLogRecoveryFacts(limrunOwnerOptions(), device).operations;
+  expect(recovery.screenRecordingStart).toEqual(liveSessionUnavailable);
+  expect(recovery.screenRecordingReattach).toEqual(liveSessionUnavailable);
+  expect(recovery.screenRecordingCleanup).toEqual(liveSessionUnavailable);
 });

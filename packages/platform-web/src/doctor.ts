@@ -1,9 +1,13 @@
 import type { DoctorCheck } from '@agent-device/contracts/observability';
 import { inspectManagedAgentBrowserProcesses } from './agent-browser-lifecycle.ts';
 import { getManagedAgentBrowserStatus } from './agent-browser-tool.ts';
+import type { WebToolbox } from './toolbox.ts';
 
-export async function webBrowserLifecycleCheck(stateDir: string): Promise<DoctorCheck> {
-  const status = getManagedAgentBrowserStatus({ stateDir });
+export async function webBrowserLifecycleCheck(
+  stateDir: string,
+  toolbox: WebToolbox,
+): Promise<DoctorCheck> {
+  const status = getManagedAgentBrowserStatus({ stateDir, host: toolbox.host });
   if (!status.installed) {
     return {
       id: 'web-agent-browser-processes',
@@ -14,7 +18,7 @@ export async function webBrowserLifecycleCheck(stateDir: string): Promise<Doctor
     };
   }
   try {
-    const summary = await inspectManagedAgentBrowserProcesses(status);
+    const summary = await inspectManagedAgentBrowserProcesses(status, toolbox);
     return {
       id: 'web-agent-browser-processes',
       status: summary.count > 0 ? 'info' : 'pass',

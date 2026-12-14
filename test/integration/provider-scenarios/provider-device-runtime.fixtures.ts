@@ -1,3 +1,4 @@
+import type { DaemonWireRequest } from '@agent-device/contracts/command';
 import { createProviderDeviceRuntimeRequestProviders } from '../../../src/provider-device-runtime.ts';
 import type {
   DeviceInventoryProvider,
@@ -18,9 +19,9 @@ import {
 } from '@agent-device/contracts/application-lifecycle-runtime';
 import {
   bindProviderApplicationLifecycleInteractor,
-  invokeApplicationClose,
-  invokeApplicationOpen,
+  bindDirectApplicationLifecycle,
 } from '@agent-device/contracts/application-lifecycle-interaction';
+import { keyboardRuntimeOperationFacts } from '@agent-device/contracts/keyboard-runtime';
 import { bindProviderSnapshotInteractor } from '@agent-device/contracts/snapshot-runtime';
 import {
   bindProviderTouchInteractor,
@@ -42,10 +43,10 @@ import type {
   PlatformRuntimeOwner,
   PlatformRuntimeProviderModule,
 } from '@agent-device/contracts/platform-runtime-operations';
-import { bindAdmittedProviderInteractorOperations } from '@agent-device/contracts/interactor-operation-catalog';
-import { unavailableDeploymentSnapshotAndShutdownOperationFacts } from '../../../src/__tests__/test-utils/runtime-operation-facts.ts';
-import type { DaemonRequest } from '../../../src/daemon/daemon-request.ts';
-import { deviceShape, type DeviceInfo } from '@agent-device/kernel/device';
+import { bindAdmittedProviderInteractorOperations } from '@agent-device/contracts/interactor-operation-binding';
+import { INTERACTOR_OPERATIONS } from '@agent-device/contracts/interactor-operation-catalog';
+import { unavailableDeploymentSnapshotAndShutdownOperationFacts } from '@agent-device/test-kit';
+import { deviceShape, isHandheldAppleDevice, type DeviceInfo } from '@agent-device/kernel/device';
 import { AppError } from '@agent-device/kernel/errors';
 import { createProviderScenarioHarness } from './harness.ts';
 
@@ -70,6 +71,7 @@ export type FakeProviderCall = {
     | 'open'
     | 'close'
     | 'tap'
+    | 'keyboardPress'
     | 'snapshot'
     | 'portReverse.ensure';
   [key: string]: unknown;
@@ -168,6 +170,7 @@ async function bindProviderScenarioPlatformRuntime(
       }),
       // The interactor catalog binds every keyboard leg this provider's facts admit.
       ...bindAdmittedProviderInteractorOperations({
+        operations: INTERACTOR_OPERATIONS,
         device: request.device,
         signal: request.scope.signal,
         resolveInteractor: (runner) => runtime.getInteractor(request.device, runner),
@@ -200,39 +203,20 @@ function providerScenarioApplicationLifecycle(
     signal,
     resolveInteractor: (runner) => runtime.getInteractor(device, runner),
   });
+  const direct = bindDirectApplicationLifecycle({
+    binding,
+    owner: 'scenario-provider',
+    openTargetIdentity: 'bundle-id',
+    closeBeforeRelaunch: true,
+  });
   return Object.freeze({
+    ...direct,
     resolveOpenTarget: async (input) => ({
       ...(input.target?.includes('.') ? { appBundleId: input.target } : {}),
       ...(input.target === undefined ? {} : { appName: input.target }),
     }),
-    prepareApplicationOpen: async () => undefined,
-    openApplication: async (input) => {
-      if (input.relaunch && input.target) {
-        await invokeApplicationClose({
-          device,
-          interactor: await binding.resolveInteractor(input.execution, input.appBundleId),
-          positionals: [input.appBundleId ?? input.target],
-        });
-      }
-      await invokeApplicationOpen({
-        device,
-        interactor: await binding.resolveInteractor(input.execution, input.appBundleId),
-        positionals: input.positionals,
-        appBundleId: input.appBundleId,
-        execution: input.execution,
-      });
-      return { appBundleId: input.appBundleId, timing: {} };
-    },
     applyRuntimeHints: async () => undefined,
     clearRuntimeHints: async () => undefined,
-    closeApplication: async (input) => {
-      await invokeApplicationClose({
-        device,
-        interactor: await binding.resolveInteractor(input.execution, input.appBundleId),
-        positionals: input.positionals,
-      });
-    },
-    finalizeApplicationClose: async () => ({}),
     prepareAppleRunner: async () => {
       throw new AppError('UNSUPPORTED_OPERATION', 'Fake provider does not prepare Apple runners.');
     },
@@ -265,10 +249,35 @@ function providerScenarioRuntimeFacts(
       listApps: fakeProviderUnavailable,
       ...unavailableDeploymentSnapshotAndShutdownOperationFacts,
       captureSnapshot: fakeProviderAvailable,
+      // The press rides the same interactor transport as every other catalog operation, but the
+      // hardware exists on the iPhone/iPad leaf only, so the fixture reads the same kernel rule the
+      // Apple owner's fact reads instead of restating it (#2699).
+      actionButton: isHandheldAppleDevice(device) ? fakeProviderAvailable : fakeProviderUnavailable,
+      // The hardware-button volume press rides the same runner transport, and the XCUITest
+      // volume key exists on a physical iPhone/iPad only, so the fixture reads the same kind and
+      // leaf rule the Apple owner's fact reads. No Apple leaf presses power.
+      volumeUp:
+        device.kind === 'device' && isHandheldAppleDevice(device)
+          ? fakeProviderAvailable
+          : fakeProviderUnavailable,
+      volumeDown:
+        device.kind === 'device' && isHandheldAppleDevice(device)
+          ? fakeProviderAvailable
+          : fakeProviderUnavailable,
+      power: fakeProviderUnavailable,
+      // A provider session has no host simulator for the fold HID helper, so no fixture leg poses
+      // a hinge.
+      setFoldPose: fakeProviderUnavailable,
+      // A provider device exposes no emulator console on the daemon host.
+      sendTelephonyEvent: fakeProviderUnavailable,
       // Provider-owned iOS keyboard actions ride the same runner transport the shared interactor
       // does (#1297): a fixture scenario that can drive the interactor at all can drive these.
-      keyboardDismiss: fakeProviderAvailable,
-      keyboardEnter: fakeProviderAvailable,
+      ...keyboardRuntimeOperationFacts({
+        unsupported: fakeProviderUnavailable,
+        dismiss: fakeProviderAvailable,
+        enter: fakeProviderAvailable,
+        press: isHandheldAppleDevice(device) ? fakeProviderAvailable : fakeProviderUnavailable,
+      }),
       ...touchRuntimeOperationFacts({
         unsupported: fakeProviderUnavailable,
         tap: fakeProviderAvailable,
@@ -339,7 +348,7 @@ export class FakeProviderDeviceRuntime implements ProviderDeviceRuntime {
         leaseId: lease.leaseId,
         provider: lease.leaseProvider,
       });
-      return { provider: this.provider };
+      return { release: 'confirmed', provider: { provider: this.provider } };
     },
   };
 
@@ -432,6 +441,9 @@ function createFakeProviderInteractor(device: DeviceInfo, calls: FakeProviderCal
         calls.push({ type: 'tap', deviceId: device.id, x, y });
         return { backend: 'fake-provider', x, y };
       },
+      keyboardPress: async ({ key, modifiers }) => {
+        calls.push({ type: 'keyboardPress', deviceId: device.id, key, modifiers });
+      },
       snapshot: async (options): Promise<SnapshotResult> => {
         calls.push({
           type: 'snapshot',
@@ -472,7 +484,7 @@ function createFakeProviderInteractor(device: DeviceInfo, calls: FakeProviderCal
   ) as Interactor;
 }
 
-export function leaseFlags(leaseId?: string): DaemonRequest['flags'] {
+export function leaseFlags(leaseId?: string): DaemonWireRequest['flags'] {
   return {
     platform: 'android',
     tenant: 'team-a',
@@ -482,7 +494,7 @@ export function leaseFlags(leaseId?: string): DaemonRequest['flags'] {
   };
 }
 
-export function leaseMeta(leaseId?: string): DaemonRequest['meta'] {
+export function leaseMeta(leaseId?: string): DaemonWireRequest['meta'] {
   return {
     tenantId: 'team-a',
     runId: 'run-a',
@@ -494,11 +506,11 @@ export function leaseMeta(leaseId?: string): DaemonRequest['meta'] {
   };
 }
 
-export function iosLeaseFlags(leaseId?: string): DaemonRequest['flags'] {
+export function iosLeaseFlags(leaseId?: string): DaemonWireRequest['flags'] {
   return { ...leaseFlags(leaseId), platform: 'ios' };
 }
 
-export function iosLeaseMeta(leaseId?: string): DaemonRequest['meta'] {
+export function iosLeaseMeta(leaseId?: string): DaemonWireRequest['meta'] {
   return { ...leaseMeta(leaseId), leaseBackend: 'ios-instance', deviceKey: 'ios-a' };
 }
 

@@ -11,15 +11,15 @@ import type {
   AdReplayRunOutcome,
   AdReplayRunRequest,
   AdReplayStepRuntime,
-} from './runtime-port-types.ts';
+} from '@agent-device/contracts/ad-replay-execution';
 
 /**
  * #1478 P5 stage C2b: the `.ad` step-loop ENGINE policy, split out of
- * `src/daemon/replay/internal/native-command.ts`'s replay orchestration /
+ * `packages/replay-port/src/daemon-port/native-command.ts`'s replay orchestration /
  * `resolveReplayStepResponse` / `buildReplayActionFailure`. Everything that
  * touches a real device, a snapshot, `SessionStore`, or the P4b repair
  * coordinator is daemon authority and stays behind the narrow
- * `AdReplayStepRuntime` capabilities (`./runtime-port-types.ts`) — this
+ * `AdReplayStepRuntime` capabilities (`@agent-device/contracts/ad-replay-execution`) — this
  * module only decides which action to run next, when to skip one, and when
  * to stop.
  *
@@ -28,7 +28,7 @@ import type {
  * vocabulary and the verify-then-dispatch orchestrator — both extracted out,
  * following `packages/maestro`'s own three-way split
  * (`runtime-port-types.ts` for the vocabulary, its engine files for the
- * orchestration logic). `./runtime-port-types.ts` now owns every
+ * orchestration logic). `@agent-device/contracts/ad-replay-execution` now owns every
  * `AdReplayStepRuntime`-adjacent type; `./verify-dispatch.ts` owns
  * `verifyAndDispatchStep` and its two dispatch helpers. This file is left
  * with exactly the loop (`runAdReplay`) and the terminal-close/executable-
@@ -208,13 +208,13 @@ function mergeArtifactPaths(
   return [...new Set([...ledger, ...failureArtifactPaths])];
 }
 
-/** `resolveReplayAction`'s `loc` for one step — `actionSourcePaths[index]` when the step came from a `runFlow` include, else the top-level plan's own resolved path. */
+/** `resolveReplayAction`'s `loc` for one step of the `.ad` plan. */
 function resolveActionLoc(
   request: AdReplayRunRequest,
   index: number,
 ): { file: string; line: number } {
   return {
-    file: request.actionSourcePaths?.[index] ?? request.resolvedPath,
+    file: request.resolvedPath,
     line: request.actionLines[index] ?? 1,
   };
 }

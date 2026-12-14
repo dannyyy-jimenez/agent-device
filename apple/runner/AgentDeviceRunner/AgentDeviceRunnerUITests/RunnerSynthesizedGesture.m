@@ -6,18 +6,17 @@
 
 static NSString *const RunnerGestureSynthesisSurface = @"event";
 
-typedef id (*RunnerMsgSendInitRecord)(id, SEL, NSString *, NSInteger);
+typedef id (*RunnerMsgSendInitRecord)(id, SEL, NSString *, NSUInteger, NSInteger);
 typedef id (*RunnerMsgSendInitPath)(id, SEL, CGPoint, NSTimeInterval);
 typedef void (*RunnerMsgSendPathMove)(id, SEL, CGPoint, NSTimeInterval);
 typedef void (*RunnerMsgSendPathOffset)(id, SEL, NSTimeInterval);
 
-// Gesture-specific extension of the shared bridge: the 2-arg
-// `initWithName:interfaceOrientation:` record initializer and the touch-path
+// Gesture-specific extension of the shared bridge: the display-aware
+// `initWithName:displayID:interfaceOrientation:` record initializer and the touch-path
 // factory/mutator selectors, none of which text-entry synthesis needs.
 typedef struct {
   RunnerXCTestEventBridge core;
   SEL initRecordSelector;
-  SEL interfaceOrientationSelector;
   SEL initPathSelector;
   SEL moveSelector;
   SEL liftSelector;
@@ -29,7 +28,6 @@ typedef id (*RunnerDragPointerPathFactory)(
   CGPoint,
   double
 );
-typedef double (*RunnerDragProgressFunction)(double);
 
 static NSString * _Nullable RunnerResolveGestureEventBridge(
   id application,
@@ -37,6 +35,8 @@ static NSString * _Nullable RunnerResolveGestureEventBridge(
 );
 static NSString * _Nullable RunnerCreateEventRecord(
   id application,
+  id _Nullable resolvedWindow,
+  NSInteger interfaceOrientation,
   NSString *recordName,
   RunnerGestureEventBridge *bridge,
   id *record
@@ -51,36 +51,31 @@ static id RunnerSwipePointerPath(
   CGPoint end,
   double durationMs
 );
-static id RunnerContinuousDragPointerPath(
-  const RunnerGestureEventBridge *bridge,
-  CGPoint start,
-  CGPoint end,
-  double durationMs
-);
 static id RunnerControlledScrollPointerPath(
   const RunnerGestureEventBridge *bridge,
   CGPoint start,
   CGPoint end,
   double durationMs
 );
-static id RunnerSampledDragPointerPath(
-  const RunnerGestureEventBridge *bridge,
-  CGPoint start,
-  CGPoint end,
-  double durationMs,
-  RunnerDragProgressFunction progress,
-  NSInteger frameCount
-);
-static double RunnerSmoothstepProgress(double t);
 static NSString * _Nullable RunnerTrySynthesizeDrag(
   id application,
+  id _Nullable resolvedWindow,
+  NSInteger interfaceOrientation,
   CGPoint start,
   CGPoint end,
   double durationMs,
   NSString *recordName,
-  RunnerDragPointerPathFactory pathFactory
+  RunnerDragPointerPathFactory pathFactory,
+  BOOL * _Nullable dispatched
 );
-static NSString * _Nullable RunnerTrySynthesizeTap(id application, CGPoint point);
+static RunnerTapSynthesisStatus RunnerTrySynthesizeTap(
+  id application,
+  id _Nullable resolvedWindow,
+  NSInteger interfaceOrientation,
+  CGPoint point,
+  NSDate * _Nullable deadline,
+  NSString * _Nullable * _Nullable errorMessage
+);
 // XCTest's proven swipe profile reaches the endpoint in 100 ms, then holds for the planned
 // fling duration. Fast movement is what lets UIKit distinguish a fling from a timed pan.
 static const NSTimeInterval RunnerSwipeMovementDurationSeconds = 0.1;
@@ -93,83 +88,56 @@ static id RunnerTapPointerPath(
 
 @implementation RunnerSynthesizedGesture
 
-+ (NSString * _Nullable)synthesizeSwipeWithApplication:(id)application
-                                                    x:(double)x
-                                                    y:(double)y
-                                                   x2:(double)x2
-                                                   y2:(double)y2
-                                            durationMs:(double)durationMs {
++ (NSString * _Nullable)synthesizeDragWithApplication:(id)application
+                                      resolvedWindow:(id _Nullable)resolvedWindow
+                                interfaceOrientation:(NSInteger)interfaceOrientation
+                                                drag:(RunnerSynthesizedDrag)drag
+                                          dispatched:(BOOL * _Nullable)dispatched {
+  if (dispatched != NULL) *dispatched = NO;
   @try {
     return RunnerTrySynthesizeDrag(
-      application,
-      CGPointMake(x, y),
-      CGPointMake(x2, y2),
-      durationMs,
-      @"agent-device-swipe",
-      RunnerSwipePointerPath
+      application, resolvedWindow, interfaceOrientation, drag.start, drag.end, drag.durationMs,
+      drag.controlledScroll ? @"agent-device-controlled-scroll" : @"agent-device-swipe",
+      drag.controlledScroll ? RunnerControlledScrollPointerPath : RunnerSwipePointerPath,
+      dispatched
     );
   } @catch (NSException *exception) {
     return RunnerFormatXCTestException(exception, @"private XCTest event synthesis failed");
   }
 }
 
-+ (NSString * _Nullable)synthesizeContinuousDragWithApplication:(id)application
-                                                             x:(double)x
-                                                             y:(double)y
-                                                            x2:(double)x2
-                                                            y2:(double)y2
-                                                     durationMs:(double)durationMs {
++ (RunnerTapSynthesisStatus)synthesizeTapWithApplication:(id)application
+                                      resolvedWindow:(id _Nullable)resolvedWindow
+                                interfaceOrientation:(NSInteger)interfaceOrientation
+                                               point:(CGPoint)point
+                                            deadline:(NSDate * _Nullable)deadline
+                                        errorMessage:(NSString * _Nullable * _Nullable)errorMessage {
+  if (errorMessage != NULL) *errorMessage = nil;
   @try {
-    return RunnerTrySynthesizeDrag(
-      application,
-      CGPointMake(x, y),
-      CGPointMake(x2, y2),
-      durationMs,
-      @"agent-device-continuous-drag",
-      RunnerContinuousDragPointerPath
+    return RunnerTrySynthesizeTap(
+      application, resolvedWindow, interfaceOrientation, point, deadline, errorMessage
     );
   } @catch (NSException *exception) {
-    return RunnerFormatXCTestException(exception, @"private XCTest event synthesis failed");
-  }
-}
-
-+ (NSString * _Nullable)synthesizeControlledScrollWithApplication:(id)application
-                                                                x:(double)x
-                                                                y:(double)y
-                                                               x2:(double)x2
-                                                                y2:(double)y2
-                                                        durationMs:(double)durationMs {
-  @try {
-    return RunnerTrySynthesizeDrag(
-      application,
-      CGPointMake(x, y),
-      CGPointMake(x2, y2),
-      durationMs,
-      @"agent-device-controlled-scroll",
-      RunnerControlledScrollPointerPath
-    );
-  } @catch (NSException *exception) {
-    return RunnerFormatXCTestException(exception, @"private XCTest event synthesis failed");
-  }
-}
-
-+ (NSString * _Nullable)synthesizeTapWithApplication:(id)application
-                                                   x:(double)x
-                                                   y:(double)y {
-  @try {
-    return RunnerTrySynthesizeTap(application, CGPointMake(x, y));
-  } @catch (NSException *exception) {
-    return RunnerFormatXCTestException(exception, @"private XCTest event synthesis failed");
+    if (errorMessage != NULL) {
+      *errorMessage = RunnerFormatXCTestException(exception, @"private XCTest event synthesis failed");
+    }
+    return RunnerTapSynthesisStatusFailed;
   }
 }
 
 + (NSString * _Nullable)synthesizeGestureWithApplication:(id)application
-                                          pointerSamples:(NSArray<NSArray<NSDictionary<NSString *, NSNumber *> *> *> *)pointerSamples {
+                                          resolvedWindow:(id _Nullable)resolvedWindow
+                                    interfaceOrientation:(NSInteger)interfaceOrientation
+                                          pointerSamples:(NSArray<NSArray<NSDictionary<NSString *, NSNumber *> *> *> *)pointerSamples
+                                              dispatched:(BOOL * _Nullable)dispatched {
+  if (dispatched != NULL) *dispatched = NO;
   @try {
     RunnerGestureEventBridge bridge;
     id record = nil;
     NSString *error = RunnerCreateEventRecord(
       application,
+      resolvedWindow,
+      interfaceOrientation,
       @"agent-device-gesture-plan",
       &bridge,
       &record
@@ -208,6 +176,7 @@ static id RunnerTapPointerPath(
       ((RunnerMsgSendAddPath)objc_msgSend)(record, bridge.core.addPathSelector, path);
     }
 
+    if (dispatched != NULL) *dispatched = YES;
     return RunnerSynthesizeEventRecord(&bridge, record);
   } @catch (NSException *exception) {
     return RunnerFormatXCTestException(exception, @"private XCTest event synthesis failed");
@@ -224,15 +193,18 @@ static id RunnerTapPointerPath(
 
 static NSString * _Nullable RunnerTrySynthesizeDrag(
   id application,
+  id _Nullable resolvedWindow,
+  NSInteger interfaceOrientation,
   CGPoint start,
   CGPoint end,
   double durationMs,
   NSString *recordName,
-  RunnerDragPointerPathFactory pathFactory
+  RunnerDragPointerPathFactory pathFactory,
+  BOOL * _Nullable dispatched
 ) {
   RunnerGestureEventBridge bridge;
   id record = nil;
-  NSString *error = RunnerCreateEventRecord(application, recordName, &bridge, &record);
+  NSString *error = RunnerCreateEventRecord(application, resolvedWindow, interfaceOrientation, recordName, &bridge, &record);
   if (error != nil) return error;
 
   id path = pathFactory(&bridge, start, end, durationMs);
@@ -241,26 +213,49 @@ static NSString * _Nullable RunnerTrySynthesizeDrag(
   }
   ((RunnerMsgSendAddPath)objc_msgSend)(record, bridge.core.addPathSelector, path);
 
+  if (dispatched != NULL) *dispatched = YES;
   return RunnerSynthesizeEventRecord(&bridge, record);
 }
 
-static NSString * _Nullable RunnerTrySynthesizeTap(id application, CGPoint point) {
+static RunnerTapSynthesisStatus RunnerTrySynthesizeTap(
+  id application,
+  id _Nullable resolvedWindow,
+  NSInteger interfaceOrientation,
+  CGPoint point,
+  NSDate * _Nullable deadline,
+  NSString * _Nullable * _Nullable errorMessage
+) {
   RunnerGestureEventBridge bridge;
   id record = nil;
   NSString *error = RunnerCreateEventRecord(
     application,
+    resolvedWindow,
+    interfaceOrientation,
     @"agent-device-tap",
     &bridge,
     &record
   );
-  if (error != nil) return error;
+  if (error != nil) {
+    if (errorMessage != NULL) *errorMessage = error;
+    return RunnerTapSynthesisStatusFailed;
+  }
 
   id path = RunnerTapPointerPath(&bridge, point);
   if (path == nil) {
-    return @"private XCTest event synthesis failed: could not create pointer path";
+    if (errorMessage != NULL) *errorMessage = @"private XCTest event synthesis failed: could not create pointer path";
+    return RunnerTapSynthesisStatusFailed;
   }
   ((RunnerMsgSendAddPath)objc_msgSend)(record, bridge.core.addPathSelector, path);
-  return RunnerSynthesizeEventRecord(&bridge, record);
+  if (deadline != nil && deadline.timeIntervalSinceNow <= 0) {
+    return RunnerTapSynthesisStatusDeadlineExceeded;
+  }
+  @try {
+    error = RunnerSynthesizeEventRecord(&bridge, record);
+  } @catch (NSException *exception) {
+    error = RunnerFormatXCTestException(exception, @"private XCTest event synthesis failed");
+  }
+  if (errorMessage != NULL) *errorMessage = error;
+  return error == nil ? RunnerTapSynthesisStatusSucceeded : RunnerTapSynthesisStatusFailedAfterHandOff;
 }
 
 static NSString * _Nullable RunnerResolveGestureEventBridge(
@@ -271,14 +266,13 @@ static NSString * _Nullable RunnerResolveGestureEventBridge(
   NSString *missing = RunnerResolveXCTestEventBridge(application, RunnerGestureSynthesisSurface, &core);
   if (missing != nil) return missing;
 
-  SEL initRecordSelector = NSSelectorFromString(@"initWithName:interfaceOrientation:");
-  SEL interfaceOrientationSelector = NSSelectorFromString(@"interfaceOrientation");
+  SEL initRecordSelector = NSSelectorFromString(@"initWithName:displayID:interfaceOrientation:");
   SEL initPathSelector = NSSelectorFromString(@"initForTouchAtPoint:offset:");
   SEL moveSelector = NSSelectorFromString(@"moveToPoint:atOffset:");
   SEL liftSelector = NSSelectorFromString(@"liftUpAtOffset:");
 
   missing = RunnerRequireSelector(
-    core.recordClass, initRecordSelector, @"initWithName:interfaceOrientation:", RunnerGestureSynthesisSurface
+    core.recordClass, initRecordSelector, @"initWithName:displayID:interfaceOrientation:", RunnerGestureSynthesisSurface
   );
   if (missing != nil) return missing;
   missing = RunnerRequireSelector(
@@ -293,15 +287,10 @@ static NSString * _Nullable RunnerResolveGestureEventBridge(
     core.pathClass, liftSelector, @"liftUpAtOffset:", RunnerGestureSynthesisSurface
   );
   if (missing != nil) return missing;
-  missing = RunnerRequireApplicationSelector(
-    application, interfaceOrientationSelector, @"interfaceOrientation", RunnerGestureSynthesisSurface
-  );
-  if (missing != nil) return missing;
 
   *bridge = (RunnerGestureEventBridge){
     .core = core,
     .initRecordSelector = initRecordSelector,
-    .interfaceOrientationSelector = interfaceOrientationSelector,
     .initPathSelector = initPathSelector,
     .moveSelector = moveSelector,
     .liftSelector = liftSelector,
@@ -311,6 +300,8 @@ static NSString * _Nullable RunnerResolveGestureEventBridge(
 
 static NSString * _Nullable RunnerCreateEventRecord(
   id application,
+  id _Nullable resolvedWindow,
+  NSInteger interfaceOrientation,
   NSString *recordName,
   RunnerGestureEventBridge *bridge,
   id *record
@@ -318,8 +309,16 @@ static NSString * _Nullable RunnerCreateEventRecord(
   NSString *missing = RunnerResolveGestureEventBridge(application, bridge);
   if (missing != nil) return missing;
 
-  NSInteger interfaceOrientation =
-    ((RunnerMsgSendInteger)objc_msgSend)(application, bridge->interfaceOrientationSelector);
+  NSUInteger displayID = 0;
+  // A nil window is the caller's sole-screen route: the app tree could not name its window, the
+  // window it named fills an iPhone's only screen, or an iPhone coordinate tap skipped the windows
+  // query (nil says nothing about whether the tree is readable).
+  // Re-asking here, at dispatch, is what keeps the record's display the one the app fills now.
+  id soleScreen = nil;
+  NSString *displayError = resolvedWindow == nil
+    ? RunnerResolveSoleScreen(application, &soleScreen, &displayID)
+    : RunnerResolveWindowDisplayID(resolvedWindow, &displayID);
+  if (displayError != nil) return displayError;
   NSInteger targetProcessID =
     ((RunnerMsgSendInteger)objc_msgSend)(application, bridge->core.processIDSelector);
   if (targetProcessID <= 0) {
@@ -330,11 +329,18 @@ static NSString * _Nullable RunnerCreateEventRecord(
     [bridge->core.recordClass alloc],
     bridge->initRecordSelector,
     recordName,
+    displayID,
     interfaceOrientation
   );
   if (eventRecord == nil) {
     return @"private XCTest event synthesis failed: could not create event record";
   }
+  NSLog(
+    @"AGENT_DEVICE_RUNNER_SYNTHESIZED_RECORD name=%@ displayID=%lu interfaceOrientation=%ld",
+    recordName,
+    (unsigned long)displayID,
+    (long)interfaceOrientation
+  );
   ((RunnerMsgSendSetInteger)objc_msgSend)(
     eventRecord,
     bridge->core.setTargetProcessIDSelector,
@@ -384,25 +390,6 @@ static id RunnerSwipePointerPath(
   return path;
 }
 
-static id RunnerContinuousDragPointerPath(
-  const RunnerGestureEventBridge *bridge,
-  CGPoint start,
-  CGPoint end,
-  double durationMs
-) {
-  // This is velocity shaping, not just interpolation density: smoothstep's endpoint slope is zero,
-  // while a planned linear segment reaches lift with nonzero velocity unless a destination hold
-  // follows it. UIKit uses finger-up velocity for scroll deceleration. See ADR 0013 and issue #1586.
-  return RunnerSampledDragPointerPath(
-    bridge,
-    start,
-    end,
-    durationMs,
-    RunnerSmoothstepProgress,
-    RunnerContinuousDragFrameCount(durationMs)
-  );
-}
-
 static id RunnerControlledScrollPointerPath(
   const RunnerGestureEventBridge *bridge,
   CGPoint start,
@@ -412,34 +399,17 @@ static id RunnerControlledScrollPointerPath(
   // A stationary hold is not a reliable zero-velocity release in XCTest. Cubic ease-out decreases
   // velocity from the first movement and reaches near zero before lift. Profiles that accelerate
   // after pan recognition can still be classified as flings despite a slow final sample.
-  return RunnerSampledDragPointerPath(
-    bridge,
-    start,
-    end,
-    durationMs,
-    RunnerControlledScrollProgress,
-    RunnerControlledScrollFrameCount(durationMs)
-  );
-}
-
-static id RunnerSampledDragPointerPath(
-  const RunnerGestureEventBridge *bridge,
-  CGPoint start,
-  CGPoint end,
-  double durationMs,
-  RunnerDragProgressFunction progress,
-  NSInteger frameCount
-) {
   id path =
     ((RunnerMsgSendInitPath)objc_msgSend)([bridge->core.pathClass alloc], bridge->initPathSelector, start, 0.0);
   if (path == nil) {
     return nil;
   }
 
+  NSInteger frameCount = RunnerControlledScrollFrameCount(durationMs);
   NSTimeInterval durationSeconds = durationMs / 1000.0;
   for (NSInteger index = 1; index <= frameCount; index += 1) {
     double t = (double)index / (double)frameCount;
-    double easedT = progress(t);
+    double easedT = RunnerControlledScrollProgress(t);
     CGPoint point = CGPointMake(
       start.x + (end.x - start.x) * easedT,
       start.y + (end.y - start.y) * easedT
@@ -449,14 +419,6 @@ static id RunnerSampledDragPointerPath(
 
   ((RunnerMsgSendPathOffset)objc_msgSend)(path, bridge->liftSelector, durationSeconds);
   return path;
-}
-
-static double RunnerSmoothstepProgress(double t) {
-  return t * t * (3.0 - 2.0 * t);
-}
-
-NSInteger RunnerContinuousDragFrameCount(double durationMs) {
-  return MAX(3, (NSInteger)(durationMs / RunnerDragSampleIntervalMs));
 }
 
 NSInteger RunnerControlledScrollFrameCount(double durationMs) {

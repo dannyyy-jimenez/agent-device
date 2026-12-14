@@ -2,10 +2,9 @@ import { refuse, type SelectorArgumentRefusal } from './argument-refusal.ts';
 
 import { IS_PREDICATES, type IsPredicate } from '@agent-device/contracts/is-predicate';
 import type { Platform, PublicPlatform } from '@agent-device/kernel/device';
-import type { SnapshotState } from '@agent-device/kernel/snapshot';
+import type { SnapshotState } from '@agent-device/contracts/snapshot-model';
 import { isPositiveFiniteRect } from '@agent-device/kernel/rect';
 import {
-  createSnapshotVisibility,
   extractNodeText,
   isUsefulVisibilityAnchor,
   type SnapshotVisibility,
@@ -41,9 +40,9 @@ export function checkIsPredicate(
 }
 
 export const IS_PREDICATE_USAGE_HINT =
-  'Use "is <predicate> <selector>" or "is <selector> <predicate>". visible|hidden|editable|selected|focused double as selector keys: a bare predicate token after the selector is read as the predicate, so write key=true (e.g. visible=true) inside the selector to use it as a filter instead.';
+  'Use "is <predicate> <selector>" or "is <selector> <predicate>". visible|hidden|editable|selected|checked|focused double as selector keys: a bare predicate token after the selector is read as the predicate, so write key=true (e.g. visible=true) inside the selector to use it as a filter instead.';
 
-// visible|hidden|editable|selected|focused double as selector boolean keys, so the selector-first
+// visible|hidden|editable|selected|checked|focused double as selector boolean keys, so the selector-first
 // form (`is <selector> <predicate>`) cannot survive greedy selector parsing: the trailing
 // predicate token would be swallowed as a boolean selector term. Reserve the first bare
 // predicate token that terminates a valid selector prefix and rotate the positionals into
@@ -62,19 +61,25 @@ export function normalizeIsPositionals(positionals: string[]): string[] {
 export function evaluateIsPredicate(params: {
   predicate: Exclude<IsPredicate, 'exists' | 'absent'>;
   node: SnapshotState['nodes'][number];
-  nodes: SnapshotState['nodes'];
+  /**
+   * The visibility index of the tree `node` belongs to — same `index`/`parentIndex` space, so the
+   * ancestor walk and viewport roots it resolves against are that tree's. A caller that asks about
+   * several nodes of one capture passes the SAME index to every call, so the tree is indexed once
+   * instead of once per candidate (#1970).
+   */
+  visibility: SnapshotVisibility;
   expectedText?: string;
   platform: Platform | PublicPlatform;
 }): { pass: boolean; actualText: string; details: string } {
-  const { predicate, node, nodes, expectedText, platform } = params;
+  const { predicate, node, visibility, expectedText, platform } = params;
   const actualText = extractNodeText(node);
   const editable = isNodeEditable(node, platform);
   const selected = node.selected === true;
+  // iOS can publish 'mixed' (ios-node-interpretation.ts); like an absent fact it is not checked.
+  const checked = node.checked === true;
   const focused = node.focused === true;
   const visible =
-    predicate === 'text'
-      ? isNodeVisible(node)
-      : isAssertionVisible(node, createSnapshotVisibility(nodes), platform);
+    predicate === 'text' ? isNodeVisible(node) : isAssertionVisible(node, visibility, platform);
   let pass = false;
   switch (predicate) {
     case 'visible':
@@ -88,6 +93,9 @@ export function evaluateIsPredicate(params: {
       break;
     case 'selected':
       pass = selected;
+      break;
+    case 'checked':
+      pass = checked;
       break;
     case 'focused':
       pass = focused;
@@ -105,6 +113,7 @@ export function evaluateIsPredicate(params: {
           visible,
           editable,
           selected,
+          checked,
           focused,
         })}`;
   return { pass, actualText, details };

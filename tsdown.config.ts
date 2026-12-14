@@ -1,7 +1,14 @@
+import { buildEntries } from './scripts/build-entries.ts';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import { defineConfig } from 'tsdown';
+import { bundledLicenseNotices } from './scripts/lib/bundled-license-notices.ts';
+import { jpegDecoderOnly } from './scripts/lib/jpeg-decoder-only.ts';
 
-const typeScriptPackageJsonUrl = import.meta.resolve('typescript/package.json');
+const typeScriptPackageJsonUrl = pathToFileURL(
+  createRequire(import.meta.url).resolve('typescript/package.json'),
+);
 const { default: getTypeScript7ExePath } = await import(
   new URL('lib/getExePath.js', typeScriptPackageJsonUrl).href
 );
@@ -33,6 +40,11 @@ const publicSdkChunkGroups = [
   ],
   ['sdk-io', /src[\\/]io\.d\.[cm]?ts$/, /src[\\/]io\.ts$/],
   [
+    'sdk-selectors',
+    /packages[\\/]selectors[\\/]src[\\/](?:ast|internal[\\/](?:parse|resolve))\.d\.[cm]?ts$/,
+    /packages[\\/]selectors[\\/]src[\\/](?:ast|internal[\\/](?:parse|resolve))\.ts$/,
+  ],
+  [
     'sdk-batch',
     /packages[\\/]command-registry[\\/]src[\\/]batch-policy\.d\.[cm]?ts$/,
     /packages[\\/]command-registry[\\/]src[\\/]batch-policy\.ts$/,
@@ -44,71 +56,31 @@ const publicSdkChunkGroups = [
   ],
   ['sdk-finders', /src[\\/]finders\.d\.[cm]?ts$/, /src[\\/]finders\.ts$/],
   [
-    'sdk-android-adb',
-    /src[\\/]platforms[\\/]android[\\/]adb-executor\.d\.[cm]?ts$/,
-    /src[\\/]platforms[\\/]android[\\/]adb-executor\.ts$/,
-  ],
-  [
-    'sdk-app-inventory',
-    /src[\\/]contracts[\\/]app-inventory\.d\.[cm]?ts$/,
-    /src[\\/]contracts[\\/]app-inventory\.ts$/,
-  ],
-  [
     'sdk-remote-config',
-    /src[\\/]remote[\\/]remote-config-schema\.d\.[cm]?ts$/,
-    /src[\\/]remote[\\/]remote-config-schema\.ts$/,
+    /packages[\\/]remote[\\/]src[\\/]remote-config-schema\.d\.[cm]?ts$/,
+    /packages[\\/]remote[\\/]src[\\/]remote-config-schema\.ts$/,
   ],
-  ['sdk-selectors', /src[\\/]sdk[\\/]selectors\.d\.[cm]?ts$/, /src[\\/]sdk[\\/]selectors\.ts$/],
 ] as const;
 
 export default defineConfig({
-  entry: {
-    index: 'src/sdk/index.ts',
-    io: 'src/sdk/io.ts',
-    artifacts: 'src/sdk/artifacts.ts',
-    batch: 'src/sdk/batch.ts',
-    metro: 'src/sdk/metro.ts',
-    'remote-config': 'src/sdk/remote-config.ts',
-    'install-source': 'src/sdk/install-source.ts',
-    'android-adb': 'src/sdk/android-adb.ts',
-    limrun: 'src/sdk/limrun.ts',
-    contracts: 'src/sdk/contracts.ts',
-    selectors: 'src/sdk/selectors.ts',
-    finders: 'src/sdk/finders.ts',
-    'ai-sdk': 'src/ai-sdk/index.ts',
-    'internal/bin': 'src/bin.ts',
-    'internal/companion-tunnel': 'src/client/companion-tunnel.ts',
-    'internal/daemon': 'src/daemon.ts',
-    'internal/run-script-http-child': 'src/daemon/adapters/maestro/run-script-http-child.ts',
-    'internal/png-worker': 'packages/capture-kit/src/png-worker.ts',
-    'internal/update-check-entry': 'src/cli/update-check-entry.ts',
-  },
+  entry: buildEntries,
   deps: {
     alwaysBundle: [/^@agent-device\//],
     onlyBundle: [
-      '@limrun/api',
-      'agent-base',
       'b4a',
-      'debug',
       'events-universal',
-      'eventsource-client',
-      'eventsource-parser',
       'fast-fifo',
-      'has-flag',
-      'https-proxy-agent',
       'ignore',
       'ipaddr.js',
-      'ms',
+      'ip-address',
+      'jpeg-js',
       'pend',
       'pngjs',
-      'proxy-from-env',
+      'smart-buffer',
+      'socks',
       'streamx',
-      'supports-color',
       'tar-stream',
       'text-decoder',
-      'undici',
-      'undici-types',
-      'ws',
       'yaml',
       'yauzl',
     ],
@@ -138,16 +110,45 @@ export default defineConfig({
   },
   shims: true,
   hash: false,
-  outputOptions: {
-    codeSplitting: {
-      groups: publicSdkChunkGroups.flatMap(([name, dtsTest, jsTest]) => [
-        { test: dtsTest, name: `${name}.d` },
-        { test: jsTest, name },
-      ]),
-    },
+  outputOptions(options) {
+    // npm sorts paths before packing. Keep related chunks next to each other in gzip's window
+    // without changing Rolldown's lazy boundaries or moving files relative to import.meta.url.
+    const groups = new Map<string, { prefix: string; next: number }>();
+    options.chunkFileNames = ({ name, moduleIds }) => {
+      // SDK declarations reference their named siblings, including the corresponding JS chunks.
+      if (name.endsWith('.d')) return '[name].d.ts';
+      // The startup trace, JPEG decoder test and platform checks locate these chunks by name.
+      if (/^(process-entry|resolve-cli-options|cli|host-process|exec|screenshot-image)$/.test(name))
+        return '[name].js';
+      if (/^(sdk|agent-browser|vega)-/.test(name)) return '[name].js';
+      const owner = moduleIds[0]?.match(/[\\/]packages[\\/]([^\\/]+)[\\/]src[\\/]/)?.[1] ?? '';
+      let group = groups.get(owner);
+      if (!group) {
+        group = { prefix: groups.size.toString(36).padStart(2, '0'), next: 0 };
+        groups.set(owner, group);
+      }
+      return `c${group.prefix}${(group.next++).toString(36).padStart(2, '0')}.js`;
+    };
+    options.codeSplitting = {
+      groups: [
+        ...publicSdkChunkGroups.flatMap(([name, dtsTest, jsTest]) => [
+          { test: dtsTest, name: `${name}.d` },
+          { test: jsTest, name },
+        ]),
+        // The plugin contract and the host, format-backend and native-execution types it names
+        // share this chunk with the replay contracts. Split across two chunks, one declaration file
+        // lands in both and TypeScript sees two unrelated types with the same name, so a consumer
+        // cannot pass a plugin from one public entry into another entry's function.
+        {
+          test: /packages[\\/](?:contracts[\\/]src[\\/](?:provider-connection|replay-backend)|plugins[\\/]src[\\/](?:contract|host|replay-backend))\.d\.[cm]?ts$/,
+          name: 'sdk-replay-backend.d',
+        },
+      ],
+    };
   },
   outExtensions: () => ({ js: '.js', dts: '.d.ts' }),
   minify: true,
+  plugins: [jpegDecoderOnly(), bundledLicenseNotices(import.meta.dirname)],
   dts: {
     tsgo: {
       path: getTypeScript7ExePath(),

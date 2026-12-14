@@ -55,6 +55,7 @@ export type MaestroLaunchAppCommand = {
   appId?: string;
   stopApp?: boolean;
   clearState?: boolean;
+  permissions?: Record<string, string>;
   arguments?: MaestroLaunchArguments;
   launchArguments?: MaestroLaunchArguments;
 };
@@ -207,6 +208,20 @@ export type MaestroStopAppCommand = {
   appId?: string;
 };
 
+export type MaestroKillAppCommand = {
+  kind: 'killApp';
+  source: MaestroSourceLocation;
+  appId?: string;
+};
+
+export type MaestroSetPermissionsCommand = MaestroOptionalCommand & {
+  kind: 'setPermissions';
+  source: MaestroSourceLocation;
+  appId?: string;
+  permissions: Record<string, string>;
+  label?: string;
+};
+
 export type MaestroClearStateCommand = {
   kind: 'clearState';
   source: MaestroSourceLocation;
@@ -218,6 +233,12 @@ export type MaestroRunScriptCommand = {
   source: MaestroSourceLocation;
   file: string;
   env?: Record<string, string | number | boolean>;
+};
+
+export type MaestroEvalScriptCommand = {
+  kind: 'evalScript';
+  source: MaestroSourceLocation;
+  script: string;
 };
 
 export type MaestroRunFlowCondition = {
@@ -239,7 +260,8 @@ export type MaestroRunFlowCommand = {
 export type MaestroRepeatCommand = {
   kind: 'repeat';
   source: MaestroSourceLocation;
-  times: number | string;
+  times?: number | string;
+  while?: MaestroRunFlowCondition;
   commands: MaestroCommand[];
 };
 
@@ -271,8 +293,11 @@ export type MaestroCommand =
   | MaestroBackCommand
   | MaestroWaitForAnimationToEndCommand
   | MaestroStopAppCommand
+  | MaestroKillAppCommand
+  | MaestroSetPermissionsCommand
   | MaestroClearStateCommand
   | MaestroRunScriptCommand
+  | MaestroEvalScriptCommand
   | MaestroRunFlowCommand
   | MaestroRepeatCommand
   | MaestroRetryCommand;

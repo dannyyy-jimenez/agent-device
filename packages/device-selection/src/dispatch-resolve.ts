@@ -3,23 +3,25 @@ import type { DeviceInventoryRequest } from '@agent-device/contracts/device';
 import {
   hasExplicitDeviceIdentitySelector,
   isApplePlatform,
-  resolveAppleSimulatorSetPathForSelector,
+  resolveRequestAppleSimulatorSetPath,
+  webSessionDevice,
   type DeviceInfo,
   type DeviceTarget,
+  type WebSessionIdentity,
 } from '@agent-device/kernel/device';
 import { AppError } from '@agent-device/kernel/errors';
+import type { EnvMap } from '@agent-device/kernel/source-value';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import {
-  resolveAndroidSerialAllowlist,
-  resolveIosSimulatorDeviceSetPath,
-} from '@agent-device/kernel/device-isolation';
+import { resolveAndroidSerialAllowlist } from '@agent-device/kernel/device-isolation';
 import { withDiagnosticTimer } from '@agent-device/host-kit/diagnostics';
 import {
   listLocalDeviceInventory,
+  readAppDeviceResolver,
   readDeviceInventory,
   shouldPropagateDeviceInventoryProbeError,
 } from './device-inventory-context.ts';
 import type {
+  BootSelectionIntent,
   DeviceSelectionResult,
   InventoryDeviceSelectionParams,
 } from './device-selection-resolver.ts';
@@ -60,8 +62,22 @@ type AppleDeviceSelector = {
 };
 
 export type ResolveTargetDeviceOptions = {
+  /** The caller's host environment; allowlists and simulator sets resolve from it. */
+  env: EnvMap;
   androidAvdSelection?: 'running-only' | 'include-stopped';
   appleSimulatorAppTarget?: string;
+  /**
+   * The app an `open` names on the app surface. On a host that holds apps as devices of their own
+   * (ADR 0035), the selection is that app's device instead of the host.
+   */
+  appDeviceTarget?: string;
+  /**
+   * The web session the request runs in. A local web selection is then that session's device, so
+   * a web session holds, locks, and claims its own browser, and the host stays an inventory entry.
+   */
+  webSession?: WebSessionIdentity;
+  /** Only `boot` sets this; every other command keeps refusing a tie. */
+  boot?: BootSelectionIntent;
 };
 
 function canFallbackAfterAppleDeviceNotFound(
@@ -89,17 +105,17 @@ function shouldUseAppleSimulatorFallback(
 
 export async function resolveTargetDevice(
   flags: ResolveDeviceFlags,
-  options: ResolveTargetDeviceOptions = {},
+  options: ResolveTargetDeviceOptions,
 ): Promise<DeviceInfo> {
   return (await resolveTargetDeviceSelection(flags, options)).device;
 }
 
 export async function resolveTargetDeviceSelection(
   flags: ResolveDeviceFlags,
-  options: ResolveTargetDeviceOptions = {},
+  options: ResolveTargetDeviceOptions,
 ): Promise<DeviceSelectionResult> {
   const inventoryRequest = {
-    ...buildDeviceInventoryRequestFromFlags(flags),
+    ...buildDeviceInventoryRequestFromFlags(flags, options.env),
     androidAvdSelection: options.androidAvdSelection ?? 'running-only',
   };
   const { iosSimulatorSetPath, ...selector } = inventoryRequest;
@@ -107,6 +123,11 @@ export async function resolveTargetDeviceSelection(
   const diagnosticData = {
     platform: inventoryRequest.platform,
     target: flags.target,
+    // The selector the resolution was asked for, echoed for recovery lanes whose whole job is
+    // re-resolving one stated device: which udid was requested and which simulator set was
+    // scoped must be visible in the request log without debug-only dumps.
+    ...(inventoryRequest.udid ? { udid: inventoryRequest.udid } : {}),
+    ...(iosSimulatorSetPath ? { iosSimulatorSetPath } : {}),
     cacheHit: false,
   };
   return await withDiagnosticTimer(
@@ -115,7 +136,7 @@ export async function resolveTargetDeviceSelection(
       const cached = readResolveTargetDeviceCache(cacheKey);
       if (cached) {
         diagnosticData.cacheHit = true;
-        return cached;
+        return await selectScopedDevice(cached, options);
       }
       const inventory = await readDeviceInventory(inventoryRequest);
       const devices = [...inventory.devices];
@@ -127,22 +148,44 @@ export async function resolveTargetDeviceSelection(
           {
             simulatorSetPath: iosSimulatorSetPath,
             appleSimulatorAppTarget: options.appleSimulatorAppTarget,
+            boot: options.boot,
           },
         );
-        return cacheResolvedTargetDevice(cacheKey, selection);
+        return await selectScopedDevice(cacheResolvedTargetDevice(cacheKey, selection), options);
       }
 
-      return cacheResolvedTargetDevice(
-        cacheKey,
-        await resolveInventorySelection({
-          devices,
-          selector,
-          source: inventory.source,
-        }),
-      );
+      const selection = await resolveInventorySelection({
+        devices,
+        selector,
+        source: inventory.source,
+        boot: options.boot,
+      });
+      return await selectScopedDevice(cacheResolvedTargetDevice(cacheKey, selection), options);
     },
     diagnosticData,
   );
+}
+
+/**
+ * The app device or web session device the options name on the selected host. The request cache
+ * keeps the host, so each open in one request (a batch or a replay) derives the device it names.
+ */
+async function selectScopedDevice(
+  selection: DeviceSelectionResult,
+  options: Pick<ResolveTargetDeviceOptions, 'appDeviceTarget' | 'webSession'>,
+): Promise<DeviceSelectionResult> {
+  if (
+    options.webSession !== undefined &&
+    selection.source === 'local' &&
+    selection.device.platform === 'web'
+  ) {
+    return { ...selection, device: webSessionDevice(selection.device, options.webSession) };
+  }
+  const appTarget = options.appDeviceTarget;
+  const resolveAppDevice = appTarget ? readAppDeviceResolver() : undefined;
+  if (!appTarget || !resolveAppDevice || selection.source !== 'local') return selection;
+  const device = await resolveAppDevice(selection.device, appTarget);
+  return device ? { ...selection, device } : selection;
 }
 
 async function resolveLocalAppleDeviceSelection(
@@ -151,6 +194,7 @@ async function resolveLocalAppleDeviceSelection(
   context: {
     simulatorSetPath?: string;
     appleSimulatorAppTarget?: string;
+    boot?: BootSelectionIntent;
   },
 ): Promise<DeviceSelectionResult> {
   let selection: DeviceSelectionResult | undefined;
@@ -160,6 +204,7 @@ async function resolveLocalAppleDeviceSelection(
       selector,
       source: 'local',
       appleSimulatorAppTarget: context.appleSimulatorAppTarget,
+      boot: context.boot,
     });
   } catch (error) {
     if (!canFallbackAfterAppleDeviceNotFound(error, selector)) throw error;
@@ -177,7 +222,7 @@ async function resolveLocalAppleDeviceSelection(
 
 async function resolveAppleSimulatorFallback(
   selector: AppleDeviceSelector,
-  context: { simulatorSetPath?: string },
+  context: { simulatorSetPath?: string; boot?: BootSelectionIntent },
   selected: DeviceInfo | undefined,
 ): Promise<DeviceSelectionResult | undefined> {
   if (!shouldUseAppleSimulatorFallback(selector, selected)) return undefined;
@@ -192,6 +237,7 @@ async function resolveAppleSimulatorFallback(
       devices: localDevices,
       selector,
       source: 'local',
+      boot: context.boot,
     });
   } catch (error) {
     if (shouldPropagateDeviceInventoryProbeError(error)) throw error;
@@ -201,6 +247,7 @@ async function resolveAppleSimulatorFallback(
 
 export function buildDeviceInventoryRequestFromFlags(
   flags: ResolveDeviceFlags,
+  env: EnvMap,
 ): DeviceInventoryRequest {
   const platform = flags.platform;
   if (flags.target && !platform) {
@@ -209,12 +256,13 @@ export function buildDeviceInventoryRequestFromFlags(
       'Device target selector requires --platform. Use --platform ios|macos|android|vega|linux|apple with --target mobile|tv|desktop.',
     );
   }
-  const iosSimulatorSetPath = resolveAppleSimulatorSetPathForSelector({
-    simulatorSetPath: resolveIosSimulatorDeviceSetPath(flags.iosSimulatorDeviceSet),
+  const iosSimulatorSetPath = resolveRequestAppleSimulatorSetPath({
+    requestedSetPath: flags.iosSimulatorDeviceSet,
     platform,
     target: flags.target,
+    env,
   });
-  const androidSerialAllowlist = resolveAndroidSerialAllowlist(flags.androidDeviceAllowlist);
+  const androidSerialAllowlist = resolveAndroidSerialAllowlist(flags.androidDeviceAllowlist, env);
   return {
     platform,
     target: flags.target,
@@ -261,7 +309,14 @@ function buildResolveTargetDeviceCacheKey(
 ): string {
   // The app target only informs the first device choice. Once a request has
   // chosen a device, every later resolution must reuse that same device even
-  // when dispatch has no app target to pass back through this seam.
-  const { appleSimulatorAppTarget: _appleSimulatorAppTarget, ...cacheOptions } = options;
+  // when dispatch has no app target to pass back through this seam. The request
+  // holds every value selection derives from env, so env itself stays out.
+  const {
+    env: _env,
+    appleSimulatorAppTarget: _appleSimulatorAppTarget,
+    appDeviceTarget: _appDeviceTarget,
+    webSession: _webSession,
+    ...cacheOptions
+  } = options;
   return JSON.stringify({ request, options: cacheOptions });
 }

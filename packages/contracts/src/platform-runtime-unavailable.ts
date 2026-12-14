@@ -4,6 +4,7 @@ import {
   type ApplicationLifecycleOperationFacts,
 } from './application-lifecycle-runtime.ts';
 import type { PlatformRuntimeOperations } from './platform-runtime-operations.ts';
+import { withHoverRefusalHint } from './touch-runtime.ts';
 import type {
   DeviceBinding,
   RuntimeFacts,
@@ -11,32 +12,19 @@ import type {
   RuntimeOwnerRef,
   RuntimeProviderMode,
 } from './platform-runtime.ts';
-import { screenshotRuntimeOperationFacts } from './screenshot-runtime.ts';
-import { snapshotRuntimeOperationFacts } from './snapshot-runtime.ts';
-import { selectorObservationRuntimeOperationFacts } from './selector-observation-runtime.ts';
-import { viewportRuntimeOperationFacts } from './viewport-runtime.ts';
-import { focusRuntimeOperationFacts } from './focus-runtime.ts';
-import { gestureRuntimeOperationFacts } from './gesture-runtime.ts';
-import { scrollRuntimeOperationFacts } from './scroll-runtime.ts';
-import { typeTextRuntimeOperationFacts } from './type-text-runtime.ts';
-import { elementTextRuntimeOperationFacts } from './element-text-runtime.ts';
-import { backRuntimeOperationFacts } from './back-runtime.ts';
-import { homeRuntimeOperationFacts } from './home-runtime.ts';
-import { orientationRuntimeOperationFacts } from './orientation-runtime.ts';
-import { tvRemoteRuntimeOperationFacts } from './tv-remote-runtime.ts';
-import { keyboardRuntimeOperationFacts } from './keyboard-runtime.ts';
-import { clipboardRuntimeOperationFacts } from './clipboard-runtime.ts';
-import { appSwitcherRuntimeOperationFacts } from './app-switcher-runtime.ts';
-import { appEventRuntimeOperationFacts } from './app-event-runtime.ts';
-import { settingsRuntimeOperationFacts } from './settings-runtime.ts';
-import { alertRuntimeOperationFacts } from './alert-runtime.ts';
-import { audioProbeRuntimeOperationFacts } from './audio-probe-runtime.ts';
-import { perfRuntimeOperationFacts } from './perf-runtime.ts';
-import { touchRuntimeOperationFacts } from './touch-runtime.ts';
 
 /**
  * A runtime-contract helper for provider ownership gaps. It never assigns lifecycle semantics:
  * the selected package/provider must classify every lifecycle operation for its exact cell.
+ *
+ * A family is one cell where all of its operations share one reason, and one cell per operation
+ * only where the reasons genuinely differ per operation.
+ *
+ * Every operation is stated here by name, never through its family's facts builder: each owner
+ * builds on this value, so a family this module evaluated would be one every owner evaluates,
+ * whether or not it implements that family. `RuntimeFacts` refuses a value that omits an operation.
+ * The one exception is `withHoverRefusalHint` from `touch-runtime.ts`: a refused hover leg carries
+ * its redirection to longpress on every owner, so the hub evaluates that module.
  */
 export type UnavailablePlatformRuntimeFacts = Readonly<{
   appLog: RuntimeOperationUnavailability;
@@ -55,17 +43,16 @@ export type UnavailablePlatformRuntimeFacts = Readonly<{
   touch: RuntimeOperationUnavailability;
   elementText: RuntimeOperationUnavailability;
   back: RuntimeOperationUnavailability;
-  home: RuntimeOperationUnavailability;
   orientation: RuntimeOperationUnavailability;
+  fold: RuntimeOperationUnavailability;
+  telephony: RuntimeOperationUnavailability;
   tvRemote: RuntimeOperationUnavailability;
-  keyboardStatus: RuntimeOperationUnavailability;
-  keyboardDismiss: RuntimeOperationUnavailability;
-  keyboardEnter: RuntimeOperationUnavailability;
-  readClipboard: RuntimeOperationUnavailability;
-  writeClipboard: RuntimeOperationUnavailability;
-  appSwitcher: RuntimeOperationUnavailability;
+  keyboard: RuntimeOperationUnavailability;
+  clipboard: RuntimeOperationUnavailability;
+  systemButton: RuntimeOperationUnavailability;
   triggerAppEvent: RuntimeOperationUnavailability;
-  setSetting: RuntimeOperationUnavailability;
+  /** Refuses every setting, read and write alike. */
+  settings: RuntimeOperationUnavailability;
   readAlert: RuntimeOperationUnavailability;
   awaitAlert: RuntimeOperationUnavailability;
   acceptAlert: RuntimeOperationUnavailability;
@@ -113,17 +100,15 @@ const UNAVAILABLE_CELLS = {
   touch: true,
   elementText: true,
   back: true,
-  home: true,
   orientation: true,
+  fold: true,
+  telephony: true,
   tvRemote: true,
-  keyboardStatus: true,
-  keyboardDismiss: true,
-  keyboardEnter: true,
-  readClipboard: true,
-  writeClipboard: true,
-  appSwitcher: true,
+  keyboard: true,
+  clipboard: true,
+  systemButton: true,
   triggerAppEvent: true,
-  setSetting: true,
+  settings: true,
   readAlert: true,
   awaitAlert: true,
   acceptAlert: true,
@@ -206,75 +191,90 @@ export function createUnavailablePlatformRuntimeFacts(
       materializeAppSource: frozen.appDeployment,
       deployMaterializedApp: frozen.appDeployment,
       sendPushNotification: frozen.appDeployment,
+      uninstallApp: frozen.appDeployment,
       appState: frozen.appState,
+      accessibilityAudit: frozen.snapshot,
       networkDump: frozen.network,
       screenRecordingStart: frozen.screenRecording,
       screenRecordingReattach: frozen.screenRecording,
       screenRecordingCleanup: frozen.screenRecording,
-      ...screenshotRuntimeOperationFacts({ capture: frozen.screenshot }),
-      ...snapshotRuntimeOperationFacts({
-        capture: frozen.snapshot,
-        customActions: frozen.snapshot,
-        withoutActiveApp: frozen.snapshot,
-      }),
+      captureScreenshot: frozen.screenshot,
+      captureSnapshot: frozen.snapshot,
+      captureSnapshotWithCustomActions: frozen.snapshot,
+      captureSnapshotWithoutActiveApp: frozen.snapshot,
       // The preferred text reading starts unavailable for every family, on the same sentinel as
       // capture: an owner that has a native reading declares it explicitly, and one that does not
-      // sends every text wait to the canonical tree.
-      ...selectorObservationRuntimeOperationFacts({
-        findText: frozen.snapshot,
-        findSelector: frozen.snapshot,
-      }),
-      ...viewportRuntimeOperationFacts({ setViewport: frozen.viewport }),
-      ...focusRuntimeOperationFacts({ focus: frozen.focus }),
-      ...gestureRuntimeOperationFacts({
-        plan: frozen.gesture,
-        directionalFling: frozen.gesture,
-        multiTouch: frozen.gesture,
-        targetAuthoredDrag: frozen.gesture,
-        viewport: frozen.gesture,
-      }),
-      ...scrollRuntimeOperationFacts({ scroll: frozen.scroll }),
-      ...typeTextRuntimeOperationFacts({ type: frozen.typeText }),
-      ...touchRuntimeOperationFacts({
-        unsupported: frozen.touch,
-        tap: frozen.touch,
-        longPress: frozen.touch,
-        fill: frozen.touch,
-      }),
-      ...elementTextRuntimeOperationFacts({ readTextAtPoint: frozen.elementText }),
-      ...backRuntimeOperationFacts({ back: frozen.back }),
-      ...homeRuntimeOperationFacts({ home: frozen.home }),
-      ...orientationRuntimeOperationFacts({ orientation: frozen.orientation }),
-      ...tvRemoteRuntimeOperationFacts({ tvRemote: frozen.tvRemote }),
-      ...keyboardRuntimeOperationFacts({
-        status: frozen.keyboardStatus,
-        dismiss: frozen.keyboardDismiss,
-        enter: frozen.keyboardEnter,
-      }),
-      ...clipboardRuntimeOperationFacts({
-        read: frozen.readClipboard,
-        write: frozen.writeClipboard,
-      }),
-      ...appSwitcherRuntimeOperationFacts({ appSwitcher: frozen.appSwitcher }),
-      ...appEventRuntimeOperationFacts({ triggerAppEvent: frozen.triggerAppEvent }),
-      ...settingsRuntimeOperationFacts({ setSetting: frozen.setSetting }),
-      ...alertRuntimeOperationFacts({
-        read: frozen.readAlert,
-        wait: frozen.awaitAlert,
-        accept: frozen.acceptAlert,
-        dismiss: frozen.dismissAlert,
-      }),
-      ...audioProbeRuntimeOperationFacts({
-        capture: frozen.audioProbeCapture,
-        query: frozen.audioProbeQuery,
-      }),
-      ...perfRuntimeOperationFacts({
-        frames: frozen.perf,
-        memorySample: frozen.perf,
-        memorySnapshot: frozen.perf,
-        nativeCapture: frozen.perf,
-        profileReport: frozen.perf,
-      }),
+      // sends every text wait to the canonical tree. The live selector read starts unavailable for
+      // the same reason: an owner without it refuses on its bulk-tree verdict unchanged.
+      findText: frozen.snapshot,
+      querySelector: frozen.snapshot,
+      setViewport: frozen.viewport,
+      focusPoint: frozen.focus,
+      performGesturePlan: frozen.gesture,
+      performDirectionalFlingPlan: frozen.gesture,
+      performMultiTouchGesturePlan: frozen.gesture,
+      performTargetAuthoredDrag: frozen.gesture,
+      gestureViewport: frozen.gesture,
+      readDisplayDensity: frozen.gesture,
+      scrollDirection: frozen.scroll,
+      typeText: frozen.typeText,
+      tapPoint: frozen.touch,
+      tapRef: frozen.touch,
+      longPressPoint: frozen.touch,
+      hoverPoint: withHoverRefusalHint(frozen.touch),
+      hoverRef: withHoverRefusalHint(frozen.touch),
+      fillPoint: frozen.touch,
+      fillRef: frozen.touch,
+      tapElementSelector: frozen.touch,
+      readTextAtPoint: frozen.elementText,
+      back: frozen.back,
+      setOrientation: frozen.orientation,
+      unlockOrientation: frozen.orientation,
+      setFoldPose: frozen.fold,
+      sendTelephonyEvent: frozen.telephony,
+      tvRemote: frozen.tvRemote,
+      keyboardStatus: frozen.keyboard,
+      keyboardDismiss: frozen.keyboard,
+      keyboardEnter: frozen.keyboard,
+      keyboardPress: frozen.keyboard,
+      readClipboard: frozen.clipboard,
+      writeClipboard: frozen.clipboard,
+      home: frozen.systemButton,
+      appSwitcher: frozen.systemButton,
+      actionButton: frozen.systemButton,
+      shake: frozen.systemButton,
+      lockScreen: frozen.systemButton,
+      unlockScreen: frozen.systemButton,
+      lockScreenStatus: frozen.systemButton,
+      volumeUp: frozen.systemButton,
+      volumeDown: frozen.systemButton,
+      power: frozen.systemButton,
+      mute: frozen.systemButton,
+      sleep: frozen.systemButton,
+      wake: frozen.systemButton,
+      mediaPlayPause: frozen.systemButton,
+      mediaNext: frozen.systemButton,
+      mediaPrevious: frozen.systemButton,
+      mediaRewind: frozen.systemButton,
+      mediaFastForward: frozen.systemButton,
+      triggerAppEvent: frozen.triggerAppEvent,
+      setSetting: frozen.settings,
+      readSetting: frozen.settings,
+      readAlert: frozen.readAlert,
+      awaitAlert: frozen.awaitAlert,
+      acceptAlert: frozen.acceptAlert,
+      dismissAlert: frozen.dismissAlert,
+      audioProbeStart: frozen.audioProbeCapture,
+      audioProbeReattach: frozen.audioProbeCapture,
+      audioProbeCleanup: frozen.audioProbeCapture,
+      audioProbeQuery: frozen.audioProbeQuery,
+      perfFrames: frozen.perf,
+      perfMemorySample: frozen.perf,
+      perfMemorySnapshot: frozen.perf,
+      perfNativeCaptureStart: frozen.perf,
+      perfNativeCaptureReattach: frozen.perf,
+      perfNativeCaptureCleanup: frozen.perf,
+      perfProfileReport: frozen.perf,
       ensureReady: frozen.readiness,
       bootTarget: frozen.readiness,
       bootTargetHeadless: frozen.readiness,
@@ -284,11 +284,9 @@ export function createUnavailablePlatformRuntimeFacts(
   });
 }
 
-/** A managed local owner executes through its local family, so it reports the local mode. */
 function providerModeForOwner(owner: RuntimeOwnerRef): RuntimeProviderMode {
   switch (owner.kind) {
     case 'local-family':
-    case 'managed-local':
       return 'local';
     case 'provider-runtime':
       return 'provider-runtime';

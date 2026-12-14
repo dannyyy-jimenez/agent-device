@@ -1,302 +1,145 @@
 import { AppError } from '@agent-device/kernel/errors';
-import type { CaptureHint, IosSnapshotAcquisition } from '@agent-device/contracts/ios-snapshot';
-import { ensureSnapshotBridgeBinary } from './cache.ts';
-import { createSnapshotSourceDeadline, remainingSnapshotSourceMs } from './deadline.ts';
-import { AcceptedDepthHints, type DepthHintDecision } from './depth-hints.ts';
-import { asSnapshotSourceError, snapshotSourceError } from './errors.ts';
+import {
+  createSnapshotBridgeSource,
+  SNAPSHOT_BRIDGE_PRODUCER,
+  type SnapshotBridgeSource,
+} from './bridge-source.ts';
 import { SnapshotBridgeManager } from './lifecycle.ts';
 import { resolveSnapshotSourceLimits } from './limits.ts';
-import { readSnapshotBridgeRecovery, type SnapshotBridgeEnvelope } from './protocol.ts';
-import { decodeSnapshotBridgeTree } from './tree.ts';
-import { createSnapshotSourceHost } from './host.ts';
-import type {
-  SnapshotSourceHost,
-  SnapshotSourceBridgeBinary,
-  SnapshotSourceLimits,
-  SnapshotSourceOutcome,
-  SnapshotSourceRequest,
-} from './types.ts';
-
-const SNAPSHOT_SOURCE_PRODUCER = 'simulator-ax-bridge' as const;
+import {
+  createSnapshotSourceDeadline,
+  remainingSnapshotSourceMs,
+  waitForSnapshotSourceDelay,
+  type SnapshotSourceDeadline,
+} from './deadline.ts';
+import { createSnapshotBridgePreparation } from './preparation.ts';
+import { asSnapshotSourceError, snapshotSourceError } from './errors.ts';
+import { SnapshotSourceError } from '@agent-device/capture-kit/snapshot-source-channel';
+import type { SnapshotBridgeForegroundOwner } from './protocol.ts';
+import type { SnapshotSourceHost, SnapshotSourceLimits, SnapshotSourceTarget } from './types.ts';
 
 export type SimulatorSnapshotSourceOptions = Readonly<{
-  host?: SnapshotSourceHost;
+  host: SnapshotSourceHost;
   limits?: Partial<SnapshotSourceLimits>;
   sourceRoot?: string;
   cacheRoot?: string;
 }>;
 
-export type SimulatorSnapshotSource = Readonly<{
-  acquire(request: SnapshotSourceRequest): Promise<SnapshotSourceOutcome>;
-  close(): Promise<void>;
+/** One foreground-owner read on a local Simulator. */
+export type SimulatorForegroundOwnerRequest = Readonly<{
+  simulator: SnapshotSourceTarget['simulator'];
+  runtime: string;
+  signal?: AbortSignal;
 }>;
 
+export type SimulatorBridgeSnapshotSource = SnapshotBridgeSource<SnapshotSourceTarget> &
+  Readonly<{
+    /** Names the primary foreground owner; throws its typed `SnapshotSourceError` on failure. */
+    readForegroundOwner(
+      request: SimulatorForegroundOwnerRequest,
+    ): Promise<SnapshotBridgeForegroundOwner>;
+  }>;
+
+/** A foreground-owner read's whole budget, including a cold bridge build and start. */
+const FOREGROUND_OWNER_READ_BUDGET_MS = 20_000;
+const PREPARATION_POLL_MS = 250;
+
+/** The bridge read on a local Simulator, through a guest bridge process the host starts and owns. */
 export function createSimulatorSnapshotSource(
-  options: SimulatorSnapshotSourceOptions = {},
-): SimulatorSnapshotSource {
-  const host = options.host ?? createSnapshotSourceHost();
+  options: SimulatorSnapshotSourceOptions,
+): SimulatorBridgeSnapshotSource {
+  const host = options.host;
   const manager = new SnapshotBridgeManager(host);
-  const depthHints = new AcceptedDepthHints();
-  const preparedBinaries = new Map<string, SnapshotSourceBridgeBinary>();
+  // Preparation is daemon-scoped work: it reads the toolchain identity, fingerprints the bridge
+  // source and may compile it. It runs detached so no capture's deadline pays for it (#2491).
+  const preparation = createSnapshotBridgePreparation({
+    host,
+    limits: resolveSnapshotSourceLimits(options.limits),
+    producer: SNAPSHOT_BRIDGE_PRODUCER,
+    sourceRoot: options.sourceRoot,
+    cacheRoot: options.cacheRoot,
+  });
+  const limits = resolveSnapshotSourceLimits(options.limits);
   let closed = false;
-
-  const prepare = async (
-    input: Readonly<{
-      runtime: string;
-      limits: SnapshotSourceLimits;
-      deadline: import('./deadline.ts').SnapshotSourceDeadline;
-    }>,
-  ) => {
-    if (closed) throw snapshotSourceError('unsupported', 'source-closed');
-    const prepared = preparedBinaries.get(input.runtime);
-    if (prepared) return prepared;
-    const completed = await host.withDiagnosticTimer(
-      'ios.snapshot-source.prepare',
-      async () =>
-        await ensureSnapshotBridgeBinary({
-          host,
-          runtime: input.runtime,
-          limits: input.limits,
-          deadline: input.deadline,
-          sourceRoot: options.sourceRoot,
-          cacheRoot: options.cacheRoot,
-        }),
-      { producer: SNAPSHOT_SOURCE_PRODUCER },
-    );
-    preparedBinaries.set(input.runtime, completed);
-    return completed;
-  };
-
-  const acquire = async (request: SnapshotSourceRequest): Promise<SnapshotSourceOutcome> => {
-    try {
-      if (closed) throw snapshotSourceError('unsupported', 'source-closed');
-      validateRequest(request);
-      const limits = resolveSnapshotSourceLimits({ ...options.limits, ...request.limits });
-      const deadline = createSnapshotSourceDeadline(limits.maxDurationMs, request.signal);
-      const maxDepth = resolveRequestedDepth(request.hint, limits.maxTraversalDepth);
-      const requestedLevels = maxDepth + 1;
-      const explicitDepth = request.hint.rawTraversalDepth !== null;
-      return await host.withDiagnosticTimer(
-        'ios.snapshot-source.acquire',
-        async () => {
-          const bridge = await prepare({
-            runtime: request.target.runtime,
-            limits,
-            deadline,
-          });
-          const decision = depthHints.consume(request.target, requestedLevels, explicitDepth);
-          const envelope = await manager.request({
-            target: request.target,
-            bridge,
-            limits,
-            maxDepth,
-            nativeLevelsHint: decision.nativeLevels,
-            deadline,
-          });
-          remainingSnapshotSourceMs(deadline, 'snapshot-decode-deadline');
-          const acquisition = createAcquisition(
-            request.hint,
-            request.target,
-            envelope,
-            limits,
-            maxDepth,
-          );
-          recordRecovery(
-            host,
-            depthHints,
-            request.target,
-            requestedLevels,
-            explicitDepth,
-            decision,
-            envelope,
-          );
-          return { stage: 'acquired', acquisition };
-        },
-        { producer: SNAPSHOT_SOURCE_PRODUCER },
-      );
-    } catch (error) {
-      const failure = asSnapshotSourceError(error);
-      return {
-        stage: 'failed',
-        failure: {
-          kind: failure.failureKind,
-          code: failure.failureCode,
-          ...(failure.details ? { details: failure.details } : {}),
-        },
-      } satisfies SnapshotSourceOutcome;
-    }
-  };
-
-  return {
-    acquire,
-    close: async () => {
-      if (closed) return;
-      closed = true;
-      await manager.close();
+  const source = createSnapshotBridgeSource<SnapshotSourceTarget>({
+    diagnostics: host,
+    ...(options.limits ? { limits: options.limits } : {}),
+    transport: {
+      name: 'guest-process',
+      validateTarget,
+      prepare: async (target, deadline) => {
+        const readinessDeadline = createSnapshotSourceDeadline(
+          Math.min(2000, remainingSnapshotSourceMs(deadline, 'bridge-readiness-deadline')),
+          deadline.signal,
+        );
+        const bridge = await preparation.readyBinary(
+          target.runtime,
+          deadline,
+          'bridge-preparation-deadline',
+          readinessDeadline,
+        );
+        return async (read) =>
+          await manager.request({ ...read, target, bridge, readinessDeadline });
+      },
+      close: async () => {
+        closed = true;
+        // A bridge build that outlives this source answers to nobody: no request is waiting on it
+        // and its cache write would land after the source is gone (#2491).
+        await Promise.all([preparation.close(), manager.close()]);
+      },
     },
-  };
+  });
+  return Object.freeze({
+    ...source,
+    readForegroundOwner: async (request: SimulatorForegroundOwnerRequest) => {
+      try {
+        // No other reader can stand in for this one, so it waits for a cold bridge to be built and
+        // started instead of giving up after the capture path's short readiness window.
+        const deadline = createSnapshotSourceDeadline(
+          FOREGROUND_OWNER_READ_BUDGET_MS,
+          request.signal,
+        );
+        const bridge = await readyBridgeWithin(request.runtime, deadline);
+        return await manager.readForegroundOwner({
+          simulator: request.simulator,
+          bridge,
+          limits,
+          deadline,
+          readinessDeadline: deadline,
+        });
+      } catch (error) {
+        throw asSnapshotSourceError(error);
+      }
+    },
+  });
+
+  /** The bridge binary, waiting out a build that runs longer than one preparation wait. */
+  async function readyBridgeWithin(runtime: string, deadline: SnapshotSourceDeadline) {
+    for (;;) {
+      if (closed) throw snapshotSourceError('unsupported', 'source-closed');
+      try {
+        return await preparation.readyBinary(runtime, deadline, 'bridge-preparation-deadline');
+      } catch (error) {
+        if (!(error instanceof SnapshotSourceError) || error.failureKind !== 'preparing')
+          throw error;
+        await waitForSnapshotSourceDelay(
+          deadline,
+          PREPARATION_POLL_MS,
+          'bridge-preparation-deadline',
+        );
+      }
+    }
+  }
 }
 
-// fallow-ignore-next-line complexity
-function validateRequest(request: SnapshotSourceRequest): void {
+function validateTarget(target: SnapshotSourceTarget): void {
   if (
-    !request.target.udid.trim() ||
-    !request.target.runtime.trim() ||
-    !request.target.generation.trim() ||
-    !Number.isSafeInteger(request.target.pid) ||
-    request.target.pid <= 0
+    !target.simulator.udid.trim() ||
+    !target.runtime.trim() ||
+    !target.generation.trim() ||
+    !Number.isSafeInteger(target.pid) ||
+    target.pid <= 0
   ) {
     throw new AppError('INVALID_ARGS', 'Simulator snapshot source target identity is incomplete');
   }
-  const hint = request.hint;
-  if (
-    (hint.projection !== 'raw' && hint.projection !== 'regular') ||
-    !['full', 'surface-observation'].includes(hint.acquisitionIntent) ||
-    typeof hint.interactiveOnly !== 'boolean' ||
-    typeof hint.customActions !== 'boolean' ||
-    !validDepth(hint.rawTraversalDepth) ||
-    !validDepth(hint.regularPresentedDepth)
-  ) {
-    throw new AppError('INVALID_ARGS', 'Simulator snapshot source capture hint is invalid');
-  }
-}
-
-/**
- * Learns the accepted native depth from the guest's request accounting and reports the whole
- * acquisition's native work, so a benchmark can pair native calls, rejections, and continuations
- * with capture latency without re-deriving them from the tree. Runs only after the delivered tree
- * validated: a response whose counters look sound but whose tree fails acquisition teaches nothing.
- */
-function recordRecovery(
-  host: SnapshotSourceHost,
-  depthHints: AcceptedDepthHints,
-  target: SnapshotSourceRequest['target'],
-  requestedLevels: number,
-  explicitDepth: boolean,
-  decision: DepthHintDecision,
-  envelope: SnapshotBridgeEnvelope,
-): void {
-  const recovery = readSnapshotBridgeRecovery(envelope);
-  const truncated = envelope.truncated === true;
-  const learning = depthHints.learn(target, requestedLevels, explicitDepth, recovery);
-  host.emitDiagnostic({
-    level: 'debug',
-    phase: 'ios_snapshot_source_recovery',
-    data: {
-      producer: SNAPSHOT_SOURCE_PRODUCER,
-      ...(target.targetId ? { targetId: target.targetId } : {}),
-      generation: target.generation,
-      requestedLevels,
-      hint: decision.reason,
-      ...(decision.nativeLevels !== undefined ? { hintedLevels: decision.nativeLevels } : {}),
-      ...recovery,
-      truncated,
-      learning,
-    },
-  });
-}
-
-function resolveRequestedDepth(hint: CaptureHint, maximum: number): number {
-  const requested = hint.rawTraversalDepth ?? maximum;
-  if (requested > maximum) {
-    throw new AppError('INVALID_ARGS', 'Simulator snapshot source depth exceeds its bound', {
-      requested,
-      maximum,
-    });
-  }
-  return requested;
-}
-
-function validDepth(value: number | null): boolean {
-  return value === null || (Number.isSafeInteger(value) && value >= 0);
-}
-
-function createAcquisition(
-  hint: CaptureHint,
-  target: SnapshotSourceRequest['target'],
-  envelope: SnapshotBridgeEnvelope,
-  limits: SnapshotSourceLimits,
-  maxDepth: number,
-): IosSnapshotAcquisition {
-  if (envelope.automationEnabled !== true) {
-    throw snapshotSourceError('unsupported', 'automation-mode-unavailable');
-  }
-  const tree = envelope.tree;
-  const truncated = envelope.truncated;
-  if (typeof truncated !== 'boolean') {
-    throw snapshotSourceError('malformed-tree', 'truncated-invalid');
-  }
-  const decoded = decodeSnapshotBridgeTree(tree, { truncated }, limits);
-  const generation = envelope.generation;
-  if (typeof generation !== 'string' || !generation) {
-    throw snapshotSourceError('malformed-tree', 'generation-invalid');
-  }
-  const nodes = Object.freeze(
-    decoded.nodes.map((node) => Object.freeze({ ...node, pid: target.pid })),
-  );
-  const residue = createAcquisitionResidue(
-    hint,
-    truncated,
-    decoded,
-    limits,
-    maxDepth,
-    nodes.length,
-  );
-  const lineage = Object.freeze({
-    ...(target.targetId ? { targetId: target.targetId } : {}),
-    generation,
-  });
-  const common = {
-    producer: SNAPSHOT_SOURCE_PRODUCER,
-    nodes,
-    truncated,
-    viewport: decoded.viewport,
-    lineage,
-    residue,
-  };
-  if (hint.acquisitionIntent === 'full') {
-    return { ...common, intent: 'full', hint: { ...hint, acquisitionIntent: 'full' } };
-  }
-  return {
-    ...common,
-    intent: 'surface-observation',
-    hint: { ...hint, acquisitionIntent: 'surface-observation' },
-  };
-}
-
-function createAcquisitionResidue(
-  hint: CaptureHint,
-  truncated: boolean,
-  decoded: ReturnType<typeof decodeSnapshotBridgeTree>,
-  limits: SnapshotSourceLimits,
-  maxDepth: number,
-  nodeCount: number,
-) {
-  return Object.freeze([
-    { kind: 'unavailable-fact', fact: 'hittability' } as const,
-    ...(hint.interactiveOnly
-      ? ([{ kind: 'unavailable-fact', fact: 'interactive-query' }] as const)
-      : []),
-    ...(truncated
-      ? [truncationResidue(decoded.maxTraversalDepth, nodeCount, limits, maxDepth)]
-      : []),
-    ...(decoded.viewport.kind === 'missing'
-      ? ([{ kind: 'missing-viewport', reason: decoded.viewport.reason }] as const)
-      : []),
-  ]);
-}
-
-function truncationResidue(
-  maxTraversalDepth: number,
-  nodeCount: number,
-  limits: SnapshotSourceLimits,
-  maxDepth: number,
-): { kind: 'truncated'; dimension: 'nodes' | 'depth' | 'payload'; limit?: number } {
-  if (nodeCount >= limits.maxNodes) {
-    return { kind: 'truncated', dimension: 'nodes', limit: limits.maxNodes };
-  }
-  if (maxTraversalDepth >= maxDepth) {
-    return { kind: 'truncated', dimension: 'depth', limit: maxDepth };
-  }
-  return { kind: 'truncated', dimension: 'payload', limit: limits.maxResponseBytes };
 }

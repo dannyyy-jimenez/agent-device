@@ -1,11 +1,18 @@
 import type { CapturedSample } from '../help-conformance-sample-outputs.mjs';
 import {
+  withCapturedStderrAsync,
+  pluginHome,
+  selectPlugin,
+  restoreEnv,
+} from '@agent-device/test-kit';
+import { primePluginConnections } from '@agent-device/plugins/connection';
+import {
   AMBIGUOUS_MATCH_SAMPLE,
   APP_NOT_INSTALLED_SAMPLE,
   BROWSERSTACK_CONNECT_SAMPLE,
   DEVICE_IN_USE_SAMPLE,
   DEVICE_CLAIM_IN_USE_SAMPLE,
-  FOREGROUND_SNAPSHOT_FAILURE_SAMPLE,
+  OPEN_SNAPSHOT_FAILURE_SAMPLE,
   MERGED_CARD_ACTIONS_SAMPLE,
   NOT_SETTLED_SAMPLE,
   OFFSCREEN_TARGET_SNAPSHOT_SAMPLE,
@@ -15,29 +22,25 @@ import {
   SETTLE_TAIL_SAMPLE,
   STALE_REF_SAMPLE,
 } from '../help-conformance-sample-outputs.mjs';
-import { interactionCliOutputFormatters } from '../../src/commands/interaction/output.ts';
-import { snapshotCliOutput } from '../../src/commands/capture/output.ts';
-import { openCliOutput } from '../../src/commands/management/output.ts';
-import { NEVER_SETTLED_HINT } from '../../src/commands/interaction/runtime/settle.ts';
-import { buildAmbiguousMatchError } from '../../src/daemon/selector-match-errors.ts';
-import { refMutationAdmissionResponse } from '../../src/daemon/interaction/index.ts';
-import { buildDeviceInUseBySessionError } from '../../src/daemon/session-recovery-hints.ts';
-import { buildDeviceClaimConflictError } from '../../src/daemon/device-claim-conflict.ts';
-import { activateCompleteRefFrame, readRefMutationFrame } from '../../src/daemon/ref-frame.ts';
-import { resolveRefStalenessWarning } from '../../src/daemon/session-snapshot.ts';
-import type { SessionState } from '../../src/daemon/session-state.ts';
+import { formatCliOutput } from '@agent-device/command-output';
+import type { CommandName } from '@agent-device/command-surface';
 import { buildAppNotInstalledError } from '@agent-device/platform-apple/app-resolution';
 import {
   presentConnectReadiness,
   renderConnectSuccess,
 } from '../../src/cli/commands/connection-presentation.ts';
 import type { ConnectVerification } from '../../src/cli/connection/connect-provider-adapters.ts';
-import type { RemoteConnectionState } from '../../src/remote/remote-connection-state.ts';
+import type { RemoteConnectionState } from '@agent-device/remote/remote-connection-state';
 import { AppError, normalizeError } from '@agent-device/kernel/errors';
 import type { SnapshotQualityVerdict } from '@agent-device/kernel/snapshot';
 import { renderSnapshotQualityWarnings } from '@agent-device/capture-kit/quality-warnings';
-import { printHumanError } from '../../src/commands/output/error.ts';
-import { formatSnapshotText } from '../../src/commands/output/snapshot.ts';
+import { printHumanError } from '../../src/cli/failure-output.ts';
+import { captureHelpConformanceErrorRoutes } from '../../test/integration/provider-scenarios/help-conformance-error-routes.ts';
+import {
+  createContractClock,
+  createContractDevice,
+} from '../../test/integration/interaction-contract/runtime-harness.ts';
+import { makeSnapshotState } from '@agent-device/selectors/snapshot-geometry-fixtures';
 
 // The production renderer behind each captured sample in
 // scripts/help-conformance-sample-outputs.mjs, as data rather than as one test
@@ -58,26 +61,26 @@ export type SampleProducer = {
   render: () => string | Promise<string>;
 };
 
-const formatPress = (result: Record<string, unknown>) =>
-  interactionCliOutputFormatters.press({ input: {}, result }).text;
+/** The text the production dispatcher renders for a command's result. */
+async function formatCommandText(
+  name: CommandName,
+  result: unknown,
+  input: Record<string, unknown> = {},
+): Promise<string> {
+  const output = await formatCliOutput({ name, input, result, env: {}, stderrIsTTY: false });
+  return output?.text ?? '';
+}
 
-const formatFill = (result: Record<string, unknown>) =>
-  interactionCliOutputFormatters.fill({ input: {}, result }).text;
+const formatPress = (result: Record<string, unknown>) => formatCommandText('press', result);
 
-/** The `Error (CODE): …` + `Hint: …` text printHumanError writes to stderr. */
+const formatFill = (result: Record<string, unknown>) => formatCommandText('fill', result);
+
+/** The failure text the CLI writes to stderr: the summary line, any body, and the repeat. */
 async function renderHumanError(error: AppError): Promise<string> {
-  const lines: string[] = [];
-  const originalWrite = process.stderr.write;
-  process.stderr.write = ((chunk: string | Uint8Array) => {
-    lines.push(String(chunk));
-    return true;
-  }) as typeof process.stderr.write;
-  try {
+  const stderr = await withCapturedStderrAsync(async () => {
     await printHumanError(normalizeError(error));
-  } finally {
-    process.stderr.write = originalWrite;
-  }
-  return lines.join('').trimEnd();
+  });
+  return stderr.trimEnd();
 }
 
 type ErrorResponse = {
@@ -111,6 +114,13 @@ function assertErrorResponse(
   what: string,
 ): asserts response is ErrorResponse {
   if (!response || response.ok) throw new Error(`${what} must be an error response`);
+}
+
+let daemonErrorSampleResponses: ReturnType<typeof captureHelpConformanceErrorRoutes> | undefined;
+
+function getDaemonErrorSampleResponses() {
+  daemonErrorSampleResponses ??= captureHelpConformanceErrorRoutes();
+  return daemonErrorSampleResponses;
 }
 
 export const SAMPLE_PRODUCERS: SampleProducer[] = [
@@ -186,15 +196,37 @@ export const SAMPLE_PRODUCERS: SampleProducer[] = [
   },
   {
     name: 'NOT_SETTLED_SAMPLE',
-    producer: 'the press renderer and the production NEVER_SETTLED_HINT',
+    producer: 'the press renderer with a never-settled runtime response',
     sample: NOT_SETTLED_SAMPLE,
-    render: () =>
-      formatPress({
+    render: async () => {
+      let captures = 0;
+      const snapshot = () =>
+        makeSnapshotState([
+          {
+            index: 0,
+            depth: 0,
+            type: 'StaticText',
+            label: `Tick ${captures++}`,
+            rect: { x: 10, y: 20, width: 100, height: 40 },
+          },
+        ]);
+      const before = snapshot();
+      const device = createContractDevice(before, {
+        clock: createContractClock(),
+        captureSnapshot: async () => ({ snapshot: snapshot() }),
+      });
+      const settle = await device.interactions.settleObservation({
+        session: 'default',
+        baseline: { nodes: before.nodes },
+        timeoutMs: 10_000,
+      });
+      return formatPress({
         ref: 'e12',
         x: 166,
         y: 240,
-        settle: { settled: false, waitedMs: 10_000, hint: NEVER_SETTLED_HINT },
-      }),
+        settle: { ...settle, waitedMs: 10_000 },
+      });
+    },
   },
   {
     name: 'PRIVATE_AX_RECOVERY_SAMPLE',
@@ -221,20 +253,25 @@ export const SAMPLE_PRODUCERS: SampleProducer[] = [
         },
       ];
       const verdict = { state: 'recovered', backend: 'private-ax' } as SnapshotQualityVerdict;
-      return formatSnapshotText({
-        nodes,
-        backend: 'private-ax',
-        snapshotQuality: verdict,
-        warnings: renderSnapshotQualityWarnings(verdict, nodes),
-        interactiveOnly: true,
-      }).trimEnd();
+      return (
+        await formatCommandText(
+          'snapshot',
+          {
+            nodes,
+            backend: 'private-ax',
+            snapshotQuality: verdict,
+            warnings: renderSnapshotQualityWarnings(verdict, nodes),
+          },
+          { interactiveOnly: true },
+        )
+      ).trimEnd();
     },
   },
   {
     name: 'OFFSCREEN_TARGET_SNAPSHOT_SAMPLE',
     producer: 'the visible-first snapshot renderer with off-screen rows summarized',
     sample: OFFSCREEN_TARGET_SNAPSHOT_SAMPLE,
-    render: () => {
+    render: async () => {
       // A settings-style scrollable list in an 800pt viewport: five rows fit,
       // four more (Privacy & Security, Notifications, Wallpaper, Developer) are
       // laid out below it, so visible-first presentation summarizes them and
@@ -282,32 +319,31 @@ export const SAMPLE_PRODUCERS: SampleProducer[] = [
         row(10, 'e11', 'Wallpaper', 1160),
         row(11, 'e12', 'Developer', 1290),
       ];
-      return formatSnapshotText(
-        { nodes, backend: 'xctest', truncated: false },
-        { interactiveOnly: true },
+      return (
+        await formatCommandText(
+          'snapshot',
+          { nodes, backend: 'xctest', truncated: false },
+          { interactiveOnly: true },
+        )
       ).trimEnd();
     },
   },
   {
-    name: 'FOREGROUND_SNAPSHOT_FAILURE_SAMPLE',
+    name: 'OPEN_SNAPSHOT_FAILURE_SAMPLE',
     producer: 'the open success renderer with a failed composed snapshot',
-    sample: FOREGROUND_SNAPSHOT_FAILURE_SAMPLE,
+    sample: OPEN_SNAPSHOT_FAILURE_SAMPLE,
     render: async () => {
       const warning =
         'The session is open, but the initial interactive snapshot failed (COMMAND_FAILED: capture failed). Run: agent-device snapshot -i';
-      return (
-        (
-          await openCliOutput({
-            session: 'default',
-            warnings: [warning],
-            initialSnapshotError: {
-              code: 'COMMAND_FAILED',
-              message: 'capture failed',
-            },
-            identifiers: { session: 'default' },
-          })
-        ).text ?? ''
-      );
+      return await formatCommandText('open', {
+        session: 'default',
+        warnings: [warning],
+        initialSnapshotError: {
+          code: 'COMMAND_FAILED',
+          message: 'capture failed',
+        },
+        identifiers: { session: 'default' },
+      });
     },
   },
   {
@@ -356,101 +392,57 @@ export const SAMPLE_PRODUCERS: SampleProducer[] = [
           actions: ['Reply', 'Repost', 'Open post options menu'],
         },
       ];
-      const output = await snapshotCliOutput({
-        result: { nodes, backend: 'xctest', truncated: false },
-        interactiveOnly: true,
-      });
-      return (output.text ?? '').trimEnd();
+      return (
+        await formatCommandText(
+          'snapshot',
+          { nodes, backend: 'xctest', truncated: false },
+          { interactiveOnly: true },
+        )
+      ).trimEnd();
     },
   },
   {
     name: 'DEVICE_IN_USE_SAMPLE',
-    producer: 'the real session-open by-session conflict producer',
+    producer: 'the session-open by-session conflict producer',
     sample: DEVICE_IN_USE_SAMPLE,
-    render: () => {
-      // An explicitly named session is stored under its own name, so address === name here.
-      const owningSession = { address: 'checkout', session: { name: 'checkout' } as SessionState };
-      const device = { id: 'SIM-001', name: 'iPhone 17 Pro' } as Parameters<
-        typeof buildDeviceInUseBySessionError
-      >[1];
-      const response = buildDeviceInUseBySessionError(owningSession, device);
+    render: async () => {
+      const responses = await getDaemonErrorSampleResponses();
+      const response = responses.deviceInUse;
       assertErrorResponse(response, 'the by-session conflict');
-      return renderErrorResponse(response);
+      return await renderErrorResponse(response);
     },
   },
   {
     name: 'DEVICE_CLAIM_IN_USE_SAMPLE',
-    producer: 'the enforced cross-daemon device-claim conflict producer',
+    producer: 'the enforced device-claim conflict producer',
     sample: DEVICE_CLAIM_IN_USE_SAMPLE,
-    render: () => {
-      const response = buildDeviceClaimConflictError(
-        {
-          platform: 'android',
-          id: 'emulator-5554',
-          name: 'Pixel',
-          kind: 'emulator',
-        },
-        {
-          fileName: 'claim.json',
-          deviceKey: 'local:android:none:emulator-5554',
-          classification: 'live',
-          claim: {
-            schemaVersion: 2,
-            deviceKey: 'local:android:none:emulator-5554',
-            device: {
-              family: 'android',
-              id: 'emulator-5554',
-              name: 'Pixel',
-              kind: 'emulator',
-            },
-            session: 'checkout',
-            workspace: '/worktrees/checkout',
-            stateDir: '/state/checkout',
-            ownerPid: 4242,
-            ownerStartTime: 'start',
-            ownerToken: 'token',
-            createdAtMs: 1,
-            updatedAtMs: 1,
-          },
-        },
-      );
+    render: async () => {
+      const responses = await getDaemonErrorSampleResponses();
+      const response = responses.deviceClaimInUse;
       assertErrorResponse(response, 'the enforced device-claim conflict');
-      return renderErrorResponse(response);
+      return await renderErrorResponse(response);
     },
   },
   {
     name: 'STALE_REF_SAMPLE',
-    producer: 'the real ADR 0014 admission rejection and staleness hint',
+    producer: 'the ADR 0014 stale-ref admission producer',
     sample: STALE_REF_SAMPLE,
-    render: () => {
-      const session = { snapshotGeneration: 7 } as SessionState;
-      // Pin the epoch in the frame itself, as a real published namespace does, so the
-      // sample exercises the frame epoch rather than the pre-frame fallback.
-      activateCompleteRefFrame(session);
-      const response = refMutationAdmissionResponse({
-        session,
-        ref: '@e12',
-        mintedGeneration: 5,
-        staleRefsWarning: resolveRefStalenessWarning({ session, ref: '@e12', mintedGeneration: 5 }),
-        frame: readRefMutationFrame({ session, ref: '@e12', mintedGeneration: 5 }),
-      });
+    render: async () => {
+      const responses = await getDaemonErrorSampleResponses();
+      const response = responses.staleRef;
       assertErrorResponse(response, 'a superseded pin');
-      return renderErrorResponse(response);
+      return await renderErrorResponse(response);
     },
   },
   {
     name: 'AMBIGUOUS_MATCH_SAMPLE',
-    producer: 'the real find producer and the default hint',
+    producer: 'the find ambiguous-match error producer',
     sample: AMBIGUOUS_MATCH_SAMPLE,
-    render: () => {
-      const matches = [
-        { ref: 'e2', type: 'Button', label: 'Follow' },
-        { ref: 'e5', type: 'Button', label: 'Follow' },
-        { ref: 'e9', type: 'Button', label: 'Follow' },
-      ] as Parameters<typeof buildAmbiguousMatchError>[0];
-      const response = buildAmbiguousMatchError(matches, 'text', 'Follow');
+    render: async () => {
+      const responses = await getDaemonErrorSampleResponses();
+      const response = responses.ambiguousMatch;
       assertErrorResponse(response, 'an ambiguous find');
-      return renderErrorResponse(response);
+      return await renderErrorResponse(response);
     },
   },
   {
@@ -463,40 +455,55 @@ export const SAMPLE_PRODUCERS: SampleProducer[] = [
     name: 'BROWSERSTACK_CONNECT_SAMPLE',
     producer: 'the connect success renderer with verified BrowserStack readiness',
     sample: BROWSERSTACK_CONNECT_SAMPLE,
-    render: () => {
-      const state = {
-        version: 1,
-        session: 'adc-browserstack',
-        tenant: 'direct-browserstack',
-        runId: 'run-browserstack',
-        leaseProvider: 'browserstack',
-        platform: 'android',
-        remoteConfigPath: '/tmp/browserstack.json',
-        remoteConfigHash: 'fixture',
-        connectedAt: '2026-08-03T00:00:00.000Z',
-        updatedAt: '2026-08-03T00:00:00.000Z',
-      } satisfies RemoteConnectionState;
-      const facts = {
-        provider: 'browserstack',
-        service: 'BrowserStack',
-        verificationMessage: 'Credentials, device, and uploaded app verified.',
-        device: {
-          status: 'verified',
-          name: 'Google Pixel 8',
+    render: async () => {
+      const { home } = pluginHome();
+      selectPlugin(
+        home,
+        '@agent-device/browserstack',
+        `import browserstack from ${JSON.stringify(import.meta.resolve('@agent-device/browserstack'))}; export default browserstack;`,
+        { selectionOptions: {}, claims: { apiVersion: 3, provider: 'browserstack' } },
+      );
+      const previousHome = process.env.AGENT_DEVICE_HOME;
+      process.env.AGENT_DEVICE_HOME = home;
+      try {
+        await primePluginConnections(process.env);
+        const state = {
+          version: 1,
+          session: 'adc-browserstack',
+          tenant: 'direct-browserstack',
+          runId: 'run-browserstack',
+          leaseProvider: 'browserstack',
           platform: 'android',
-          osVersion: '14.0',
-        },
-        app: {
-          status: 'verified',
-          name: 'sample.apk',
-          reference: 'bs://app-id',
-          version: '1.2.3',
-        },
-      } satisfies ConnectVerification;
-      return renderConnectSuccess({
-        state,
-        readiness: presentConnectReadiness(state, facts),
-      });
+          remoteConfigPath: '/tmp/browserstack.json',
+          remoteConfigHash: 'fixture',
+          connectedAt: '2026-08-03T00:00:00.000Z',
+          updatedAt: '2026-08-03T00:00:00.000Z',
+        } satisfies RemoteConnectionState;
+        const facts = {
+          provider: 'browserstack',
+          service: 'BrowserStack',
+          verificationMessage: 'Credentials, device, and uploaded app verified.',
+          device: {
+            status: 'verified',
+            name: 'Google Pixel 8',
+            platform: 'android',
+            osVersion: '14.0',
+          },
+          app: {
+            status: 'verified',
+            name: 'sample.apk',
+            reference: 'bs://app-id',
+            version: '1.2.3',
+          },
+        } satisfies ConnectVerification;
+        return renderConnectSuccess({
+          state,
+          readiness: presentConnectReadiness(state, facts, process.env),
+          env: process.env,
+        });
+      } finally {
+        restoreEnv('AGENT_DEVICE_HOME', previousHome);
+      }
     },
   },
 ];

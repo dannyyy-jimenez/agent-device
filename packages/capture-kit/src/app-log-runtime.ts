@@ -1,3 +1,4 @@
+import { DURABLE_RESOURCE_REASONS } from '@agent-device/kernel/errors';
 import type {
   AppLogCompletion,
   AppLogLiveHandle,
@@ -19,8 +20,13 @@ const APP_LOG_RESOURCE_KIND = 'app-log' as const;
 export function createAppLogStartResult(
   handle: AppLogLiveHandle,
   envelope: DurableResourceEnvelope<typeof APP_LOG_RESOURCE_KIND>,
+  options: Readonly<{ relaunched?: boolean }> = {},
 ): AppLogStartResult {
-  return Object.freeze({ pendingHandle: new PendingTransferGuard(handle), envelope });
+  return Object.freeze({
+    pendingHandle: new PendingTransferGuard(handle),
+    envelope,
+    ...(options.relaunched ? { relaunched: true as const } : {}),
+  });
 }
 
 type AppLogRecoveryContext = Readonly<{
@@ -49,7 +55,7 @@ export function createAppLogRecoveryOperations<Descriptor extends object>(implem
       }
       return {
         status: 'cleanup-pending',
-        reason: 'manual-recovery-required',
+        reason: DURABLE_RESOURCE_REASONS.manualRecoveryRequired.reason,
         message: decoded.message,
       };
     },

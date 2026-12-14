@@ -4,18 +4,27 @@ import {
   isPlatform,
   isTvOsDevice,
   matchesPlatformSelector,
+  platformSelectorsConflict,
   PLATFORMS,
   resolveApplePlatformName,
-  resolveAppleSimulatorSetPathForSelector,
+  resolveRequestAppleSimulatorSetPath,
   resolveDevice,
+  runnerSynthesizesTap,
 } from '@agent-device/kernel/device';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import {
+  isOptionalPlatform,
+  OPTIONAL_PLATFORMS,
+  REQUIRED_PLATFORMS,
+} from '@agent-device/contracts/platform-module';
+import {
   ANDROID_TV_DEVICE,
   IOS_SIMULATOR,
+  IPADOS_SIMULATOR,
   MACOS_DEVICE,
   TVOS_SIMULATOR,
-} from '../../__tests__/test-utils/device-fixtures.ts';
+  VISIONOS_SIMULATOR,
+} from '@agent-device/test-kit';
 import { AppError } from '@agent-device/kernel/errors';
 
 test('isTvOsDevice selects only the Apple tvOS leaf, not any TV target', () => {
@@ -28,12 +37,42 @@ test('isTvOsDevice selects only the Apple tvOS leaf, not any TV target', () => {
   assert.equal(isTvOsDevice(ANDROID_TV_DEVICE), false);
 });
 
+test('runnerSynthesizesTap selects only the leaves whose runner has a synthesis path', () => {
+  // iOS and iPadOS: the runner's `#if os(iOS)` branch synthesizes.
+  assert.equal(runnerSynthesizesTap(IOS_SIMULATOR), true);
+  assert.equal(runnerSynthesizesTap(IPADOS_SIMULATOR), true);
+  // tvOS has no touchscreen; visionOS's runner has no synthesis path (falls to the
+  // Swift `#else` branch) — neither may carry `synthesized: true`.
+  assert.equal(runnerSynthesizesTap(TVOS_SIMULATOR), false);
+  assert.equal(runnerSynthesizesTap(VISIONOS_SIMULATOR), false);
+  assert.equal(runnerSynthesizesTap(MACOS_DEVICE), false);
+});
+
 test('matchesPlatformSelector resolves apple selector across Apple platforms', () => {
   assert.equal(matchesPlatformSelector({ platform: 'apple', appleOs: 'ios' }, 'apple'), true);
   assert.equal(matchesPlatformSelector({ platform: 'apple', appleOs: 'macos' }, 'apple'), true);
   assert.equal(matchesPlatformSelector({ platform: 'android' }, 'apple'), false);
   assert.equal(matchesPlatformSelector({ platform: 'vega' }, 'vega'), true);
   assert.equal(matchesPlatformSelector({ platform: 'vega' }, 'android'), false);
+});
+
+// #2962: a connection bound to `ios` was compared with the internal `apple` by string inequality,
+// so every iOS remote install was refused. Selectors name a platform on two axes, and deciding
+// "different platform" has to account for both.
+test('platformSelectorsConflict reads selectors on both the family and leaf axes', () => {
+  assert.equal(platformSelectorsConflict('ios', 'apple'), false);
+  assert.equal(platformSelectorsConflict('apple', 'ios'), false);
+  assert.equal(platformSelectorsConflict('macos', 'apple'), false);
+  assert.equal(platformSelectorsConflict('ios', 'ios'), false);
+  assert.equal(platformSelectorsConflict('apple', 'apple'), false);
+  assert.equal(platformSelectorsConflict('ios', 'macos'), true);
+  assert.equal(platformSelectorsConflict('apple', 'android'), true);
+  assert.equal(platformSelectorsConflict('android', 'apple'), true);
+  assert.equal(platformSelectorsConflict('android', 'ios'), true);
+  assert.equal(platformSelectorsConflict('harmonyos', 'harmonyos'), false);
+  // A missing selector binds nothing, so it cannot conflict with anything.
+  assert.equal(platformSelectorsConflict(undefined, 'ios'), false);
+  assert.equal(platformSelectorsConflict('ios', undefined), false);
 });
 
 test('isPlatform accepts exactly the canonical PLATFORMS tuple', () => {
@@ -47,6 +86,17 @@ test('isPlatform accepts exactly the canonical PLATFORMS tuple', () => {
   assert.equal(isPlatform('vega'), true);
   assert.equal(isPlatform('windows'), false);
   assert.equal(isPlatform(undefined), false);
+});
+
+test('the required/optional partition owner covers every canonical PLATFORMS family once', () => {
+  // The partition lives in @agent-device/contracts/platform-module (the registry that
+  // enforces completeness); this pins it to the kernel's canonical PLATFORMS tuple so the
+  // two can never drift apart.
+  const partition = [...REQUIRED_PLATFORMS, ...OPTIONAL_PLATFORMS];
+  assert.deepEqual(partition, [...PLATFORMS]);
+  for (const platform of PLATFORMS) {
+    assert.notEqual(REQUIRED_PLATFORMS.includes(platform as never), isOptionalPlatform(platform));
+  }
 });
 
 test('resolveDevice accepts serial selection for Android, HarmonyOS, and Vega', async () => {
@@ -152,29 +202,94 @@ test('resolveApplePlatformName falls back to target inference for legacy records
   assert.equal(resolveApplePlatformName('macos', undefined), 'macOS');
 });
 
-test('resolveAppleSimulatorSetPathForSelector ignores simulator scoping for desktop selectors', () => {
+const NO_OPERATOR_SET: NodeJS.ProcessEnv = {};
+const OPERATOR_SET_ENV: NodeJS.ProcessEnv = {
+  AGENT_DEVICE_IOS_SIMULATOR_DEVICE_SET: ' /tmp/operator-set ',
+};
+
+test('resolveRequestAppleSimulatorSetPath ignores simulator scoping for desktop selectors', () => {
+  for (const env of [NO_OPERATOR_SET, OPERATOR_SET_ENV]) {
+    assert.equal(
+      resolveRequestAppleSimulatorSetPath({
+        requestedSetPath: '/tmp/other-set',
+        platform: 'macos',
+        env,
+      }),
+      undefined,
+    );
+    assert.equal(
+      resolveRequestAppleSimulatorSetPath({
+        requestedSetPath: '/tmp/other-set',
+        platform: 'apple',
+        target: 'desktop',
+        env,
+      }),
+      undefined,
+    );
+  }
+});
+
+test('resolveRequestAppleSimulatorSetPath without an operator set reaches the requested set or the default set', () => {
   assert.equal(
-    resolveAppleSimulatorSetPathForSelector({
-      simulatorSetPath: '/tmp/scoped',
-      platform: 'macos',
-    }),
-    undefined,
-  );
-  assert.equal(
-    resolveAppleSimulatorSetPathForSelector({
-      simulatorSetPath: '/tmp/scoped',
-      platform: 'apple',
-      target: 'desktop',
-    }),
-    undefined,
-  );
-  assert.equal(
-    resolveAppleSimulatorSetPathForSelector({
-      simulatorSetPath: '/tmp/scoped',
+    resolveRequestAppleSimulatorSetPath({
+      requestedSetPath: ' /tmp/scoped ',
       platform: 'ios',
       target: 'mobile',
+      env: NO_OPERATOR_SET,
     }),
     '/tmp/scoped',
+  );
+  assert.equal(
+    resolveRequestAppleSimulatorSetPath({ platform: 'ios', env: NO_OPERATOR_SET }),
+    undefined,
+  );
+});
+
+test('resolveRequestAppleSimulatorSetPath applies the operator set to a simulator request that names none', () => {
+  assert.equal(
+    resolveRequestAppleSimulatorSetPath({ platform: 'ios', env: OPERATOR_SET_ENV }),
+    '/tmp/operator-set',
+  );
+  assert.equal(
+    resolveRequestAppleSimulatorSetPath({ requestedSetPath: '  ', env: OPERATOR_SET_ENV }),
+    '/tmp/operator-set',
+  );
+  assert.equal(
+    resolveRequestAppleSimulatorSetPath({
+      requestedSetPath: '/tmp/operator-set',
+      platform: 'apple',
+      target: 'tv',
+      env: OPERATOR_SET_ENV,
+    }),
+    '/tmp/operator-set',
+  );
+});
+
+test('resolveRequestAppleSimulatorSetPath refuses a simulator request naming another set than the operator set', () => {
+  for (const requestedSetPath of ['/tmp/other-set', '/tmp/operator-set/']) {
+    assert.throws(
+      () =>
+        resolveRequestAppleSimulatorSetPath({
+          requestedSetPath,
+          platform: 'ios',
+          env: OPERATOR_SET_ENV,
+        }),
+      (error: unknown) =>
+        error instanceof AppError &&
+        error.code === 'INVALID_ARGS' &&
+        error.details?.reason === 'ios_simulator_device_set_outside_daemon_set',
+    );
+  }
+});
+
+test('resolveRequestAppleSimulatorSetPath leaves the operator set out of platforms without simulator sets', () => {
+  assert.equal(
+    resolveRequestAppleSimulatorSetPath({
+      requestedSetPath: '/tmp/other-set',
+      platform: 'android',
+      env: OPERATOR_SET_ENV,
+    }),
+    '/tmp/other-set',
   );
 });
 

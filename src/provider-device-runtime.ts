@@ -21,10 +21,7 @@ import type {
   AppleRunnerScreenRecordingTransportResolver,
 } from './platform-runtime.ts';
 import type { AppleRunnerScreenRecordingTransport } from './platform-runtime-screen-recording-apple-runner-transport.ts';
-import type {
-  AppleRunnerCommandExecutor,
-  AppleRunnerProvider,
-} from '@agent-device/platform-apple/runner';
+import type { AppleRunnerCommandExecutor, AppleRunnerProvider } from '@agent-device/apple-runner';
 
 type AppleRunnerRuntimeExtension = ProviderDeviceRuntime & {
   getAppleRunnerProvider(
@@ -42,7 +39,6 @@ export type ProviderDeviceRuntimeRequestProviders = {
   /** Eager provider ownership metadata for the platform-runtime composition boundary. */
   providerRuntimes: readonly ProviderDeviceRuntime[];
   providerRuntimeIds: readonly string[];
-  providerRuntimeRequiredIds: readonly string[];
   recoverableProviderIds: readonly string[];
   leaseLifecycleProvider?: LeaseLifecycleProvider;
   recoverExpiredLease?: ProviderExpiredLeaseRecovery;
@@ -93,17 +89,12 @@ function getActiveProviderDeviceRuntimes(): ProviderDeviceRuntime[] {
 
 export function createProviderDeviceRuntimeRequestProviders(
   runtimes: ProviderDeviceRuntime[],
-  options: { providerRuntimeRequiredIds?: readonly string[] } = {},
 ): ProviderDeviceRuntimeRequestProviders {
   assertUniqueProviderRuntimeIds(runtimes);
   const providerRuntimeIds = runtimes.map((runtime) => runtime.provider);
   return {
     providerRuntimes: Object.freeze([...runtimes]),
     providerRuntimeIds,
-    providerRuntimeRequiredIds: uniqueProviderIds([
-      ...providerRuntimeIds,
-      ...(options.providerRuntimeRequiredIds ?? []),
-    ]),
     leaseLifecycleProvider: composeLeaseProvider(runtimes),
     recoverableProviderIds: runtimes
       .filter((runtime) => runtime.recoverExpiredLease !== undefined)
@@ -186,21 +177,23 @@ function composeExpiredLeaseRecovery(
   };
 }
 
-function uniqueProviderIds(providerIds: readonly string[]): string[] {
-  return [...new Set(providerIds)];
-}
-
 function composeLeaseProvider(
   runtimes: ProviderDeviceRuntime[],
 ): LeaseLifecycleProvider | undefined {
   if (runtimes.length === 0) return undefined;
   return {
+    recoverRental: async (lease, identity, recordInstance) =>
+      (await runtimes
+        .find((runtime) => runtimeMatchesProvider(runtime, lease.leaseProvider))
+        ?.leaseLifecycle.recoverRental?.(lease, identity, recordInstance)) ?? false,
     allocate: async (lease, context) =>
       await firstProviderResult(runtimes, 'allocate', lease, context),
     heartbeat: async (lease, context) =>
       await firstProviderResult(runtimes, 'heartbeat', lease, context),
     release: async (lease, context) =>
-      await firstProviderResult(runtimes, 'release', lease, context),
+      await runtimes
+        .find((runtime) => runtimeMatchesProvider(runtime, lease.leaseProvider))
+        ?.leaseLifecycle.release?.(lease, context),
   };
 }
 
@@ -281,7 +274,7 @@ async function firstCloudArtifactsResult(
 
 async function firstProviderResult(
   runtimes: ProviderDeviceRuntime[],
-  method: keyof LeaseLifecycleProvider,
+  method: 'allocate' | 'heartbeat',
   lease: DeviceLease,
   context?: LeaseLifecycleContext,
 ): Promise<Record<string, unknown> | undefined> {

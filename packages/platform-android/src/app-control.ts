@@ -1,9 +1,14 @@
 import { AppError } from '@agent-device/kernel/errors';
 import type { AndroidAdbExecutor } from './adb-executor.ts';
-import { isAmStartError, parseAndroidLaunchComponent } from './app-lifecycle.ts';
+import { runAdbShell } from './adb-executor.ts';
+import { androidAdbResultError } from './adb-failure.ts';
+import {
+  androidActivityComponent,
+  isAmStartError,
+  parseAndroidLaunchComponent,
+} from './app-lifecycle.ts';
 
 const ANDROID_LAUNCHER_CATEGORY = 'android.intent.category.LAUNCHER';
-const ANDROID_DEFAULT_CATEGORY = 'android.intent.category.DEFAULT';
 
 export type AndroidOpenAppWithAdbOptions = {
   activity?: string;
@@ -14,7 +19,7 @@ export async function forceStopAndroidAppWithAdb(
   adb: AndroidAdbExecutor,
   packageName: string,
 ): Promise<void> {
-  await adb(['shell', 'am', 'force-stop', packageName]);
+  await runAdbShell(adb, ['am', 'force-stop', packageName]);
 }
 
 async function resolveAndroidLaunchComponentWithAdb(
@@ -23,9 +28,9 @@ async function resolveAndroidLaunchComponentWithAdb(
   categories: string[] = [ANDROID_LAUNCHER_CATEGORY],
 ): Promise<string | null> {
   for (const category of categories) {
-    const result = await adb(
+    const result = await runAdbShell(
+      adb,
       [
-        'shell',
         'cmd',
         'package',
         'resolve-activity',
@@ -51,39 +56,27 @@ export async function openAndroidAppWithAdb(
   options: AndroidOpenAppWithAdbOptions = {},
 ): Promise<void> {
   const category = options.category ?? ANDROID_LAUNCHER_CATEGORY;
-  if (options.activity) {
-    await adb([
-      'shell',
+  if (options.activity !== undefined) {
+    const result = await runAdbShell(adb, [
       'am',
       'start',
       '-W',
       '-a',
       'android.intent.action.MAIN',
-      '-c',
-      ANDROID_DEFAULT_CATEGORY,
       '-c',
       category,
       '-n',
-      normalizeAndroidComponent(packageName, options.activity),
+      androidActivityComponent(packageName, options.activity),
     ]);
+    if (isAmStartError(result.stdout, result.stderr)) {
+      throw androidAdbResultError(`Failed to launch ${packageName}`, result);
+    }
     return;
   }
 
-  const primary = await adb(
-    [
-      'shell',
-      'am',
-      'start',
-      '-W',
-      '-a',
-      'android.intent.action.MAIN',
-      '-c',
-      ANDROID_DEFAULT_CATEGORY,
-      '-c',
-      category,
-      '-p',
-      packageName,
-    ],
+  const primary = await runAdbShell(
+    adb,
+    ['am', 'start', '-W', '-a', 'android.intent.action.MAIN', '-c', category, '-p', packageName],
     { allowFailure: true },
   );
   if (primary.exitCode === 0 && !isAmStartError(primary.stdout, primary.stderr)) {
@@ -104,23 +97,18 @@ export async function openAndroidAppWithAdb(
       },
     );
   }
-  await adb([
-    'shell',
+  const fallback = await runAdbShell(adb, [
     'am',
     'start',
     '-W',
     '-a',
     'android.intent.action.MAIN',
     '-c',
-    ANDROID_DEFAULT_CATEGORY,
-    '-c',
     category,
     '-n',
     component,
   ]);
-}
-
-function normalizeAndroidComponent(packageName: string, activity: string): string {
-  if (activity.includes('/')) return activity;
-  return `${packageName}/${activity.startsWith('.') ? activity : `.${activity}`}`;
+  if (isAmStartError(fallback.stdout, fallback.stderr)) {
+    throw androidAdbResultError(`Failed to launch ${packageName}`, fallback);
+  }
 }

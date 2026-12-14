@@ -9,7 +9,7 @@
 import fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
 import { listCliCommandNames } from '@agent-device/command-registry/catalog';
-import { getFlagDefinitions } from '../../src/cli-schema/command-schema.ts';
+import { getFlagDefinitions } from '@agent-device/command-registry/flag-registry';
 import { getFuzzTarget } from './registry.ts';
 import { decodeValidationCase } from './validation-case.ts';
 import { describeGeneratorContract } from './validation-generator-contract.ts';
@@ -56,7 +56,7 @@ describe('planted CLI violations are refused where the generator says they are',
   it.each([
     ['excess-positional', 'command-validation', /accepts at most \d+ positional argument/],
     ['unsupported-flag', 'command-validation', /is not supported for command/],
-    ['unknown-command', 'command-validation', /^Unknown command:/],
+    ['unknown-command', 'command-validation', /^Unknown command\./],
     ['bad-enum-value', 'token-scan', /^Invalid /],
     ['int-out-of-range', 'token-scan', /^Invalid /],
     ['missing-flag-value', 'token-scan', /requires a value\./],

@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import dns from 'node:dns/promises';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
+// oxlint-disable-next-line no-restricted-imports -- vi.spyOn(os,'tmpdir') aims production's install source
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { runCmdSync, withCommandExecutorOverride } from '@agent-device/host-kit/command';
 import {
   ARCHIVE_EXTENSIONS,
-  isTrustedInstallSourceUrl,
   materializeInstallablePath,
   validateDownloadSourceUrl,
 } from '@agent-device/provision-kit/install-source';
@@ -23,8 +23,8 @@ import {
   withAppleToolProvider,
 } from '@agent-device/platform-apple/tool-provider';
 import { prepareIosInstallArtifact } from '@agent-device/platform-apple/install-artifact';
-import { ANDROID_INSTALL_SOURCE_CONTRACT_EVIDENCE } from './install-source.coverage.ts';
-import { mkdtempForTest } from './test-utils/tmp-dir.ts';
+import '../platform-runtime-android-adb-host.ts';
+import { mkdtempForTest } from '@agent-device/test-kit';
 import * as networkTransport from '@agent-device/provision-kit/install-source-network-transport';
 
 test('validateDownloadSourceUrl rejects localhost and private literal addresses by default', async () => {
@@ -76,92 +76,47 @@ test('validateDownloadSourceUrl fails closed when DNS returns no public address'
   }
 });
 
-test('isTrustedInstallSourceUrl recognizes supported artifact services', () => {
-  assert.equal(
-    isTrustedInstallSourceUrl('https://api.github.com/repos/acme/app/actions/artifacts/1/zip'),
-    true,
-  );
-  assert.equal(
-    isTrustedInstallSourceUrl('https://github.com/acme/app/actions/runs/123/artifacts/456'),
-    true,
-  );
-  assert.equal(
-    isTrustedInstallSourceUrl('https://github.com/acme/app/suites/789/artifacts/456'),
-    true,
-  );
-  assert.equal(
-    isTrustedInstallSourceUrl('https://expo.dev/accounts/acme/projects/app/builds/123'),
-    true,
-  );
-  assert.equal(
-    isTrustedInstallSourceUrl('https://download.expo.dev/artifacts/eas/build-123/app.apk'),
-    true,
-  );
-  assert.equal(isTrustedInstallSourceUrl('https://example.com/app.zip'), false);
-  assert.equal(
-    isTrustedInstallSourceUrl('https://github.com/acme/app/archive/refs/heads/main.zip'),
-    false,
-  );
-  assert.equal(isTrustedInstallSourceUrl('https://expo.dev/pricing'), false);
-});
+test(
+  'materializeInstallablePath extracts zip archives without ditto',
+  { concurrent: false },
+  async () => {
+    const unzipPath = findExecutableInPath('unzip');
+    assert.ok(unzipPath, 'unzip must be available for portable zip extraction');
 
-test('materializeInstallablePath rejects archive extraction when disabled', async () => {
-  const tempRoot = await mkdtempForTest('agent-device-install-source-archive-');
-  const archivePath = path.join(tempRoot, 'bundle.zip');
-  await fs.writeFile(archivePath, 'placeholder');
-  try {
-    await assert.rejects(
-      async () =>
-        await materializeInstallablePath({
-          source: { kind: 'path', path: archivePath },
-          isInstallablePath: () => false,
-          installableLabel: 'Android installable (.apk or .aab)',
-          allowArchiveExtraction: false,
-        }),
-      /archive extraction is not allowed/i,
-    );
-  } finally {
-    await fs.rm(tempRoot, { recursive: true, force: true });
-  }
-});
-
-test.sequential('materializeInstallablePath extracts zip archives without ditto', async () => {
-  const unzipPath = findExecutableInPath('unzip');
-  assert.ok(unzipPath, 'unzip must be available for portable zip extraction');
-
-  const tempRoot = await mkdtempForTest('agent-device-install-source-unzip-');
-  const archivePath = path.join(tempRoot, 'bundle.zip');
-  const binDir = path.join(tempRoot, 'bin');
-  const payloadDir = path.join(tempRoot, 'payload');
-  const apkPath = path.join(payloadDir, 'Sample.apk');
-  const previousPath = process.env.PATH;
-
-  try {
-    await fs.mkdir(binDir);
-    await fs.symlink(unzipPath, path.join(binDir, 'unzip'));
-    await fs.mkdir(payloadDir);
-    await fs.writeFile(apkPath, 'placeholder apk', 'utf8');
-    runCmdSync('zip', ['-qr', archivePath, 'payload'], { cwd: tempRoot });
-
-    process.env.PATH = binDir;
-    const result = await materializeInstallablePath({
-      source: { kind: 'path', path: archivePath },
-      isInstallablePath: (candidatePath, stat) => stat.isFile() && candidatePath.endsWith('.apk'),
-      installableLabel: 'Android installable (.apk or .aab)',
-      allowArchiveExtraction: true,
-    });
+    const tempRoot = await mkdtempForTest('agent-device-install-source-unzip-');
+    const archivePath = path.join(tempRoot, 'bundle.zip');
+    const binDir = path.join(tempRoot, 'bin');
+    const payloadDir = path.join(tempRoot, 'payload');
+    const apkPath = path.join(payloadDir, 'Sample.apk');
+    const previousPath = process.env.PATH;
 
     try {
-      assert.equal(path.basename(result.installablePath), 'Sample.apk');
-      assert.equal(await fs.readFile(result.installablePath, 'utf8'), 'placeholder apk');
+      await fs.mkdir(binDir);
+      await fs.symlink(unzipPath, path.join(binDir, 'unzip'));
+      await fs.mkdir(payloadDir);
+      await fs.writeFile(apkPath, 'placeholder apk', 'utf8');
+      runCmdSync('zip', ['-qr', archivePath, 'payload'], { cwd: tempRoot });
+
+      process.env.PATH = binDir;
+      const result = await materializeInstallablePath({
+        source: { kind: 'path', path: archivePath },
+        isInstallablePath: (candidatePath, stat) => stat.isFile() && candidatePath.endsWith('.apk'),
+        installableLabel: 'Android installable (.apk or .aab)',
+        environment: process.env,
+      });
+
+      try {
+        assert.equal(path.basename(result.installablePath), 'Sample.apk');
+        assert.equal(await fs.readFile(result.installablePath, 'utf8'), 'placeholder apk');
+      } finally {
+        await result.cleanup();
+      }
     } finally {
-      await result.cleanup();
+      process.env.PATH = previousPath;
+      await fs.rm(tempRoot, { recursive: true, force: true });
     }
-  } finally {
-    process.env.PATH = previousPath;
-    await fs.rm(tempRoot, { recursive: true, force: true });
-  }
-});
+  },
+);
 
 test('materializeInstallablePath extracts tar.gz archives', async () => {
   const tempRoot = await mkdtempForTest('agent-device-install-source-tar-');
@@ -178,7 +133,7 @@ test('materializeInstallablePath extracts tar.gz archives', async () => {
       source: { kind: 'path', path: archivePath },
       isInstallablePath: (candidatePath, stat) => stat.isFile() && candidatePath.endsWith('.apk'),
       installableLabel: 'Android installable (.apk or .aab)',
-      allowArchiveExtraction: true,
+      environment: process.env,
     });
 
     try {
@@ -192,18 +147,42 @@ test('materializeInstallablePath extracts tar.gz archives', async () => {
   }
 });
 
-test('prepareIosInstallArtifact rejects untrusted URL sources', async () => {
-  await assert.rejects(
-    async () =>
-      await prepareIosInstallArtifact({
-        kind: 'url',
-        url: 'https://example.com/app.ipa',
-      }),
-    /only supported for trusted artifact services/i,
+test('prepareIosInstallArtifact extracts a URL archive from any public host', async () => {
+  await withArchiveFixture(
+    {
+      extractions: [
+        {
+          command: 'unzip',
+          populate: async (outputPath) => {
+            await fs.mkdir(path.join(outputPath, 'Demo.app'));
+          },
+        },
+      ],
+    },
+    async () => {
+      await withIosBundleInfo('com.example.signedurl', 'Signed URL', async () => {
+        await withMockedInstallSourceFetch(Buffer.from('artifact fixture'), async () => {
+          const result = await prepareIosInstallArtifact(
+            {
+              kind: 'url',
+              url: 'https://artifacts.example.com/signed/build.zip?sig=abc',
+            },
+            { environment: process.env },
+          );
+
+          try {
+            assert.equal(path.basename(result.installablePath), 'Demo.app');
+            assert.equal(result.bundleId, 'com.example.signedurl');
+          } finally {
+            await result.cleanup();
+          }
+        });
+      });
+    },
   );
 });
 
-test(ANDROID_INSTALL_SOURCE_CONTRACT_EVIDENCE.testName, async () => {
+test('prepareAndroidInstallArtifact resolves package identity for direct APK URL sources', async () => {
   const tempRoot = await mkdtempForTest('agent-device-direct-apk-url-');
   try {
     const manifestPath = path.join(tempRoot, 'AndroidManifest.xml');
@@ -219,10 +198,13 @@ test(ANDROID_INSTALL_SOURCE_CONTRACT_EVIDENCE.testName, async () => {
     await withMockedInstallSourceFetch(
       apkBytes,
       async () => {
-        const result = await prepareAndroidInstallArtifact({
-          kind: 'url',
-          url: 'https://example.com/app.apk',
-        });
+        const result = await prepareAndroidInstallArtifact(
+          {
+            kind: 'url',
+            url: 'https://example.com/app.apk',
+          },
+          { environment: process.env },
+        );
 
         try {
           assert.equal(result.packageName, 'io.example.directurl');
@@ -240,10 +222,13 @@ test(ANDROID_INSTALL_SOURCE_CONTRACT_EVIDENCE.testName, async () => {
 test('prepareAndroidInstallArtifact rejects private direct APK URL sources', async () => {
   await assert.rejects(
     async () =>
-      await prepareAndroidInstallArtifact({
-        kind: 'url',
-        url: 'http://127.0.0.1/app.apk',
-      }),
+      await prepareAndroidInstallArtifact(
+        {
+          kind: 'url',
+          url: 'http://127.0.0.1/app.apk',
+        },
+        { environment: process.env },
+      ),
     /not allowed|private or loopback/i,
   );
 });
@@ -266,10 +251,13 @@ test('prepareAndroidInstallArtifact accepts direct AAB URL sources', async () =>
     await withMockedInstallSourceFetch(
       aabBytes,
       async () => {
-        const result = await prepareAndroidInstallArtifact({
-          kind: 'url',
-          url: 'https://example.com/app.aab',
-        });
+        const result = await prepareAndroidInstallArtifact(
+          {
+            kind: 'url',
+            url: 'https://example.com/app.aab',
+          },
+          { environment: process.env },
+        );
 
         try {
           assert.equal(result.packageName, 'io.example.directaab');
@@ -284,7 +272,7 @@ test('prepareAndroidInstallArtifact accepts direct AAB URL sources', async () =>
   }
 });
 
-test('prepareAndroidInstallArtifact extracts trusted GitHub artifact ZIP containing one APK', async () => {
+test('prepareAndroidInstallArtifact extracts GitHub artifact ZIP containing one APK', async () => {
   await withArchiveFixture(
     {
       extractions: [
@@ -302,10 +290,13 @@ test('prepareAndroidInstallArtifact extracts trusted GitHub artifact ZIP contain
     },
     async () => {
       await withMockedInstallSourceFetch(Buffer.from('artifact fixture'), async () => {
-        const result = await prepareAndroidInstallArtifact({
-          kind: 'url',
-          url: 'https://api.github.com/repos/acme/app/actions/artifacts/123/zip',
-        });
+        const result = await prepareAndroidInstallArtifact(
+          {
+            kind: 'url',
+            url: 'https://api.github.com/repos/acme/app/actions/artifacts/123/zip',
+          },
+          { environment: process.env },
+        );
 
         try {
           assert.equal(path.basename(result.installablePath), 'app.apk');
@@ -318,7 +309,7 @@ test('prepareAndroidInstallArtifact extracts trusted GitHub artifact ZIP contain
   );
 });
 
-test('prepareAndroidInstallArtifact extracts trusted GitHub artifact ZIP containing one AAB', async () => {
+test('prepareAndroidInstallArtifact extracts GitHub artifact ZIP containing one AAB', async () => {
   await withArchiveFixture(
     {
       extractions: [
@@ -336,10 +327,13 @@ test('prepareAndroidInstallArtifact extracts trusted GitHub artifact ZIP contain
     },
     async () => {
       await withMockedInstallSourceFetch(Buffer.from('artifact fixture'), async () => {
-        const result = await prepareAndroidInstallArtifact({
-          kind: 'url',
-          url: 'https://api.github.com/repos/acme/app/actions/artifacts/456/zip',
-        });
+        const result = await prepareAndroidInstallArtifact(
+          {
+            kind: 'url',
+            url: 'https://api.github.com/repos/acme/app/actions/artifacts/456/zip',
+          },
+          { environment: process.env },
+        );
 
         try {
           assert.equal(path.basename(result.installablePath), 'app.aab');
@@ -352,7 +346,7 @@ test('prepareAndroidInstallArtifact extracts trusted GitHub artifact ZIP contain
   );
 });
 
-test('prepareIosInstallArtifact extracts trusted GitHub artifact ZIP containing nested app tar', async () => {
+test('prepareIosInstallArtifact extracts GitHub artifact ZIP containing nested app tar', async () => {
   await withArchiveFixture(
     {
       extractions: [
@@ -373,13 +367,18 @@ test('prepareIosInstallArtifact extracts trusted GitHub artifact ZIP containing 
     async () => {
       await withIosBundleInfo('com.example.githubtar', 'GitHub Tar', async () => {
         await withMockedInstallSourceFetch(Buffer.from('artifact fixture'), async () => {
-          const result = await prepareIosInstallArtifact({
-            kind: 'url',
-            url: 'https://api.github.com/repos/acme/app/actions/artifacts/789/zip',
-          });
+          const result = await prepareIosInstallArtifact(
+            {
+              kind: 'url',
+              url: 'https://api.github.com/repos/acme/app/actions/artifacts/789/zip',
+            },
+            { environment: process.env },
+          );
 
           try {
             assert.equal(path.basename(result.installablePath), 'Demo.app');
+            // A tar has no hosted upload API, so nothing is named uploadable.
+            assert.equal(result.uploadPath, undefined);
             assert.equal(result.bundleId, 'com.example.githubtar');
             assert.equal(result.appName, 'GitHub Tar');
           } finally {
@@ -391,7 +390,7 @@ test('prepareIosInstallArtifact extracts trusted GitHub artifact ZIP containing 
   );
 });
 
-test('prepareIosInstallArtifact extracts trusted GitHub artifact ZIP containing one IPA', async () => {
+test('prepareIosInstallArtifact extracts GitHub artifact ZIP containing one IPA', async () => {
   await withArchiveFixture(
     {
       extractions: [
@@ -412,15 +411,57 @@ test('prepareIosInstallArtifact extracts trusted GitHub artifact ZIP containing 
     async () => {
       await withIosBundleInfo('com.example.githubipa', 'GitHub IPA', async () => {
         await withMockedInstallSourceFetch(Buffer.from('artifact fixture'), async () => {
-          const result = await prepareIosInstallArtifact({
-            kind: 'url',
-            url: 'https://api.github.com/repos/acme/app/actions/artifacts/987/zip',
-          });
+          const result = await prepareIosInstallArtifact(
+            {
+              kind: 'url',
+              url: 'https://api.github.com/repos/acme/app/actions/artifacts/987/zip',
+            },
+            { environment: process.env },
+          );
 
           try {
             assert.equal(path.basename(result.installablePath), 'Demo.app');
+            // The .ipa, not the artifact zip that wrapped it, is what a hosted provider uploads.
+            assert.equal(path.basename(result.uploadPath ?? ''), 'Demo.ipa');
+            assert.equal((await fs.stat(result.uploadPath ?? '')).isFile(), true);
             assert.equal(result.bundleId, 'com.example.githubipa');
             assert.equal(result.appName, 'GitHub IPA');
+          } finally {
+            await result.cleanup();
+          }
+        });
+      });
+    },
+  );
+});
+
+test('prepareIosInstallArtifact names the zip a simulator app arrived in as its upload', async () => {
+  await withArchiveFixture(
+    {
+      extractions: [
+        {
+          command: 'unzip',
+          populate: async (outputPath) => {
+            await fs.mkdir(path.join(outputPath, 'Demo.app'));
+          },
+        },
+      ],
+    },
+    async () => {
+      await withIosBundleInfo('com.example.githubapp', 'GitHub App', async () => {
+        await withMockedInstallSourceFetch(Buffer.from('artifact fixture'), async () => {
+          const result = await prepareIosInstallArtifact(
+            {
+              kind: 'url',
+              url: 'https://api.github.com/repos/acme/app/actions/artifacts/989/zip',
+            },
+            { environment: process.env },
+          );
+
+          try {
+            assert.equal(path.basename(result.installablePath), 'Demo.app');
+            assert.equal(result.uploadPath, result.archivePath);
+            assert.equal((await fs.stat(result.uploadPath ?? '')).isFile(), true);
           } finally {
             await result.cleanup();
           }
@@ -454,10 +495,13 @@ test('prepareIosInstallArtifact cleans URL materialization when IPA payload reso
         await withIsolatedInstallTempRoot(async (materializeTempRoot) => {
           await assert.rejects(
             async () =>
-              await prepareIosInstallArtifact({
-                kind: 'url',
-                url: 'https://api.github.com/repos/acme/app/actions/artifacts/988/zip',
-              }),
+              await prepareIosInstallArtifact(
+                {
+                  kind: 'url',
+                  url: 'https://api.github.com/repos/acme/app/actions/artifacts/988/zip',
+                },
+                { environment: process.env },
+              ),
             /found 2 .app bundles/,
           );
           assert.deepEqual(await fs.readdir(materializeTempRoot), []);
@@ -467,7 +511,7 @@ test('prepareIosInstallArtifact cleans URL materialization when IPA payload reso
   );
 });
 
-test('prepareAndroidInstallArtifact rejects trusted artifact archives with multiple installables', async () => {
+test('prepareAndroidInstallArtifact rejects URL archives with multiple installables', async () => {
   const tempRoot = await mkdtempForTest('agent-device-github-multiple-');
   const archivePath = path.join(tempRoot, 'artifact.zip');
   await fs.writeFile(path.join(tempRoot, 'one.apk'), 'one', 'utf8');
@@ -477,41 +521,54 @@ test('prepareAndroidInstallArtifact rejects trusted artifact archives with multi
   await withMockedInstallSourceFetch(await fs.readFile(archivePath), async () => {
     await assert.rejects(
       async () =>
-        await prepareAndroidInstallArtifact({
-          kind: 'url',
-          url: 'https://api.github.com/repos/acme/app/actions/artifacts/654/zip',
-        }),
+        await prepareAndroidInstallArtifact(
+          {
+            kind: 'url',
+            url: 'https://api.github.com/repos/acme/app/actions/artifacts/654/zip',
+          },
+          { environment: process.env },
+        ),
       /multiple Android installable/i,
     );
   });
   await fs.rm(tempRoot, { recursive: true, force: true });
 });
 
-test('prepareAndroidInstallArtifact rejects untrusted URL archives instead of extracting them', async () => {
-  const tempRoot = await mkdtempForTest('agent-device-untrusted-archive-');
-  const archivePath = path.join(tempRoot, 'artifact.zip');
-  await fs.writeFile(path.join(tempRoot, 'app.apk'), 'apk', 'utf8');
-  runCmdSync('zip', ['-q', archivePath, 'app.apk'], { cwd: tempRoot });
-  const archiveBytes = await fs.readFile(archivePath);
-
-  try {
-    await withMockedInstallSourceFetch(
-      archiveBytes,
-      async () => {
-        await assert.rejects(
-          async () =>
-            await prepareAndroidInstallArtifact({
-              kind: 'url',
-              url: 'https://example.com/artifact.zip',
-            }),
-          /archive extraction is not allowed/i,
-        );
+test('prepareAndroidInstallArtifact extracts a URL archive from any public host', async () => {
+  await withArchiveFixture(
+    {
+      extractions: [
+        {
+          command: 'unzip',
+          populate: async (outputPath) => {
+            await fs.writeFile(path.join(outputPath, 'app.apk'), 'apk fixture');
+          },
+        },
+      ],
+      zipEntries: {
+        'AndroidManifest.xml':
+          '<manifest package="io.example.signedurl" xmlns:android="http://schemas.android.com/apk/res/android" />',
       },
-      { filename: 'artifact.zip', contentType: 'application/zip' },
-    );
-  } finally {
-    await fs.rm(tempRoot, { recursive: true, force: true });
-  }
+    },
+    async () => {
+      await withMockedInstallSourceFetch(Buffer.from('artifact fixture'), async () => {
+        const result = await prepareAndroidInstallArtifact(
+          {
+            kind: 'url',
+            url: 'https://artifacts.example.com/signed/build.zip?sig=abc',
+          },
+          { environment: process.env },
+        );
+
+        try {
+          assert.equal(path.basename(result.installablePath), 'app.apk');
+          assert.equal(result.packageName, 'io.example.signedurl');
+        } finally {
+          await result.cleanup();
+        }
+      });
+    },
+  );
 });
 
 function findExecutableInPath(command: string): string | undefined {

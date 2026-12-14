@@ -14,15 +14,24 @@ import {
   longPressAndroid,
   openAndroidApp,
   openAndroidDevice,
+  doubleTapAndroid,
   pressAndroid,
   pressAndroidEnter,
+  pressAndroidHardwareButton,
   pressAndroidTvRemote,
   readAndroidClipboardText,
+  readAndroidDisplayDensity,
   readAndroidGestureViewport,
   scrollAndroid,
   screenshotAndroid,
   setAndroidOrientation,
+  unlockAndroidOrientation,
+  readAndroidSetting,
   setAndroidSetting,
+  shakeAndroidEmulator,
+  lockAndroidScreen,
+  unlockAndroidScreen,
+  readAndroidLockScreenState,
   snapshotAndroid,
   typeAndroid,
   withAndroidAdbProvider,
@@ -53,40 +62,50 @@ export function createAndroidInteractor(
   const helperSessionScope = androidHelperSessionScope(runnerContext?.appBundleId);
   const alertOptions = (timeoutMs?: number) => ({
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
-    captureNodes: async () => {
-      const capture = await snapshotAndroid(device, { includeHiddenContentHints: false });
+    ...(runnerContext?.signal ? { signal: runnerContext.signal } : {}),
+    captureNodes: async (seam: { signal: AbortSignal }) => {
+      const capture = await snapshotAndroid(device, {
+        includeHiddenContentHints: false,
+        signal: seam.signal,
+        // App-backed sessions keep the snapshot helper warm; a command-scoped probe would
+        // force-stop and cold-restart it inside the window that bounds the probe.
+        helperSessionScope,
+      });
       return buildSnapshotState(androidSnapshotPublicationInput(capture), undefined).nodes;
     },
   });
   const interactor: Interactor = {
-    open: (app, options) =>
-      openAndroidApp(device, app, {
+    open: async (app, options) => ({
+      launchedAppBundleId: await openAndroidApp(device, app, {
         activity: options?.activity,
         appBundleId: options?.appBundleId,
         launchArgs: options?.launchArgs,
+        terminateRunningApp: options?.terminateRunningApp,
         url: options?.url,
       }),
+    }),
     openDevice: () => openAndroidDevice(device),
     close: (app) => closeAndroidApp(device, app),
     tap: (x, y) => pressAndroid(device, x, y),
-    doubleTap: async (x, y) => {
-      await pressAndroid(device, x, y);
-      await pressAndroid(device, x, y);
-    },
-    longPress: (x, y, durationMs) => longPressAndroid(device, x, y, durationMs),
+    doubleTap: (x, y) => doubleTapAndroid(device, x, y, runnerContext?.signal),
+    longPress: (x, y, durationMs) =>
+      longPressAndroid(device, x, y, durationMs, runnerContext?.signal),
     focus: (x, y) => focusAndroid(device, x, y),
     type: (text, delayMs) => typeAndroid(device, text, delayMs),
-    fill: (x, y, text, delayMs) => fillAndroid(device, x, y, text, delayMs, { helperSessionScope }),
+    fill: (x, y, text, delayMs, options) =>
+      fillAndroid(device, x, y, text, delayMs, { helperSessionScope }, options?.target),
     scroll: (direction, options) =>
       scrollAndroid(device, direction, { ...options, helperSessionScope }),
-    performGesture: (plan) => executeAndroidTouchPlan(device, plan),
+    performGesture: (plan) => executeAndroidTouchPlan(device, plan, runnerContext?.signal),
     gestureViewport: () => readAndroidGestureViewport(device, { helperSessionScope }),
+    readDisplayDensity: (options) =>
+      readAndroidDisplayDensity(device, options?.signal ?? runnerContext?.signal),
     screenshot: (outPath, options) => screenshotAndroid(device, outPath, options),
-    // uiautomator reads the node covering a point; `undefined` means nothing covers it.
     readTextAtPoint: async (point, options) => {
       const { readAndroidTextAtPoint } = await import('@agent-device/platform-android/mechanics');
       const read = await readAndroidTextAtPoint(device, point.x, point.y, {
         helperSessionScope: androidHelperSessionScope(options?.appBundleId),
+        target: options?.target,
       });
       return read ?? undefined;
     },
@@ -104,6 +123,9 @@ export function createAndroidInteractor(
             raw: snapshotOptions.raw,
             includeHiddenContentHints: snapshotOptions.includeHiddenContentHints,
             helperSessionScope: androidHelperSessionScope(snapshotOptions.appBundleId),
+            transient: snapshotOptions.transient,
+            idleWait:
+              snapshotOptions.captureBasis === 'unchanged-since-observation' ? 'short' : 'full',
           }),
         { backend: 'android' },
       );
@@ -112,7 +134,23 @@ export function createAndroidInteractor(
     back: (_mode) => backAndroid(device),
     home: () => homeAndroid(device),
     setOrientation: (orientation) => setAndroidOrientation(device, orientation),
+    unlockOrientation: () => unlockAndroidOrientation(device),
     appSwitcher: () => appSwitcherAndroid(device),
+    shake: () => shakeAndroidEmulator(device, runnerContext?.signal),
+    lockScreen: () => lockAndroidScreen(device, runnerContext?.signal),
+    unlockScreen: () => unlockAndroidScreen(device, runnerContext?.signal),
+    lockScreenStatus: () => readAndroidLockScreenState(device, runnerContext?.signal),
+    volumeUp: () => pressAndroidHardwareButton(device, 'volumeUp'),
+    volumeDown: () => pressAndroidHardwareButton(device, 'volumeDown'),
+    power: () => pressAndroidHardwareButton(device, 'power'),
+    mute: () => pressAndroidHardwareButton(device, 'mute'),
+    sleep: () => pressAndroidHardwareButton(device, 'sleep'),
+    wake: () => pressAndroidHardwareButton(device, 'wake'),
+    mediaPlayPause: () => pressAndroidHardwareButton(device, 'mediaPlayPause'),
+    mediaNext: () => pressAndroidHardwareButton(device, 'mediaNext'),
+    mediaPrevious: () => pressAndroidHardwareButton(device, 'mediaPrevious'),
+    mediaRewind: () => pressAndroidHardwareButton(device, 'mediaRewind'),
+    mediaFastForward: () => pressAndroidHardwareButton(device, 'mediaFastForward'),
     tvRemote: (button, durationMs) => pressAndroidTvRemote(device, button, durationMs),
     keyboardStatus: async () => ({ kind: 'ime-probe', ...(await getAndroidKeyboardState(device)) }),
     keyboardDismiss: async () => ({ kind: 'ime-probe', ...(await dismissAndroidKeyboard(device)) }),
@@ -123,7 +161,8 @@ export function createAndroidInteractor(
     readClipboard: () => readAndroidClipboardText(device),
     writeClipboard: (text) => writeAndroidClipboardText(device, text),
     setSetting: (setting, state, appId, options) =>
-      setAndroidSetting(device, setting, state, appId, options),
+      setAndroidSetting(device, setting, state, appId, options, runnerContext?.signal),
+    readSetting: (setting) => readAndroidSetting(device, setting),
     // R59: Android's alert legs read the same presented accessibility tree `snapshot` publishes
     // and own their own polling, so the family supplies the node capture rather than the daemon.
     // The presentation pass matters: alert candidacy skips occlusion-blocked nodes, and only a

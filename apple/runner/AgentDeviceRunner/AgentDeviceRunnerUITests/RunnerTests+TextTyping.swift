@@ -3,24 +3,27 @@ import XCTest
 // Text typing, verification, and repair. Kept separate from focus/readiness so each
 // text-entry policy remains a bounded review surface.
 extension RunnerTests {
+  @MainActor
   func typeTextReliably(
     app: XCUIApplication,
     target: TextEntryTarget,
     text: String,
     delaySeconds: Double,
     repairMode: TextTypingRepairMode = .none,
-    xCTestChannelPenalized: Bool = false,
+    xCTestUnavailable: Bool = false,
     synthesizer: any TextEntrySynthesizing,
     commandId: String? = nil
-  ) -> TextEntryResult {
+  ) throws -> TextEntryResult {
     let totalStartedAt = Date()
+    let resolve = { (target: TextEntryTarget) in try self.resolveTextEntryInput(app: app, target: target) }
+    var reader = TextEntryReader(target: target, resolve: resolve)
     guard !text.isEmpty else {
       // Replacing a field WITH the empty string is the clear-field primitive (#2063): the typing
       // is vacuous but the clear is not. Returning here unconditionally left the old value in
       // place while the response reported "typed". Append (`type`) and unrepaired entry stay
       // no-ops, which is what an empty payload means for them.
       if repairMode == .replacement {
-        guard let clearTarget = resolveTextEntryElement(app: app, target: target) else {
+        guard try reader.input() != nil else {
           // No resolvable input means no clear happened — including the synthesized
           // first-responder route, whose target carries no element. Success here would claim a
           // clear the runner never performed.
@@ -33,10 +36,13 @@ extension RunnerTests {
             failure: .notFocused
           )
         }
-        clearTextInput(clearTarget)
+        if let failure = try clearTextInput(app: app, reader: &reader) {
+          logTextEntryPhase(commandId: commandId, phase: "total", startedAt: totalStartedAt, chars: 0, mode: repairMode)
+          return TextEntryResult(verified: nil, repaired: false, expectedText: "", observedText: nil, failure: failure)
+        }
         // nil means the value is unreadable (secure fields), not "not empty": leave `verified`
         // nil there rather than reporting a mismatch the runner cannot actually observe.
-        let observed = editableTextValue(for: clearTarget, treatingPlaceholderAsEmpty: true)
+        let observed = editableTextValue(for: try reader.input()?.attributes, treatingPlaceholderAsEmpty: true)
         logTextEntryPhase(commandId: commandId, phase: "total", startedAt: totalStartedAt, chars: 0, mode: repairMode)
         return TextEntryResult(
           verified: observed.map { $0.isEmpty },
@@ -48,15 +54,14 @@ extension RunnerTests {
       logTextEntryPhase(commandId: commandId, phase: "total", startedAt: totalStartedAt, chars: 0, mode: repairMode)
       return TextEntryResult(verified: true, repaired: false, expectedText: "", observedText: "")
     }
-    var activeTarget = target
     if repairMode == .replacement,
       Self.shouldUseSynthesizedFirstResponderReplacement(
         hasResolvedElement: target.element != nil,
         hasRefreshPoint: target.refreshPoint != nil,
-        xCTestChannelPenalized: xCTestChannelPenalized
+        xCTestUnavailable: xCTestUnavailable
       )
     {
-      switch runSynthesizedReplacementRoute(
+      switch try runSynthesizedReplacementRoute(
         SynthesizedReplacementRequest(
           app: app,
           target: target,
@@ -72,18 +77,18 @@ extension RunnerTests {
       case .completed(let result):
         return result
       case .fallback(let fallbackTarget):
-        activeTarget = fallbackTarget
+        reader = TextEntryReader(target: fallbackTarget, resolve: resolve)
       }
     }
     let shouldUseSynthesizedFirstResponderType = Self.shouldUseSynthesizedFirstResponderType(
       repairMode: repairMode,
-      fromTapWitness: activeTarget.fromTapWitness,
+      text: text,
+      fromTapWitness: reader.target.fromTapWitness,
       softwareKeyboardVisible: isKeyboardVisible(app: app)
     )
     let initialResolveStartedAt = Date()
-    let initialTarget = resolveTextEntryElement(app: app, target: activeTarget)
-    activeTarget = activeTarget.withElement(initialTarget)
-    let currentText = editableTextValue(for: initialTarget, treatingPlaceholderAsEmpty: true)
+    let initialTarget = try reader.input()
+    let currentText = editableTextValue(for: initialTarget?.attributes, treatingPlaceholderAsEmpty: true)
     let initialText = repairMode == .append ? currentText : nil
     let expectedText = expectedTextEntryValue(typedText: text, mode: repairMode, initialText: initialText)
     var textEntryRoute: String?
@@ -98,7 +103,7 @@ extension RunnerTests {
     // Dispatching text through XCTest without a resolved target or evidence of a focused
     // responder records a test failure. That tears down the long-lived runner and turns a
     // single invalid request into a restart cascade, so fail before entering that channel.
-    guard initialTarget != nil || (activeTarget.prefersFocusedElement && isKeyboardVisible(app: app)) else {
+    guard initialTarget != nil || (reader.target.prefersFocusedElement && isKeyboardVisible(app: app)) else {
       logTextEntryPhase(
         commandId: commandId,
         phase: "total",
@@ -115,15 +120,15 @@ extension RunnerTests {
       )
     }
 
+    var entryBaseline: TextEntryObservation?
     if repairMode == .replacement {
-      guard let replacementTarget = initialTarget else {
+      guard initialTarget != nil else {
         logTextEntryPhase(commandId: commandId, phase: "total", startedAt: totalStartedAt, chars: text.count, mode: repairMode)
         return TextEntryResult(verified: nil, repaired: false, expectedText: expectedText, observedText: nil)
       }
-      if currentText == nil || currentText?.isEmpty == false {
+      if textValueForClear(initialTarget?.attributes)?.isEmpty != true {
         let clearStartedAt = Date()
-        clearTextInput(replacementTarget)
-        activeTarget = activeTarget.withElement(replacementTarget)
+        let clearFailure = try clearTextInput(app: app, reader: &reader)
         logTextEntryPhase(
           commandId: commandId,
           phase: "clear",
@@ -131,39 +136,62 @@ extension RunnerTests {
           chars: text.count,
           mode: repairMode
         )
+        if let clearFailure {
+          logTextEntryPhase(commandId: commandId, phase: "total", startedAt: totalStartedAt, chars: text.count, mode: repairMode)
+          return TextEntryResult(
+            verified: nil, repaired: false, expectedText: expectedText, observedText: nil, failure: clearFailure
+          )
+        }
       }
+      entryBaseline = textEntryObservation(for: try reader.input())
     }
 
-    func typeIntoCurrentTarget(_ value: String) -> (element: XCUIElement?, failure: TextEntryFailure?) {
+    // The shape this command posts, decided once: a spaced per-character plan, a peeled warmup plus
+    // the rest, or one burst. The delivery budget below charges this array and the dispatch loops
+    // below post it, so a refusal cannot come from an estimate of a plan the runner never ran
+    // (#2955). The warmup peel is charged here even though only the burst route performs it, and
+    // the spaced route skips it: a spaced plan already posts per character.
+    let synthesizedTypePlan = Self.synthesizedTextPlan(
+      characterCount: text.count,
+      delaySeconds: delaySeconds,
+      selectsExistingText: false,
+      peelsWarmupCharacter: repairMode != .none
+    )
+    // One answer for the whole command, not one per post. The synthesized pace is slowed for fields
+    // whose app owns the value, and a burst that long outlasts the command while the runner is still
+    // posting it, so the ceiling is charged the whole command: charging the chunk instead made 215
+    // characters look like 1 + 214, each inside the budget.
+    let synthesizedTypeCarriesTheCommand = !SynthesizedDeliveryBudget.exceeds(synthesizedTypePlan)
+
+    // Application-wide typing is the only channel left for this post: it is what the command's budget
+    // falls back to, and what private synthesis falls back to. The route cannot read the value back
+    // afterwards, so the text arrives unverified either way. The refusal is charged the whole command
+    // and the post is a chunk of it, so the log names both lengths.
+    func typeApplicationWide(_ value: String, reason: String) -> TextEntryFailure? {
+      NSLog(
+        "AGENT_DEVICE_RUNNER_TEXT_ENTRY_ROUTE route=xctest-application-fallback reason=%@ chars=%d commandChars=%d",
+        reason,
+        value.count,
+        text.count
+      )
+      textEntryRoute = "xctest-application-fallback"
+      reader.dispatch { app.typeText(value) }
+      return nil
+    }
+
+    func typeIntoCurrentTarget(_ value: String) throws -> TextEntryFailure? {
 #if os(iOS)
       if shouldUseSynthesizedFirstResponderType {
-        guard let currentTarget = resolveTextEntryElement(app: app, target: activeTarget) else {
-          return (nil, .notFocused)
+        guard try reader.input() != nil else {
+          return .notFocused
         }
         textEntryRoute = "synthesized-first-responder"
         NSLog("AGENT_DEVICE_RUNNER_TEXT_ENTRY_ROUTE route=synthesized-first-responder")
-        let textBefore = editableTextValue(for: currentTarget, treatingPlaceholderAsEmpty: true)
-        switch synthesizer.enterText(app: app, text: value, replacingExistingText: false) {
+        switch reader.dispatch({ synthesizer.enterText(app: app, text: value, replacingExistingText: false) }) {
         case .continueTyping:
-          // No refresh point: like the tap-witness target itself, the commit wait must observe
-          // only the element the tap selected, never rediscover a different field.
-          let commit = awaitSynthesizedFirstResponderCommit(
-            app: app,
-            target: TextEntryTarget(
-              element: currentTarget,
-              refreshPoint: nil,
-              prefersFocusedElement: false,
-              fromTapWitness: true
-            ),
-            textBefore: textBefore,
-            typedText: value
-          )
-          // The characters were posted, so the element stays on the tuple for the caller's
-          // bookkeeping; the failure is what makes the command refuse. Reporting ok here is the
-          // defect this route had — the deadline was indistinguishable from a commit.
-          return (currentTarget, Self.textEntryFailure(forCommitOutcome: commit))
+          return nil
         case .fallback:
-          return (nil, .synthesisUnavailable)
+          return .synthesisUnavailable
         case .raise(let message):
           NSException(
             name: NSExceptionName.internalInconsistencyException,
@@ -172,23 +200,24 @@ extension RunnerTests {
         }
       }
 #endif
-      if let currentTarget = resolveTextEntryElement(app: app, target: activeTarget) {
+      if let currentTarget = try reader.input() {
         textEntryRoute = "xctest-element"
-        currentTarget.typeText(value)
-        return (currentTarget, nil)
-      } else if activeTarget.prefersFocusedElement && isKeyboardVisible(app: app) {
+        reader.dispatch { currentTarget.element.typeText(value) }
+        return nil
+      } else if reader.target.boundIdentity == nil && reader.target.prefersFocusedElement && isKeyboardVisible(app: app) {
 #if os(iOS)
+        // Two ways this post leaves the synthesized channel, and both hand the text to
+        // application-wide typing: the command's own budget refused it, or XCTest's private synthesis
+        // is unavailable. This branch's target has no element to type into, so nothing can be read
+        // back afterwards: the value arrives unverified either way.
+        guard synthesizedTypeCarriesTheCommand else {
+          return typeApplicationWide(value, reason: "delivery-budget")
+        }
         textEntryRoute = "synthesized-first-responder"
         NSLog("AGENT_DEVICE_RUNNER_TEXT_ENTRY_ROUTE route=synthesized-first-responder")
-        let action = synthesizer.enterText(
-          app: app,
-          text: value,
-          replacingExistingText: false
-        )
-        switch action {
+        switch reader.dispatch({ synthesizer.enterText(app: app, text: value, replacingExistingText: false) }) {
         case .fallback:
-          textEntryRoute = "xctest-application-fallback"
-          app.typeText(value)
+          return typeApplicationWide(value, reason: "synthesis-unavailable")
         case .raise(let message):
           NSException(
             name: NSExceptionName.internalInconsistencyException,
@@ -198,11 +227,11 @@ extension RunnerTests {
           break
         }
 #else
-        app.typeText(value)
+        reader.dispatch { app.typeText(value) }
 #endif
-        return (resolveTextEntryElement(app: app, target: activeTarget), nil)
+        return nil
       }
-      return (nil, .notFocused)
+      return .notFocused
     }
 
     func dispatchFailureResult(_ failure: TextEntryFailure) -> TextEntryResult {
@@ -216,130 +245,100 @@ extension RunnerTests {
       )
     }
 
-    func waitForWarmupValue(_ expectedValue: String?, target: TextEntryTarget) {
-      guard let expectedValue else {
+    func pauseAfterWarmupRead() {
+#if AGENT_DEVICE_RUNNER_UNIT_TESTS
+      textEntryWarmupPauseForTesting?()
+#endif
+      reader.dispatch { sleepFor(TextEntryTiming.pollInterval) }
+    }
+
+    func readBackWarmupCharacter(_ peeledCharacter: String) throws {
+      // A route with an element reads the peeled character back and waits up to `warmupValueTimeout`
+      // for the app to accept it. The route that had to be budgeted has no element, so its expected
+      // value is nil and this is the plan's one charged poll.
+      let warmupExpectedText = expectedTextEntryValue(
+        typedText: peeledCharacter,
+        mode: repairMode,
+        initialText: initialText
+      )
+      guard let warmupExpectedText else {
         sleepFor(TextEntryTiming.pollInterval)
         return
       }
       let deadline = Date().addingTimeInterval(TextEntryTiming.warmupValueTimeout)
       while Date() < deadline {
-        if editableTextValue(for: resolveTextEntryElement(app: app, target: target)) == expectedValue {
+        let observed = textValueRead(for: try reader.input()?.attributes)
+        if !observed.warmupReadIsPending(expectedText: warmupExpectedText) {
+          if observed == .unreadable { pauseAfterWarmupRead() }
           return
         }
-        sleepFor(TextEntryTiming.pollInterval)
+        pauseAfterWarmupRead()
       }
     }
 
-    let characters = Array(text)
-    if delaySeconds > 0 && characters.count > 1 {
-      var typedTarget: XCUIElement?
-      let delayedTypeStartedAt = Date()
-      for (index, character) in characters.enumerated() {
-        let dispatch = typeIntoCurrentTarget(String(character))
-        if let failure = dispatch.failure {
-          return dispatchFailureResult(failure)
+    // One pass over the plan the budget charged: each step posts its slice and takes the wait the
+    // plan carries, so the shape a refusal was measured against is the shape dispatched (#2955).
+    var sawWarmupPost = false
+    var planFailure: TextEntryResult?
+    var stepStartedAt = Date()
+    let pacedStartedAt = Date()
+    try runSynthesizedTextPlan(
+      synthesizedTypePlan,
+      text: text,
+      post: { slice, _ in
+        stepStartedAt = Date()
+        if let failure = try typeIntoCurrentTarget(slice) {
+          planFailure = dispatchFailureResult(failure)
+          return .stop
         }
-        typedTarget = dispatch.element ?? typedTarget
-        if index + 1 < characters.count {
-          sleepFor(delaySeconds)
+        return .posted
+      },
+      waitAfterWarmupCharacter: { peeledCharacter in
+        let warmupStartedAt = Date()
+        try readBackWarmupCharacter(peeledCharacter)
+        logTextEntryPhase(
+          commandId: commandId,
+          phase: "warmup",
+          startedAt: warmupStartedAt,
+          chars: 1,
+          mode: repairMode
+        )
+      },
+      didPostStep: { step in
+        guard !synthesizedTypePlan.pacesEveryCharacter else {
+          return
         }
+        let phase: String
+        if step.warmsUpField {
+          phase = "type-first"
+          sawWarmupPost = true
+        } else {
+          phase = sawWarmupPost ? "type-remaining" : "type-all"
+        }
+        logTextEntryPhase(
+          commandId: commandId,
+          phase: phase,
+          startedAt: stepStartedAt,
+          chars: step.characterCount,
+          mode: repairMode
+        )
       }
+    )
+    if synthesizedTypePlan.pacesEveryCharacter {
+      // Paced delivery is one paced burst: the phase covers every post and names the whole text
+      // rather than its last character.
       logTextEntryPhase(
         commandId: commandId,
         phase: "type-delayed",
-        startedAt: delayedTypeStartedAt,
-        chars: characters.count,
+        startedAt: pacedStartedAt,
+        chars: text.count,
         mode: repairMode
       )
-      if repairMode == .none {
-        logTextEntryPhase(commandId: commandId, phase: "total", startedAt: totalStartedAt, chars: text.count, mode: repairMode)
-        return TextEntryResult(
-          verified: nil,
-          repaired: false,
-          expectedText: nil,
-          observedText: nil,
-          textEntryRoute: textEntryRoute
-        )
-      }
-      let verifyStartedAt = Date()
-      var result = verifyTextEntryWithRepairIfNeeded(
-        app: app,
-        target: activeTarget.withElement(typedTarget),
-        expectedText: expectedText,
-        repairMode: repairMode
-      )
-      logTextEntryPhase(
-        commandId: commandId,
-        phase: "verify",
-        startedAt: verifyStartedAt,
-        chars: characters.count,
-        mode: repairMode
-      )
-      logTextEntryPhase(commandId: commandId, phase: "total", startedAt: totalStartedAt, chars: text.count, mode: repairMode)
-      result.textEntryRoute = textEntryRoute
-      return result
     }
-
-    let typedTarget: XCUIElement?
-    if repairMode != .none && characters.count > 1 {
-      let firstCharacter = String(characters[0])
-      let firstStartedAt = Date()
-      let firstDispatch = typeIntoCurrentTarget(firstCharacter)
-      if let failure = firstDispatch.failure {
-        return dispatchFailureResult(failure)
-      }
-      var firstTypedTarget = firstDispatch.element
-      logTextEntryPhase(
-        commandId: commandId,
-        phase: "type-first",
-        startedAt: firstStartedAt,
-        chars: 1,
-        mode: repairMode
-      )
-      activeTarget = activeTarget.withElement(firstTypedTarget)
-      let warmupExpectedText = expectedTextEntryValue(
-        typedText: firstCharacter,
-        mode: repairMode,
-        initialText: initialText
-      )
-      let warmupStartedAt = Date()
-      waitForWarmupValue(warmupExpectedText, target: activeTarget)
-      logTextEntryPhase(
-        commandId: commandId,
-        phase: "warmup",
-        startedAt: warmupStartedAt,
-        chars: 1,
-        mode: repairMode
-      )
-      let remainingText = String(characters.dropFirst())
-      let remainingStartedAt = Date()
-      let remainingDispatch = typeIntoCurrentTarget(remainingText)
-      if let failure = remainingDispatch.failure {
-        return dispatchFailureResult(failure)
-      }
-      firstTypedTarget = remainingDispatch.element ?? firstTypedTarget
-      logTextEntryPhase(
-        commandId: commandId,
-        phase: "type-remaining",
-        startedAt: remainingStartedAt,
-        chars: characters.count - 1,
-        mode: repairMode
-      )
-      typedTarget = firstTypedTarget
-    } else {
-      let typeStartedAt = Date()
-      let dispatch = typeIntoCurrentTarget(text)
-      if let failure = dispatch.failure {
-        return dispatchFailureResult(failure)
-      }
-      typedTarget = dispatch.element
-      logTextEntryPhase(
-        commandId: commandId,
-        phase: "type-all",
-        startedAt: typeStartedAt,
-        chars: characters.count,
-        mode: repairMode
-      )
+    // A stopped plan must answer before touching the target: the input can be gone by now. That
+    // failure is already typed.
+    if let failure = planFailure {
+      return failure
     }
     if repairMode == .none {
       logTextEntryPhase(commandId: commandId, phase: "total", startedAt: totalStartedAt, chars: text.count, mode: repairMode)
@@ -352,17 +351,17 @@ extension RunnerTests {
       )
     }
     let verifyStartedAt = Date()
-    var result = verifyTextEntryWithRepairIfNeeded(
-      app: app,
-      target: activeTarget.withElement(typedTarget),
-      expectedText: expectedText,
-      repairMode: repairMode
-    )
+    var result: TextEntryResult
+    if repairMode == .replacement {
+      result = try observeReplacementTextEntry(app: app, reader: &reader, requested: text, baseline: entryBaseline)
+    } else {
+      result = try verifyAppendTextEntryWithRepairIfNeeded(app: app, reader: &reader, expectedText: expectedText)
+    }
     logTextEntryPhase(
       commandId: commandId,
       phase: "verify",
       startedAt: verifyStartedAt,
-      chars: characters.count,
+      chars: text.count,
       mode: repairMode
     )
     logTextEntryPhase(commandId: commandId, phase: "total", startedAt: totalStartedAt, chars: text.count, mode: repairMode)
@@ -398,15 +397,59 @@ extension RunnerTests {
     }
   }
 
-  private func verifyTextEntryWithRepairIfNeeded(
+  private func observeReplacementTextEntry(
     app: XCUIApplication,
-    target: TextEntryTarget,
-    expectedText: String?,
-    repairMode: TextTypingRepairMode
-  ) -> TextEntryResult {
-    let initialResult = verifyTextEntry(
-      app: app,
-      target: target,
+    reader: inout TextEntryReader,
+    requested: String,
+    baseline: TextEntryObservation?
+  ) throws -> TextEntryResult {
+    var confirmation = ReplacementTextEntryConfirmation(requested: requested, baseline: baseline, startedAt: Date())
+    while true {
+      guard let input = try reader.input() else {
+        let target = reader.target
+        let inputIsGone = try boundTextEntryInputIsGone(app: app, target: target)
+        let failure: TextEntryFailure? = target.boundIdentity != nil && !inputIsGone
+          ? .commitNotObserved : nil
+        if target.boundIdentity != nil && failure == nil {
+          NSLog("AGENT_DEVICE_RUNNER_TEXT_ENTRY_INPUT_REMOVED_AFTER_DELIVERY")
+        }
+        return TextEntryResult(verified: nil, repaired: false, expectedText: requested, observedText: nil, failure: failure)
+      }
+      guard let observed = textEntryObservation(for: input) else {
+        return TextEntryResult(verified: nil, repaired: false, expectedText: requested, observedText: nil)
+      }
+      if let result = confirmation.observe(observed, at: Date()) {
+        if result.unconfirmed != nil {
+          NSLog("AGENT_DEVICE_RUNNER_TEXT_ENTRY_UNCONFIRMED expectedLength=%d observedLength=%d repaired=0", requested.count, observed.value.count)
+        }
+        return result
+      }
+      reader.dispatch { sleepFor(TextEntryTiming.pollInterval) }
+    }
+  }
+
+  private func verifyAppendTextEntryWithRepairIfNeeded(
+    app: XCUIApplication,
+    reader: inout TextEntryReader,
+    expectedText: String?
+  ) throws -> TextEntryResult {
+    if try reader.input() == nil, reader.target.boundIdentity != nil {
+      guard try boundTextEntryInputIsGone(app: app, target: reader.target) else {
+        return TextEntryResult(
+          verified: nil,
+          repaired: false,
+          expectedText: expectedText,
+          observedText: nil,
+          failure: .commitNotObserved
+        )
+      }
+      // Every character was delivered and the app then removed the input, as an auto-submitting
+      // code field does. Its value can no longer be read back.
+      NSLog("AGENT_DEVICE_RUNNER_TEXT_ENTRY_INPUT_REMOVED_AFTER_DELIVERY")
+      return TextEntryResult(verified: nil, repaired: false, expectedText: expectedText, observedText: nil)
+    }
+    let initialResult = try verifyTextEntry(
+      reader: &reader,
       expectedText: expectedText,
       repaired: false
     )
@@ -416,34 +459,50 @@ extension RunnerTests {
     else {
       return initialResult
     }
-    guard shouldRepairTextEntry(
-      app: app,
-      target: target,
-      expectedText: expectedText,
-      repairMode: repairMode
+    guard try shouldRepairAppendTextEntry(
+      reader: &reader,
+      expectedText: expectedText
     ) else {
-      return verifyTextEntry(
-        app: app,
-        target: target,
+      return try verifyTextEntry(
+        reader: &reader,
+        expectedText: expectedText,
+        repaired: false
+      )
+    }
+    guard Self.textEntryRepairCanTarget(boundIdentity: reader.target.boundIdentity) else {
+      NSLog("AGENT_DEVICE_RUNNER_TEXT_ENTRY_REPAIR_REFUSED reason=unidentified-input")
+      return try verifyTextEntry(
+        reader: &reader,
         expectedText: expectedText,
         repaired: false
       )
     }
 
-    guard let repairTarget = resolveTextEntryElement(app: app, target: target) else {
+    guard let repairTarget = try reader.input() else {
       return initialResult
     }
-    let observedText = editableTextValue(for: repairTarget) ?? ""
+    let observedText = editableTextValue(for: repairTarget.attributes) ?? ""
     NSLog(
       "AGENT_DEVICE_RUNNER_REPAIR_TEXT_ENTRY expectedLength=%d observedLength=%d",
       expectedText.count,
       observedText.count
     )
-    clearTextInput(repairTarget)
-    repairTarget.typeText(expectedText)
-    return verifyTextEntry(
-      app: app,
-      target: target.withElement(repairTarget),
+    if let failure = try clearTextInput(app: app, reader: &reader) {
+      return TextEntryResult(verified: nil, repaired: false, expectedText: expectedText, observedText: nil, failure: failure)
+    }
+    // An input the clear removed or let another take the place of has nowhere for the repair to go.
+    guard let input = try reader.input() else {
+      return TextEntryResult(
+        verified: nil,
+        repaired: false,
+        expectedText: expectedText,
+        observedText: nil,
+        failure: .commitNotObserved
+      )
+    }
+    reader.dispatch { input.element.typeText(expectedText) }
+    return try verifyTextEntry(
+      reader: &reader,
       expectedText: expectedText,
       repaired: true
     )
@@ -453,24 +512,27 @@ extension RunnerTests {
   }
 
   private func verifyTextEntry(
-    app: XCUIApplication,
-    target: TextEntryTarget,
+    reader: inout TextEntryReader,
     expectedText: String?,
     repaired: Bool
-  ) -> TextEntryResult {
-    let targetElement = resolveTextEntryElement(app: app, target: target)
+  ) throws -> TextEntryResult {
+    let targetInput = try reader.input()
     guard let expectedText else {
       return TextEntryResult(
         verified: nil,
         repaired: repaired,
         expectedText: nil,
-        observedText: editableTextValue(for: targetElement)
+        observedText: editableTextValue(for: targetInput?.attributes)
       )
     }
-    guard let observedText = editableTextValue(for: targetElement) else {
+    guard let observedText = editableTextValue(for: targetInput?.attributes) else {
       return TextEntryResult(verified: nil, repaired: repaired, expectedText: expectedText, observedText: nil)
     }
-    guard textEntryValueMatchesExpected(targetElement, observedText: observedText, expectedText: expectedText) else {
+    guard textEntryValueMatchesExpected(
+      targetInput?.attributes.elementType,
+      observedText: observedText,
+      expectedText: expectedText
+    ) else {
       return TextEntryResult(
         verified: false,
         repaired: repaired,
@@ -481,13 +543,14 @@ extension RunnerTests {
     let stableDeadline = Date().addingTimeInterval(TextEntryTiming.verificationStabilityWindow)
     var latestObservedText = observedText
     while Date() < stableDeadline {
-      sleepFor(TextEntryTiming.pollInterval)
-      guard let nextObservedText = editableTextValue(for: resolveTextEntryElement(app: app, target: target)) else {
+      reader.dispatch { sleepFor(TextEntryTiming.pollInterval) }
+      let nextInput = try reader.input()
+      guard let nextObservedText = editableTextValue(for: nextInput?.attributes) else {
         return TextEntryResult(verified: nil, repaired: repaired, expectedText: expectedText, observedText: nil)
       }
       latestObservedText = nextObservedText
       guard textEntryValueMatchesExpected(
-        resolveTextEntryElement(app: app, target: target),
+        nextInput?.attributes.elementType,
         observedText: nextObservedText,
         expectedText: expectedText
       ) else {
@@ -508,25 +571,17 @@ extension RunnerTests {
   }
 
   private func textEntryValueMatchesExpected(
-    _ element: XCUIElement?,
+    _ elementType: XCUIElement.ElementType?,
     observedText: String,
     expectedText: String
   ) -> Bool {
     if observedText == expectedText {
       return true
     }
-    guard hasTextEntrySubmitSuffix(expectedText), element?.elementType != .textView else {
+    guard elementType != .textView else {
       return false
     }
-    var submittedText = expectedText
-    while hasTextEntrySubmitSuffix(submittedText) {
-      submittedText.removeLast()
-    }
-    return observedText == submittedText
-  }
-
-  private func hasTextEntrySubmitSuffix(_ text: String) -> Bool {
-    text.hasSuffix("\n") || text.hasSuffix("\r")
+    return observedText == Self.textEntryRequestWithoutSubmitKeys(expectedText)
   }
 
   private func expectedTextEntryValue(
@@ -547,67 +602,62 @@ extension RunnerTests {
     }
   }
 
-  private func shouldRepairTextEntry(
-    app: XCUIApplication,
-    target: TextEntryTarget,
-    expectedText: String,
-    repairMode: TextTypingRepairMode
-  ) -> Bool {
+  private func shouldRepairAppendTextEntry(
+    reader: inout TextEntryReader,
+    expectedText: String
+  ) throws -> Bool {
 #if os(iOS)
     var latestObservedText: String?
+    var latestElementType: XCUIElement.ElementType?
     let deadline = Date().addingTimeInterval(TextEntryTiming.verificationStabilityWindow)
     repeat {
-      guard let observedText = editableTextValue(for: resolveTextEntryElement(app: app, target: target)) else {
+      let input = try reader.input()
+      guard let observedText = editableTextValue(for: input?.attributes) else {
         return false
       }
+      latestElementType = input?.attributes.elementType
       if textEntryValueMatchesExpected(
-        resolveTextEntryElement(app: app, target: target),
+        latestElementType,
         observedText: observedText,
         expectedText: expectedText
       ) {
         return false
       }
       latestObservedText = observedText
-      if !isRepairableTextEntryMismatch(
+      if !isRepairableAppendTextEntryMismatch(
         observedText: observedText,
-        expectedText: expectedText,
-        repairMode: repairMode
+        expectedText: expectedText
       ) {
         return false
       }
-      sleepFor(TextEntryTiming.pollInterval)
+      reader.dispatch { sleepFor(TextEntryTiming.pollInterval) }
     } while Date() < deadline
 
     guard let latestObservedText else {
       return false
     }
     guard !textEntryValueMatchesExpected(
-      resolveTextEntryElement(app: app, target: target),
+      latestElementType,
       observedText: latestObservedText,
       expectedText: expectedText
     ) else {
       return false
     }
-    return isRepairableTextEntryMismatch(
+    return isRepairableAppendTextEntryMismatch(
       observedText: latestObservedText,
-      expectedText: expectedText,
-      repairMode: repairMode
+      expectedText: expectedText
     )
 #else
     return false
 #endif
   }
 
-  private func isRepairableTextEntryMismatch(
+  private func isRepairableAppendTextEntryMismatch(
     observedText: String,
-    expectedText: String,
-    repairMode: TextTypingRepairMode
+    expectedText: String
   ) -> Bool {
     guard observedText != expectedText else {
       return false
-    }
-    if repairMode == .replacement {
-      return true
     }
     return observedText.isEmpty || isLikelyDroppedCharacterTextEntryMismatch(
       observedText: observedText,
@@ -623,13 +673,6 @@ extension RunnerTests {
     guard missingCharacterCount <= max(2, expectedText.count / 4) else {
       return false
     }
-    var expectedIndex = expectedText.startIndex
-    for character in observedText {
-      guard let matchIndex = expectedText[expectedIndex...].firstIndex(of: character) else {
-        return false
-      }
-      expectedIndex = expectedText.index(after: matchIndex)
-    }
-    return true
+    return Self.isOrderedSubsequence(observedText, of: expectedText)
   }
 }

@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import { deviceIdentity, type DeviceInfo } from '@agent-device/kernel/device';
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, DURABLE_RESOURCE_REASONS } from '@agent-device/kernel/errors';
 import {
   AUDIO_PROBE_RESOURCE_KIND,
   type AudioProbeCompletion,
@@ -16,6 +16,7 @@ import type {
 } from '@agent-device/contracts/audio-probe-runtime-host';
 import {
   isConfirmedCleanup,
+  createRetryableCleanup,
   type CleanupOutcome,
   type FinishOutcome,
   type ReattachOutcome,
@@ -111,8 +112,6 @@ function createHostAudioProbeLiveHandle(
   process: HostAudioCaptureProcess,
 ): AudioProbeLiveHandle {
   let finish: Promise<FinishOutcome<AudioProbeCompletion>> | undefined;
-  let cleanup: Promise<CleanupOutcome> | undefined;
-  let disposal: Promise<void> | undefined;
   // The terminal result must stay observed: without it, a helper that dies after publishing a
   // `running` checkpoint would read as running forever and stop would fabricate a normal
   // completion. Only a terminal `stopped` publication outranks an observed exit — the helper
@@ -139,13 +138,13 @@ function createHostAudioProbeLiveHandle(
         result: finalizeStatus(snapshot, beforeStop, 'stopped'),
       } as const;
     })());
-  const forceCleanup = () =>
-    (cleanup ??= finish
+  const clean = () =>
+    finish
       ? finish.then(
           async () => ({ status: 'cleaned' }) as const,
           async () => await terminateForCleanup(process),
         )
-      : terminateForCleanup(process));
+      : terminateForCleanup(process);
   return Object.freeze({
     inspect: () => snapshot,
     status: async () => {
@@ -155,11 +154,7 @@ function createHostAudioProbeLiveHandle(
       return status ?? finalizeStatus(snapshot, undefined, 'not-started');
     },
     finish: finishProbe,
-    forceCleanup,
-    [Symbol.asyncDispose]: async () => {
-      disposal ??= forceCleanup().then(assertConfirmedAudioProbeCleanup);
-      await disposal;
-    },
+    ...createRetryableCleanup(clean, assertConfirmedAudioProbeCleanup),
   });
 }
 
@@ -189,22 +184,23 @@ async function terminateForCleanup(process: HostAudioCaptureProcess): Promise<Cl
   } catch (error) {
     return {
       status: 'cleanup-pending',
-      reason: 'cleanup-unconfirmed',
+      reason: DURABLE_RESOURCE_REASONS.cleanupUnconfirmed.reason,
       message: error instanceof Error ? error.message : 'Audio probe termination failed',
     };
   }
 }
 
-function assertConfirmedAudioProbeCleanup(outcome: CleanupOutcome): void {
+function assertConfirmedAudioProbeCleanup(outcome: CleanupOutcome, cause?: unknown): void {
   if (isConfirmedCleanup(outcome)) return;
   throw new AppError(
     'COMMAND_FAILED',
     outcome.message ?? 'Audio probe cleanup could not be confirmed',
     {
       reason: outcome.reason,
-      retriable: outcome.reason !== 'ownership-fence-lost',
+      retriable: outcome.reason !== DURABLE_RESOURCE_REASONS.ownershipFenceLost.reason,
       hint: 'Keep audio-probe.resource.json and retry stop through its exact runtime owner.',
     },
+    cause,
   );
 }
 

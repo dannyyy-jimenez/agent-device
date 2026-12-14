@@ -1,10 +1,32 @@
+export type {
+  AccessibilityAuditInput,
+  AccessibilityAuditRuntimeOperations,
+  AuditChecks,
+  AuditContext,
+  AuditFinding,
+  NativeAuditFinding,
+  IosNativeAuditType,
+  AuditFindingKind,
+  AuditNameDetail,
+  AuditResult,
+  AuditScreenReaderOrder,
+  AuditScreenReaderWindowOrder,
+  AuditSeverity,
+  AuditSizeDetail,
+  AuditSizeUnit,
+  AuditSnapshotCommandResult,
+} from '../audit.ts';
 export type { DiffSnapshotCommandResult, SnapshotDiffLine, SnapshotDiffSummary } from '../diff.ts';
 export {
   RETIRED_SCREENSHOT_MAX_SIZE,
   SCREENSHOT_ACTION_FLAG_KEYS,
+  SCREENSHOT_CAPTURE_BACKENDS,
   SCREENSHOT_COMMAND_FLAG_KEYS,
   SCREENSHOT_CROP_REASONS,
+  SCREENSHOT_FULLSCREEN_REASONS,
   SCREENSHOT_SCALE_LIMITS,
+  SCREENSHOT_SCREEN_MASKS,
+  readScreenshotScreenMask,
   SCREENSHOT_SPECIFIC_FLAG_DEFINITIONS,
   appendScreenshotScriptFlags,
   readScreenshotScriptFlag,
@@ -16,8 +38,11 @@ export {
   validateScreenshotScale,
 } from '../screenshot.ts';
 export type {
+  ScreenshotCaptureBackend,
   ScreenshotCropReason,
+  ScreenshotScreenMask,
   ScreenshotDispatchFlags,
+  ScreenshotFullscreenReason,
   ScreenshotPublicOptions,
   ScreenshotRequestFlags,
   ScreenshotRuntimeFlags,
@@ -26,6 +51,8 @@ export type {
 export {
   publicSnapshotCaptureAnnotations,
   readSerializedSnapshotCaptureAnnotations,
+  readSnapshotQualityNotes,
+  readSnapshotObservation,
   snapshotCaptureAnnotationsFrom,
 } from '../snapshot-capture-annotations.ts';
 export type {
@@ -50,21 +77,32 @@ export type {
 export type {
   AndroidSnapshotBackendMetadata,
   BackendSnapshotOptions,
-  BackendSnapshotResult,
   FindLocator,
+  InteractorSnapshotCapture,
   ScreenshotResultData,
 } from '../snapshot-types.ts';
 export {
+  assertSnapshotScreenOrigin,
+  attachSnapshotViewportEvidence,
+  copySnapshotViewportEvidence,
+  attachSnapshotTextInputGeometry,
+  readSnapshotTextInputGeometry,
   attachSnapshotClickabilityEvidence,
   attachSnapshotOcclusionContextEvidence,
+  attachSnapshotScreenReaderOrderEvidence,
   copySnapshotClickabilityEvidence,
+  copySnapshotScreenReaderOrderEvidence,
   readSnapshotClickabilityEvidence,
   readSnapshotOcclusionContextEvidence,
+  readSnapshotScreenReaderOrderEvidence,
 } from '../snapshot-private-evidence.ts';
 export type {
+  SnapshotTextInputGeometry,
   AndroidSiblingOrderEvidence,
   SnapshotClickabilityEvidence,
   SnapshotOcclusionContextEvidence,
+  SnapshotScreenReaderOrderEvidence,
+  SnapshotScreenReaderOrderSource,
 } from '../snapshot-private-evidence.ts';
 export { readViewportDimensions } from '../viewport.ts';
 export type { ViewportCommandResult } from '../viewport.ts';

@@ -28,8 +28,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 env:
   # Entry script and node flags are separate on purpose: one variable cannot
@@ -45,19 +45,32 @@ env:
 jobs:
   differential-ios:
     name: iOS Conformance Differential
-    runs-on: macos-26
+    runs-on: blacksmith-6vcpu-macos-26${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 90
     env:
       IOS_RUNTIME_VERSION: '26.2'
       AGENT_DEVICE_XCUITEST_ARCHS: 'arm64'
       AGENT_DEVICE_STATE_DIR: ${{ github.workspace }}/.tmp/agent-device-state
       AGENT_DEVICE_IOS_RUNNER_DERIVED_PATH: ${{ github.workspace }}/.tmp/ios-runner-derived
+      # A bounded simctl call that times out (e.g. the launchApp clearState
+      # terminate, #3944) reports only "xcrun timed out". The exec trace keeps
+      # every host subprocess's spawn, deadline, exit and close in the session
+      # diagnostics, so the uploaded run shows which call stalled and for how long.
+      AGENT_DEVICE_EXEC_TRACE: '1'
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Setup toolchain
         uses: ./.github/actions/setup-node-pnpm
+
+      - name: Build and install the workspace Maestro plugin
+        run: |
+          pnpm --filter @agent-device/maestro build
+          pnpm --filter @agent-device/replay build
+          export AGENT_DEVICE_HOME="$RUNNER_TEMP/agent-device-maestro-home"
+          node --experimental-strip-types scripts/install-workspace-replay-plugins.ts
+          echo "AGENT_DEVICE_HOME=$AGENT_DEVICE_HOME" >> "$GITHUB_ENV"
 
       - name: Restore and build iOS XCTest runner
         uses: ./.github/actions/setup-apple-runner-build
@@ -112,19 +125,13 @@ jobs:
           curl -fsSL "https://get.maestro.mobile.dev" | bash
           echo "$HOME/.maestro/bin" >> "$GITHUB_PATH"
 
+      # Asserts what `maestro --version` actually reports against the same pin layers 1-2 use.
+      # The probe lives in scripts/maestro-conformance so its failure keeps the command's exit,
+      # stdout and stderr as bounded diagnostics and names which of command failure,
+      # missing/unparseable version, or a genuine mismatch it saw (#4455). It fails closed: only a
+      # reported version equal to the pin gets the differential to run.
       - name: Verify the Maestro CLI matches the oracle pin
-        run: |
-          set -euo pipefail
-          EXPECTED=$(node -p "require('./scripts/maestro-conformance/pinned-upstream.json').version")
-          # `maestro --version` can print notices (e.g. the analytics banner)
-          # around the version, so match the semver line rather than the whole
-          # output. Empty ACTUAL fails the comparison below, as it should.
-          ACTUAL=$(maestro --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | tail -1 || true)
-          echo "expected=$EXPECTED actual=$ACTUAL"
-          if [ "$ACTUAL" != "$EXPECTED" ]; then
-            echo "::error::Layer-3 Maestro CLI is $ACTUAL but the oracle pins $EXPECTED. A differential against a different Maestro proves nothing about the pinned behavior."
-            exit 1
-          fi
+        run: node scripts/maestro-conformance/verify-cli-version.mjs
 
       # --trace-root lets the runner find agent-device's replay-timing.ndjson and
       # assert engine-side invariants (e.g. the settle loop latches instead of
@@ -171,3 +178,18 @@ jobs:
             .tmp/conformance-differential/differential-report.json
             .agent-device/**/replay-timing.ndjson
           if-no-files-found: ignore
+
+      # An infrastructure failure on either engine leaves its evidence outside
+      # the report: agent-device's daemon and session diagnostics, and Maestro's
+      # own per-run log (e.g. its driver startup timeout). The step above keeps
+      # the report and replay-timing.ndjson, which the invariants are computed
+      # from; this one keeps the daemon's sessions/** with the exec trace.
+      - name: Upload engine diagnostics
+        if: always()
+        uses: ./.github/actions/upload-agent-device-artifacts
+        with:
+          artifact-name: conformance-differential-ios-diagnostics
+          agent-state-dir: ${{ env.AGENT_DEVICE_STATE_DIR }}
+          runner-derived-path: ${{ env.AGENT_DEVICE_IOS_RUNNER_DERIVED_PATH }}
+          additional-paths: |
+            ~/.maestro/tests/**

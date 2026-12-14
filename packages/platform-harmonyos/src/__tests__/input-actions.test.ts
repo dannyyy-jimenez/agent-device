@@ -2,17 +2,18 @@ import assert from 'node:assert/strict';
 import { beforeEach, test, vi } from 'vitest';
 import type { GesturePlan } from '@agent-device/contracts/gesture-plan-types';
 import type { DeviceInfo } from '@agent-device/kernel/device';
+import { createHarmonyHdcRunnerStub } from '../toolbox.fixtures.ts';
 
-const { runHarmonyHdc, sleep, readHarmonyGestureViewport, invalidateHarmonyGestureViewport } =
-  vi.hoisted(() => ({
-    runHarmonyHdc: vi.fn(),
-    sleep: vi.fn(),
-    readHarmonyGestureViewport: vi.fn(),
-    invalidateHarmonyGestureViewport: vi.fn(),
-  }));
+const { sleep, readHarmonyGestureViewport, invalidateHarmonyGestureViewport } = vi.hoisted(() => ({
+  sleep: vi.fn(async (_milliseconds: number) => undefined),
+  readHarmonyGestureViewport: vi.fn(),
+  invalidateHarmonyGestureViewport: vi.fn(),
+}));
 
-vi.mock('../hdc.ts', () => ({ runHarmonyHdc }));
-vi.mock('@agent-device/host-kit/retry', () => ({ sleep }));
+// The one timer this family owns paces one HDC write after another. It is the plain Node timer rather
+// than the host-kit retry scope's, whose module the plugin would bundle with its own diagnostic store,
+// so the suite stands it in here.
+vi.mock('node:timers/promises', () => ({ setTimeout: sleep }));
 vi.mock('../snapshot.ts', () => ({
   readHarmonyGestureViewport,
   invalidateHarmonyGestureViewport,
@@ -42,38 +43,44 @@ const DEVICE: DeviceInfo = {
   booted: true,
 };
 
+let hdc: ReturnType<typeof createHarmonyHdcRunnerStub>;
+
 beforeEach(() => {
-  runHarmonyHdc.mockReset();
+  hdc = createHarmonyHdcRunnerStub();
   sleep.mockReset();
   readHarmonyGestureViewport.mockReset();
   invalidateHarmonyGestureViewport.mockReset();
 });
 
-test('HarmonyOS input primitives use the documented uiInput command names', async () => {
-  await pressHarmony(DEVICE, 10, 20);
-  await doubleClickHarmony(DEVICE, 11, 21);
-  await longPressHarmony(DEVICE, 12, 22);
-  await typeHarmony(DEVICE, 'hello', 25);
-  await fillHarmony(DEVICE, 13, 23, 'world', 50);
-  await backHarmony(DEVICE);
-  await homeHarmony(DEVICE);
-  await appSwitcherHarmony(DEVICE);
-  await pressHarmonyKeyboardKey(DEVICE, 'Enter');
+/** The shell words of every HDC call the module made. */
+function shellWords(): readonly (readonly unknown[])[] {
+  return hdc.calls.map((call) => call.args);
+}
 
-  assert.deepEqual(
-    runHarmonyHdc.mock.calls.map(([, args]) => args),
-    [
-      ['shell', 'uitest', 'uiInput', 'click', '10', '20'],
-      ['shell', 'uitest', 'uiInput', 'doubleClick', '11', '21'],
-      ['shell', 'uitest', 'uiInput', 'longClick', '12', '22'],
-      ['shell', 'uitest', 'uiInput', 'text', 'hello'],
-      ['shell', 'uitest', 'uiInput', 'inputText', '13', '23', 'world'],
-      ['shell', 'uitest', 'uiInput', 'keyEvent', 'Back'],
-      ['shell', 'uitest', 'uiInput', 'keyEvent', 'Home'],
-      ['shell', 'uitest', 'uiInput', 'keyEvent', 'Recent'],
-      ['shell', 'uitest', 'uiInput', 'keyEvent', 'Enter'],
-    ],
-  );
+test('HarmonyOS input primitives use the documented uiInput command names', async () => {
+  await pressHarmony(hdc, DEVICE, 10, 20);
+  await doubleClickHarmony(hdc, DEVICE, 11, 21);
+  await longPressHarmony(hdc, DEVICE, 12, 22);
+  await typeHarmony(hdc, DEVICE, 'hello', 25);
+  await fillHarmony(hdc, DEVICE, 13, 23, 'world', 50);
+  await backHarmony(hdc, DEVICE);
+  await homeHarmony(hdc, DEVICE);
+  await appSwitcherHarmony(hdc, DEVICE);
+  await pressHarmonyKeyboardKey(hdc, DEVICE, 'Enter');
+
+  assert.deepEqual(shellWords(), [
+    ['uitest', 'uiInput', 'click', 10, 20],
+    ['uitest', 'uiInput', 'doubleClick', 11, 21],
+    ['uitest', 'uiInput', 'longClick', 12, 22],
+    ['uitest', 'uiInput', 'text', 'hello'],
+    ['uitest', 'uiInput', 'inputText', 13, 23, 'world'],
+    ['uitest', 'uiInput', 'keyEvent', 'Back'],
+    ['uitest', 'uiInput', 'keyEvent', 'Home'],
+    ['uitest', 'uiInput', 'keyEvent', 'Recent'],
+    ['uitest', 'uiInput', 'keyEvent', 'Enter'],
+  ]);
+  // Every call went to the one device this interactor was created for.
+  assert.deepEqual([...new Set(hdc.calls.map((call) => call.target))], ['harmony-1']);
   assert.deepEqual(sleep.mock.calls, [[25], [50]]);
   assert.deepEqual(invalidateHarmonyGestureViewport.mock.calls, [[DEVICE], [DEVICE], [DEVICE]]);
 });
@@ -81,19 +88,18 @@ test('HarmonyOS input primitives use the documented uiInput command names', asyn
 test('HarmonyOS scroll derives a viewport-aware swipe plan', async () => {
   readHarmonyGestureViewport.mockResolvedValue({ x: 0, y: 0, width: 100, height: 200 });
 
-  const plan = await scrollHarmony(DEVICE, 'down', { amount: 0.5, durationMs: 456 });
+  const plan = await scrollHarmony(hdc, DEVICE, 'down', { amount: 0.5, durationMs: 456 });
 
   assert.equal(plan.direction, 'down');
-  assert.deepEqual(runHarmonyHdc.mock.calls[0]?.[1], [
-    'shell',
+  assert.deepEqual(hdc.calls[0]?.args, [
     'uitest',
     'uiInput',
     'swipe',
-    String(plan.x1),
-    String(plan.y1),
-    String(plan.x2),
-    String(plan.y2),
-    '456',
+    plan.x1,
+    plan.y1,
+    plan.x2,
+    plan.y2,
+    456,
   ]);
 });
 
@@ -115,7 +121,7 @@ test('HarmonyOS gestures lower a single trajectory and reject multi-touch', asyn
     ],
   };
 
-  const result = await performHarmonyGesture(DEVICE, singlePlan);
+  const result = await performHarmonyGesture(hdc, DEVICE, singlePlan);
 
   assert.deepEqual(result, {
     backend: 'harmonyos-hdc-uiinput',
@@ -123,22 +129,12 @@ test('HarmonyOS gestures lower a single trajectory and reject multi-touch', asyn
     velocity: 256,
     viewport: singlePlan.viewport,
   });
-  assert.deepEqual(runHarmonyHdc.mock.calls[0]?.[1], [
-    'shell',
-    'uitest',
-    'uiInput',
-    'fling',
-    '10',
-    '20',
-    '90',
-    '120',
-    '256',
-  ]);
+  assert.deepEqual(hdc.calls[0]?.args, ['uitest', 'uiInput', 'fling', 10, 20, 90, 120, 256]);
   await assert.rejects(
     () =>
-      performHarmonyGesture(DEVICE, {
+      performHarmonyGesture(hdc, DEVICE, {
         ...singlePlan,
-        topology: 'two',
+        topology: 'multi',
         intent: 'pinch',
         pointers: [singlePlan.pointers[0], { ...singlePlan.pointers[0], pointerId: 1 }],
       }),

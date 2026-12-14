@@ -1,4 +1,5 @@
-import type { SnapshotState } from '@agent-device/kernel/snapshot';
+import type { AndroidSnapshotBackendMetadata } from '@agent-device/contracts/capture';
+import type { SnapshotState } from '@agent-device/contracts/snapshot-model';
 import type {
   SnapshotFreshnessAttempt,
   SnapshotFreshnessReason,
@@ -19,6 +20,30 @@ export const ANDROID_COMPARISON_BASELINE_MAX_AGE_MS = 5_000;
 export const ANDROID_FRESHNESS_RETRY_BUDGET_MS = 1_500;
 export const ANDROID_FRESHNESS_RETRY_DELAYS_MS = [250, 400, 600] as const;
 
+// The fewest identified nodes (label, value, or identifier) a tree can carry and still count as a
+// settled destination while naming only names the baseline already carried. A narrower capture of
+// the SAME screen legitimately drops below the count ratio and keeps only known names (the
+// interactive filter hides the text a broad baseline kept), and at the 20% ratio upward it clears
+// this floor, so steady-state captures keep paying no retries. The mid-transition dumps #4105
+// caught (one leftover label) sit far below both bounds.
+const ANDROID_SETTLED_MINIMAL_DESTINATION_MIN_IDENTIFIED_NODES = 4;
+
+/**
+ * Whether the helper proved this capture a complete read of the current hierarchy: it cleared the
+ * platform node cache first, read a root, truncated nothing, and serialized every listed window
+ * root. Captures without this proof can agree with each other on a stale tree.
+ */
+export function provesFreshAndroidTraversal(
+  metadata: AndroidSnapshotBackendMetadata | undefined,
+): boolean {
+  return (
+    metadata?.cacheInvalidated === true &&
+    metadata.rootPresent === true &&
+    metadata.helperTruncated === false &&
+    metadata.missingRootWindowTypes?.length === 0
+  );
+}
+
 export function isNavigationSensitiveAction(command: string): boolean {
   // Keep this set intentionally narrow. `type`, `fill`, and generic `swipe` happen far more
   // often than real route changes, so marking freshness for them would add retry latency to
@@ -28,9 +53,12 @@ export function isNavigationSensitiveAction(command: string): boolean {
 
 /**
  * Route signature of an Android snapshot, from the fields the Android backend actually carries.
- * The helper serializes no `role`, `selected`, `checked` or `long-clickable` (declared residue,
- * #1832), so a signature keying on them would compare constants and claim discrimination it does
- * not have.
+ * The helper serializes no `role` (declared residue, #1832), so a signature keying on it
+ * would compare constants and claim discrimination it does not have. `selected`
+ * and `checked` are left out as a judgement call rather than an inability: a tab-bar tap flips
+ * selection on two nodes and a toggle tap flips one checked state, which the 90%-identical
+ * threshold below absorbs at every tree size this check runs on, so keying on them would only add
+ * capture retries.
  */
 export function buildSnapshotSignatures(nodes: SnapshotState['nodes']): string[] {
   return nodes.map((node) =>
@@ -84,8 +112,10 @@ export function androidFreshnessReason(
   }
 
   if (isLikelyStaleSnapshotDrop(window.baselineCount, attempt.snapshot.nodes.length)) {
-    return !hasMeaningfulSnapshotContent(attempt.snapshot) ? 'sharp-drop' : null;
+    return androidSharpDropReason(attempt.snapshot.nodes, window.baselineContent);
   }
+
+  if (attempt.cacheInvalidated === true) return null;
 
   return window.routeComparable &&
     isNavigationSensitiveAction(window.action) &&
@@ -94,14 +124,53 @@ export function androidFreshnessReason(
     : null;
 }
 
-function hasMeaningfulSnapshotContent(snapshot: SnapshotState): boolean {
-  return snapshot.nodes.some(
-    (node) =>
-      node.hittable === true ||
-      Boolean(node.label?.trim()) ||
-      Boolean(node.value?.trim()) ||
-      Boolean(node.identifier?.trim()),
-  );
+function androidSharpDropReason(
+  nodes: SnapshotState['nodes'],
+  baselineContent: readonly string[],
+): 'sharp-drop' | null {
+  const names = buildSnapshotIdentifiedContent(nodes);
+  // Icon-only destinations can have hittable controls without any names.
+  if (names.length === 0) {
+    return nodes.some((node) => node.hittable === true) ? null : 'sharp-drop';
+  }
+  const known = new Set(baselineContent);
+  if (names.some((name) => !known.has(name))) return null;
+  // A tree that names too little of itself may be mid-transition (#4105). The floor counts the
+  // nodes that carry a name, not the tree's size: unnamed containers are what a transitioning
+  // hierarchy keeps while it loses its content, so counting them would let one leftover label
+  // plus three empty groups pass as a destination.
+  const identified = nodes.filter((node) => identifiesNode(node)).length;
+  return identified >= ANDROID_SETTLED_MINIMAL_DESTINATION_MIN_IDENTIFIED_NODES
+    ? null
+    : 'sharp-drop';
+}
+
+/**
+ * The names a tree carries: every node's trimmed label, value, and identifier. A capture's
+ * content is judged against a baseline's names by set membership, never by position or state,
+ * so the same control in a new place is the same name.
+ */
+export function buildSnapshotIdentifiedContent(nodes: SnapshotState['nodes']): string[] {
+  const names = new Set<string>();
+  for (const node of nodes) {
+    for (const name of nodeNames(node)) {
+      if (name) names.add(name);
+    }
+  }
+  return [...names];
+}
+
+/**
+ * The one predicate for "this node carries a name": the same trimmed label, value, or identifier
+ * that {@link buildSnapshotIdentifiedContent} collects. Both the name set and the identified-node
+ * count read it, so they can never disagree about which nodes are identified.
+ */
+function identifiesNode(node: SnapshotState['nodes'][number]): boolean {
+  return nodeNames(node).some((name) => name !== '');
+}
+
+function nodeNames(node: SnapshotState['nodes'][number]): string[] {
+  return [node.label, node.value, node.identifier].map((name) => name?.trim() ?? '');
 }
 
 export function isLikelySnapshotStuckOnPreviousRoute(

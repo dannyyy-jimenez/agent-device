@@ -3,12 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { PUBLIC_COMMANDS } from '@agent-device/command-registry/catalog';
+import { isAppleApplicationState } from '@agent-device/kernel/snapshot';
 import {
   assertElementText,
   assertElementTextAfterScrolling,
   assertFilesDiffer,
   assertJsonContains,
-  assertMp4File,
   assertNonEmptyFile,
   assertWaitText,
   capturePng,
@@ -24,7 +24,12 @@ const C = PUBLIC_COMMANDS;
 export async function assertLifecycleAndSystem(context: LiveContext): Promise<void> {
   const appState = await runStep(context, 'read fixture app state', ['appstate']);
   assert.equal(appState.json?.data?.appBundleId, context.appId, JSON.stringify(appState.json));
-  assert.equal(appState.json?.data?.source, 'session', JSON.stringify(appState.json));
+  // A live runner answers with the session app's state; without one the record alone answers.
+  const source = appState.json?.data?.source;
+  assert.ok(source === 'runner' || source === 'session', JSON.stringify(appState.json));
+  if (source === 'runner') {
+    assert.ok(isAppleApplicationState(appState.json?.data?.state), JSON.stringify(appState.json));
+  }
   assert.equal(appState.json?.data?.device_udid, context.udid, JSON.stringify(appState.json));
   verifyCommand(context, C.appState, 'typed appstate retains active session and fixture identity');
 
@@ -95,10 +100,12 @@ export async function assertLifecycleAndSystem(context: LiveContext): Promise<vo
   await assertElementText(context, 'id="automation-appearance"', 'dark');
   await runStep(context, 'restore light appearance', ['settings', 'appearance', 'light']);
   await assertElementText(context, 'id="automation-appearance"', 'light');
+  await assertTimeZoneRoundTrip(context);
+  await assertLocaleRoundTrip(context);
   verifyCommand(
     context,
     C.settings,
-    'permission reset/deny/grant and appearance dark/light all produce durable evidence',
+    'permission reset/deny/grant, appearance dark/light, time zone set/reset, and locale set/reset all produce durable evidence',
   );
 
   // XCUIDevice models physical device orientation, which is intentionally not
@@ -181,10 +188,7 @@ export async function assertLifecycleAndSystem(context: LiveContext): Promise<vo
   assert.equal(rawFixtureControl.hittable, true, JSON.stringify(rawFixtureControl));
   assert.equal(rawFixtureControl.interactionBlocked, undefined, JSON.stringify(rawFixtureControl));
   assert.equal(rawSwitcherSurface.json?.data?.snapshotQuality?.backend, 'tree');
-  assert.ok(
-    Number(rawSwitcherSurface.json?.data?.snapshotDiagnostics?.stats?.backends?.xctest) > 0,
-    JSON.stringify(rawSwitcherSurface.json),
-  );
+  assert.ok(appleCaptureCount(rawSwitcherSurface) > 0, JSON.stringify(rawSwitcherSurface.json));
   const switcherPath = path.join(context.artifactDir, 'system-app-switcher.png');
   await capturePng(context, 'capture app switcher', switcherPath);
   assertFilesDiffer(homePath, switcherPath, 'app switcher should differ from Home');
@@ -252,6 +256,7 @@ export async function assertObservabilityAndArtifacts(context: LiveContext): Pro
 
   const logsStart = await runStep(context, 'start fixture log stream', ['logs', 'start']);
   assert.equal(logsStart.json?.data?.started, true, JSON.stringify(logsStart.json));
+  assert.equal(logsStart.json?.data?.relaunched, undefined, JSON.stringify(logsStart.json));
   assert.ok(fs.existsSync(String(logsStart.json?.data?.path)), JSON.stringify(logsStart.json));
   const logsPath = await runStep(context, 'inspect fixture log stream', ['logs', 'path']);
   assert.equal(logsPath.json?.data?.active, true, JSON.stringify(logsPath.json));
@@ -276,18 +281,6 @@ export async function assertObservabilityAndArtifacts(context: LiveContext): Pro
   assertNonEmptyFile(tracePath, 'trace');
   verifyCommand(context, C.trace, 'traced press produces a non-empty trace at the requested path');
 
-  const recordingPath = path.join(context.artifactDir, 'fixture.mp4');
-  await runStep(context, 'start screen recording', [
-    'record',
-    'start',
-    recordingPath,
-    '--hide-touches',
-  ]);
-  await runStep(context, 'record a visible mutation', ['press', 'id="automation-press"']);
-  await runStep(context, 'stop screen recording', ['record', 'stop']);
-  await assertMp4File(recordingPath);
-  verifyCommand(context, C.record, 'visible mutation produces a non-empty playable MP4');
-
   const batch = await runStep(context, 'run semantic read batch', [
     'batch',
     '--steps',
@@ -296,7 +289,7 @@ export async function assertObservabilityAndArtifacts(context: LiveContext): Pro
         command: 'get',
         input: {
           format: 'text',
-          target: { kind: 'selector', selector: 'id="automation-press"' },
+          selector: 'id="automation-press"',
         },
       },
       {
@@ -343,4 +336,35 @@ export async function assertObservabilityAndArtifacts(context: LiveContext): Pro
   assert.equal(reactNative.json?.data?.detected, false, JSON.stringify(reactNative.json));
   assert.equal(reactNative.json?.data?.dismissed, false, JSON.stringify(reactNative.json));
   verifyCommand(context, C.reactNative, 'Release fixture returns a typed no-overlay verdict');
+}
+
+/** Captures the session's Apple producers served: `backends` counts the producer of each capture. */
+function appleCaptureCount(result: { json?: any }): number {
+  const backends = result.json?.data?.snapshotDiagnostics?.stats?.backends ?? {};
+  return Number(backends['apple-runner'] ?? 0) + Number(backends['simulator-ax-bridge'] ?? 0);
+}
+
+/** Each write reports what it set, and reset reports what it cleared. */
+async function assertTimeZoneRoundTrip(context: LiveContext): Promise<void> {
+  const zone = await runStep(context, 'set Asia/Kolkata time zone', [
+    'settings',
+    'timezone',
+    'Asia/Kolkata',
+  ]);
+  assert.equal(zone.json?.data?.timeZone, 'Asia/Kolkata', JSON.stringify(zone.json));
+  const zoneReset = await runStep(context, 'reset time zone', ['settings', 'timezone', 'reset']);
+  assert.equal(
+    zoneReset.json?.data?.previousTimeZone,
+    'Asia/Kolkata',
+    JSON.stringify(zoneReset.json),
+  );
+}
+
+/** Each write reports what it set, and reset reports what it cleared. */
+async function assertLocaleRoundTrip(context: LiveContext): Promise<void> {
+  const locale = await runStep(context, 'set en_IN locale', ['settings', 'locale', 'en_IN']);
+  assert.equal(locale.json?.data?.locale, 'en-IN', JSON.stringify(locale.json));
+  const localeReset = await runStep(context, 'reset locale', ['settings', 'locale', 'reset']);
+  assert.equal(localeReset.json?.data?.locale, null, JSON.stringify(localeReset.json));
+  assert.equal(localeReset.json?.data?.previousLocale, 'en-IN', JSON.stringify(localeReset.json));
 }

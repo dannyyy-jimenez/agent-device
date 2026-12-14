@@ -1,12 +1,17 @@
 export {
   coerceExecResult,
+  commandHostEnvironment,
+  commandDeveloperDir,
   type CommandExecutorOverride,
   type ExecBackgroundOptions,
   type ExecBackgroundResult,
+  type ExecDetachedChannel,
   type ExecDetachedExit,
   execFailureDetails,
   type ExecOptions,
   type ExecResult,
+  type ExecStreamOptions,
+  isCommandTimeoutError,
   isExecutablePath,
   requireExecSuccess,
   resolveExecutableOverridePath,
@@ -19,6 +24,7 @@ export {
   runCmdSync,
   whichCmd,
   withCommandExecutorOverride,
+  withCommandHost,
   withoutCommandExecutorOverride,
 } from './internal/exec.ts';
-export { shellQuote, shellQuoteIfNeeded } from './internal/shell-quote.ts';
+export { EXEC_COMMAND_PHASE } from './internal/exec-trace.ts';

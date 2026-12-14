@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
-import { test } from 'vitest';
+import { expect, test } from 'vitest';
+import { createSnapshotVisibility } from '@agent-device/contracts/snapshot';
 import type { SnapshotNode } from '@agent-device/kernel/snapshot';
-import { evaluateIsPredicate, normalizeIsPositionals } from './predicates.ts';
+import {
+  checkIsPredicate,
+  evaluateIsPredicate,
+  IS_PREDICATE_REQUIRED_MESSAGE,
+  IS_PREDICATE_USAGE_HINT,
+  normalizeIsPositionals,
+} from './predicates.ts';
+import { resolveSnapshotRole } from '@agent-device/kernel/snapshot';
 
 test('normalizeIsPositionals keeps canonical predicate-first arguments untouched', () => {
   assert.deepEqual(normalizeIsPositionals(['visible', 'text=Zzznope']), [
@@ -50,6 +58,7 @@ test('focused predicate reads snapshot focus state', () => {
     index: 0,
     ref: 'e0',
     type: 'android.widget.Button',
+    kind: resolveSnapshotRole({ type: 'android.widget.Button' }),
     label: 'Play',
     focused: true,
   };
@@ -57,7 +66,7 @@ test('focused predicate reads snapshot focus state', () => {
   const result = evaluateIsPredicate({
     predicate: 'focused',
     node,
-    nodes: [node],
+    visibility: createSnapshotVisibility([node]),
     platform: 'android',
   });
 
@@ -71,6 +80,7 @@ test('visible predicate treats zero-height hittable Android nodes as hidden', ()
       index: 0,
       ref: 'e0',
       type: 'android.widget.FrameLayout',
+      kind: resolveSnapshotRole({ type: 'android.widget.FrameLayout' }),
       rect: { x: 0, y: 0, width: 400, height: 800 },
     },
     {
@@ -78,6 +88,7 @@ test('visible predicate treats zero-height hittable Android nodes as hidden', ()
       ref: 'e1',
       parentIndex: 0,
       type: 'android.widget.Button',
+      kind: resolveSnapshotRole({ type: 'android.widget.Button' }),
       identifier: 'tab-4',
       label: 'Tab 4',
       rect: { x: 0, y: 800, width: 100, height: 0 },
@@ -88,7 +99,7 @@ test('visible predicate treats zero-height hittable Android nodes as hidden', ()
   const result = evaluateIsPredicate({
     predicate: 'visible',
     node: nodes[1]!,
-    nodes,
+    visibility: createSnapshotVisibility(nodes),
     platform: 'android',
   });
 
@@ -101,12 +112,14 @@ test('visible predicate treats rectless hittable Android nodes as hidden', () =>
       index: 0,
       ref: 'e0',
       type: 'android.widget.FrameLayout',
+      kind: resolveSnapshotRole({ type: 'android.widget.FrameLayout' }),
       rect: { x: 0, y: 0, width: 400, height: 800 },
     },
     {
       index: 1,
       ref: 'e1',
       type: 'android.widget.Button',
+      kind: resolveSnapshotRole({ type: 'android.widget.Button' }),
       label: 'Library',
       hittable: true,
     },
@@ -115,7 +128,7 @@ test('visible predicate treats rectless hittable Android nodes as hidden', () =>
   const result = evaluateIsPredicate({
     predicate: 'visible',
     node: nodes[1]!,
-    nodes,
+    visibility: createSnapshotVisibility(nodes),
     platform: 'android',
   });
 
@@ -128,6 +141,7 @@ test('visible predicate uses visible Android ancestor geometry for rectless text
       index: 0,
       ref: 'e0',
       type: 'android.widget.FrameLayout',
+      kind: resolveSnapshotRole({ type: 'android.widget.FrameLayout' }),
       rect: { x: 0, y: 0, width: 400, height: 800 },
     },
     {
@@ -135,6 +149,7 @@ test('visible predicate uses visible Android ancestor geometry for rectless text
       ref: 'e1',
       parentIndex: 0,
       type: 'android.widget.Button',
+      kind: resolveSnapshotRole({ type: 'android.widget.Button' }),
       label: 'Library',
       rect: { x: 20, y: 100, width: 160, height: 80 },
       hittable: true,
@@ -144,6 +159,7 @@ test('visible predicate uses visible Android ancestor geometry for rectless text
       ref: 'e2',
       parentIndex: 1,
       type: 'android.widget.TextView',
+      kind: resolveSnapshotRole({ type: 'android.widget.TextView' }),
       label: 'Library',
       hittable: false,
     },
@@ -152,7 +168,7 @@ test('visible predicate uses visible Android ancestor geometry for rectless text
   const result = evaluateIsPredicate({
     predicate: 'visible',
     node: nodes[2]!,
-    nodes,
+    visibility: createSnapshotVisibility(nodes),
     platform: 'android',
   });
 
@@ -165,6 +181,7 @@ test('visible predicate treats Android nodes hidden from users as hidden', () =>
       index: 0,
       ref: 'e0',
       type: 'android.widget.Button',
+      kind: resolveSnapshotRole({ type: 'android.widget.Button' }),
       label: 'Drawer item',
       rect: { x: 0, y: 0, width: 200, height: 80 },
       hittable: true,
@@ -175,7 +192,7 @@ test('visible predicate treats Android nodes hidden from users as hidden', () =>
   const result = evaluateIsPredicate({
     predicate: 'visible',
     node: nodes[0]!,
-    nodes,
+    visibility: createSnapshotVisibility(nodes),
     platform: 'android',
   });
 
@@ -188,6 +205,7 @@ test('visible predicate does not use non-hittable Android layout ancestors for r
       index: 0,
       ref: 'e0',
       type: 'android.widget.FrameLayout',
+      kind: resolveSnapshotRole({ type: 'android.widget.FrameLayout' }),
       rect: { x: 0, y: 0, width: 1080, height: 2340 },
     },
     {
@@ -195,6 +213,7 @@ test('visible predicate does not use non-hittable Android layout ancestors for r
       ref: 'e1',
       parentIndex: 0,
       type: 'android.view.ViewGroup',
+      kind: resolveSnapshotRole({ type: 'android.view.ViewGroup' }),
       rect: { x: 0, y: 0, width: 816, height: 2340 },
       hittable: false,
     },
@@ -203,6 +222,7 @@ test('visible predicate does not use non-hittable Android layout ancestors for r
       ref: 'e2',
       parentIndex: 1,
       type: 'android.widget.Button',
+      kind: resolveSnapshotRole({ type: 'android.widget.Button' }),
       label: 'Albums',
       hittable: true,
     },
@@ -211,6 +231,7 @@ test('visible predicate does not use non-hittable Android layout ancestors for r
       ref: 'e3',
       parentIndex: 2,
       type: 'android.widget.TextView',
+      kind: resolveSnapshotRole({ type: 'android.widget.TextView' }),
       label: 'Albums',
       value: 'Albums',
     },
@@ -219,9 +240,162 @@ test('visible predicate does not use non-hittable Android layout ancestors for r
   const result = evaluateIsPredicate({
     predicate: 'visible',
     node: nodes[3]!,
-    nodes,
+    visibility: createSnapshotVisibility(nodes),
     platform: 'android',
   });
 
   assert.equal(result.pass, false);
+});
+
+test('editable predicate follows a published editable fact and infers from type without one', () => {
+  const editableAt = (node: Partial<SnapshotNode>) => {
+    const full: SnapshotNode = { index: 0, ref: 'e1', ...node };
+    return evaluateIsPredicate({
+      predicate: 'editable',
+      node: full,
+      visibility: createSnapshotVisibility([full]),
+      platform: 'android',
+    }).pass;
+  };
+
+  assert.equal(editableAt({ type: 'com.example.RichEditor', editable: true }), true);
+  assert.equal(editableAt({ type: 'android.widget.EditText', editable: false }), false);
+  assert.equal(
+    editableAt({ type: 'android.widget.EditText', editable: true, enabled: false }),
+    false,
+  );
+  assert.equal(editableAt({ type: 'android.widget.EditText' }), true);
+  assert.equal(editableAt({ type: 'com.example.RichEditor' }), false);
+});
+
+/** One capture whose two rows share a label: one on screen, one below the fold. */
+const SHARED_CAPTURE: SnapshotNode[] = [
+  {
+    index: 0,
+    ref: 'e0',
+    type: 'Application',
+    kind: resolveSnapshotRole({ type: 'Application' }),
+    rect: { x: 0, y: 0, width: 400, height: 800 },
+  },
+  {
+    index: 1,
+    parentIndex: 0,
+    ref: 'e1',
+    type: 'TextField',
+    kind: resolveSnapshotRole({ type: 'TextField' }),
+    label: 'Email',
+    rect: { x: 0, y: 200, width: 400, height: 40 },
+  },
+  {
+    index: 2,
+    parentIndex: 0,
+    ref: 'e2',
+    type: 'TextField',
+    kind: resolveSnapshotRole({ type: 'TextField' }),
+    label: 'Email',
+    rect: { x: 0, y: 2400, width: 400, height: 40 },
+  },
+];
+
+/**
+ * `visible` answers from the index it is handed: two candidates of one capture read the one index the
+ * caller built, and a predicate that built its own would leave these counters at zero. That an index
+ * serves many nodes is `snapshot-visibility.test.ts`'s claim; this is the predicate's half of #1970.
+ */
+test('the visible predicate answers from the visibility index its caller built', () => {
+  const materialized = { nodeMap: 0, viewportRects: 0 };
+  const visibility = createSnapshotVisibility(SHARED_CAPTURE, {
+    onNodeMapBuilt: () => (materialized.nodeMap += 1),
+    onViewportRectsCollected: () => (materialized.viewportRects += 1),
+  });
+
+  const onScreen = evaluateIsPredicate({
+    predicate: 'visible',
+    node: SHARED_CAPTURE[1]!,
+    visibility,
+    platform: 'ios',
+  });
+  const scrolledOut = evaluateIsPredicate({
+    predicate: 'visible',
+    node: SHARED_CAPTURE[2]!,
+    visibility,
+    platform: 'ios',
+  });
+
+  assert.equal(onScreen.pass, true);
+  assert.equal(scrolledOut.pass, false);
+  assert.deepEqual(materialized, { nodeMap: 1, viewportRects: 1 });
+});
+
+/** The closest negative: `text` answers from the node alone and never consults the index. */
+test('the text predicate never consults the visibility index', () => {
+  const materialized = { nodeMap: 0, viewportRects: 0 };
+  const visibility = createSnapshotVisibility(SHARED_CAPTURE, {
+    onNodeMapBuilt: () => (materialized.nodeMap += 1),
+    onViewportRectsCollected: () => (materialized.viewportRects += 1),
+  });
+
+  const match = evaluateIsPredicate({
+    predicate: 'text',
+    node: SHARED_CAPTURE[1]!,
+    visibility,
+    expectedText: 'Email',
+    platform: 'ios',
+  });
+
+  assert.equal(match.pass, true);
+  assert.deepEqual(materialized, { nodeMap: 0, viewportRects: 0 });
+});
+
+test('checked predicate passes only on an explicitly checked node', () => {
+  const base: SnapshotNode = {
+    index: 0,
+    ref: 'e1',
+    type: 'android.widget.Switch',
+    kind: resolveSnapshotRole({ type: 'android.widget.Switch' }),
+    label: 'Wi-Fi',
+  };
+  const evaluate = (node: SnapshotNode) =>
+    evaluateIsPredicate({
+      predicate: 'checked',
+      node,
+      visibility: createSnapshotVisibility([node]),
+      platform: 'android',
+    });
+
+  const on = evaluate({ ...base, checked: true });
+  assert.equal(on.pass, true);
+  assert.match(on.details, /"checked":true/);
+
+  // Closest negatives: an explicitly unchecked switch, the iOS 'mixed' state
+  // (ios-node-interpretation.ts), and an Android node without a `checked` fact
+  // (not checkable) all fail `is checked`.
+  assert.equal(evaluate({ ...base, checked: false }).pass, false);
+  assert.equal(evaluate({ ...base, checked: 'mixed' as unknown as boolean }).pass, false);
+  assert.equal(evaluate(base).pass, false);
+});
+
+test('normalizeIsPositionals rotates a trailing checked token into the predicate slot', () => {
+  assert.deepEqual(normalizeIsPositionals(['role=switch', 'checked']), ['checked', 'role=switch']);
+  // Inside the selector it stays a boolean filter term.
+  assert.deepEqual(normalizeIsPositionals(['checked', 'role=switch checked=false']), [
+    'checked',
+    'role=switch checked=false',
+  ]);
+});
+
+test('an unsupported is predicate always carries the usage hint', () => {
+  const refused = checkIsPredicate('nope');
+  expect(refused).toEqual({
+    ok: false,
+    code: 'INVALID_ARGS',
+    message: IS_PREDICATE_REQUIRED_MESSAGE,
+    hint: IS_PREDICATE_USAGE_HINT,
+  });
+});
+
+test('is predicates are admitted case-insensitively, matching what the daemon executes', () => {
+  expect(checkIsPredicate('TEXT')).toEqual({ ok: true, predicate: 'text' });
+  expect(checkIsPredicate('Visible')).toEqual({ ok: true, predicate: 'visible' });
+  expect(checkIsPredicate('CHECKED')).toEqual({ ok: true, predicate: 'checked' });
 });

@@ -15,7 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'vitest';
 import { runCliCommandWithOutput } from '../../../src/commands/cli-runner.ts';
-import type { CommandName } from '../../../src/commands/command-metadata.ts';
+import type { CommandName } from '@agent-device/command-surface';
 import { parseArgs } from '../../../src/cli/parser/args.ts';
 import { createAndroidSettingsWorld } from './android-world.ts';
 import { withProviderScenarioResource } from './harness.ts';
@@ -43,6 +43,7 @@ test('--no-record keeps gesture/back/home out of a recorded session script', asy
         command: argv[0] as CommandName,
         positionals: parseArgs(argv, { strictFlags: true }).positionals,
         flags: { ...parseArgs(argv, { strictFlags: true }).flags, ...selection },
+        env: process.env,
       });
 
     // Control: a recorded action, no flag — must land in the script, proving

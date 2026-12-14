@@ -1,7 +1,10 @@
 import type { ScreenRecordingRuntimeHost } from '@agent-device/contracts/screen-recording-runtime-host';
 import type { DeviceInfo } from '@agent-device/kernel/device';
+import type { HostEnvironment } from '@agent-device/kernel/source-value';
 
-export function createAppleScreenRecordingHost(): ScreenRecordingRuntimeHost['apple'] {
+export function createAppleScreenRecordingHost(
+  host: HostEnvironment,
+): ScreenRecordingRuntimeHost['apple'] {
   return Object.freeze({
     availability: appleScreenRecordingAvailability,
     runRunner: async (device, request, signal) => {
@@ -14,15 +17,25 @@ export function createAppleScreenRecordingHost(): ScreenRecordingRuntimeHost['ap
         await import('./platform-runtime-screen-recording-apple-simulator-host.ts');
       return await startAppleSimulatorRecording(device, outputPath, signal);
     },
+    physicalDeviceRecorder: async (device) => {
+      const { selectApplePhysicalDeviceRecorder } =
+        await import('./platform-runtime-screen-recording-apple-usb-capture-host.ts');
+      return await selectApplePhysicalDeviceRecorder(device);
+    },
+    startUsbCapture: async (device, outputPath, signal) => {
+      const { startAppleUsbCaptureRecording } =
+        await import('./platform-runtime-screen-recording-apple-usb-capture-host.ts');
+      return await startAppleUsbCaptureRecording(host, device, outputPath, signal);
+    },
     inspectProcess: async (marker) => {
-      const { inspectAppleSimulatorRecordingProcess } =
-        await import('./platform-runtime-screen-recording-apple-simulator-host.ts');
-      return inspectAppleSimulatorRecordingProcess(marker);
+      const { inspectAppleHostRecorderProcess } =
+        await import('./platform-runtime-screen-recording-apple-host-recorder.ts');
+      return inspectAppleHostRecorderProcess(marker);
     },
     terminateProcess: async (marker) => {
-      const { terminateAppleSimulatorRecordingProcess } =
-        await import('./platform-runtime-screen-recording-apple-simulator-host.ts');
-      return await terminateAppleSimulatorRecordingProcess(marker);
+      const { terminateAppleHostRecorderProcess } =
+        await import('./platform-runtime-screen-recording-apple-host-recorder.ts');
+      return await terminateAppleHostRecorderProcess(marker);
     },
     inspectRunner: async (device, runnerSessionId, runnerAuthority) => {
       const { inspectAppleRunnerOwnership } =
@@ -32,17 +45,17 @@ export function createAppleScreenRecordingHost(): ScreenRecordingRuntimeHost['ap
     retrieveRunnerRecording: async (device, remotePath, outputPath, signal) => {
       const { retrieveAppleRunnerRecording } =
         await import('./platform-runtime-screen-recording-apple-runner-host.ts');
-      await retrieveAppleRunnerRecording(device, remotePath, outputPath, signal);
+      await retrieveAppleRunnerRecording(device, remotePath, outputPath, host.env, signal);
     },
-    captureClockAnchor: async (device, appBundleId, signal) => {
+    captureClockAnchor: async (device, appBundleId, signal, requestId) => {
       const { captureAppleClockAnchor } =
         await import('./platform-runtime-screen-recording-apple-runner-host.ts');
-      return await captureAppleClockAnchor(device, appBundleId, signal);
+      return await captureAppleClockAnchor(device, appBundleId, signal, requestId);
     },
     isRunnerBundleId: async (bundleId) => {
       const { isAppleRunnerBundleId } =
         await import('./platform-runtime-screen-recording-apple-runner-host.ts');
-      return await isAppleRunnerBundleId(bundleId);
+      return await isAppleRunnerBundleId(bundleId, host.env);
     },
   });
 }

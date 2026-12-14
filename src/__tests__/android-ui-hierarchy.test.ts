@@ -2,12 +2,14 @@ import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { buildSnapshotState } from '@agent-device/capture-kit/snapshot-state';
 import { createSnapshotVisibility } from '@agent-device/contracts/snapshot';
+import { SELECTOR_PIPELINE_POLICIES } from '@agent-device/selectors/selector-pipeline-policy';
+import { resolveSelectorPipeline } from '@agent-device/selectors/selector-pipeline';
 import {
   androidSnapshotPublicationInput,
   androidUiNodes,
   parseUiHierarchyTree,
 } from '@agent-device/platform-android/mechanics';
-import { parseUiHierarchy } from './test-utils/android-ui-hierarchy-fixtures.ts';
+import { parseUiHierarchy } from '@agent-device/platform-android/ui-hierarchy-fixtures';
 
 function publishUiHierarchy(xml: string) {
   const captured = parseUiHierarchy(xml, 800, {});
@@ -37,8 +39,9 @@ test('parseUiHierarchy reads double-quoted Android node attributes', () => {
 
   const result = parseUiHierarchy(xml, 800, { raw: true });
   assert.equal(result.nodes.length, 1);
-  assert.equal(result.nodes[0]!.value, 'Hello');
+  assert.equal(result.nodes[0]!.value, undefined);
   assert.equal(result.nodes[0]!.label, 'Hello');
+  assert.equal(result.nodes[0]!.contentDescription, 'Greeting');
   assert.equal(result.nodes[0]!.identifier, 'com.demo:id/title');
   assert.deepEqual(result.nodes[0]!.rect, { x: 10, y: 20, width: 100, height: 40 });
   assert.equal(result.nodes[0]!.hittable, true);
@@ -52,7 +55,7 @@ test('parseUiHierarchy reads single-quoted Android node attributes', () => {
 
   const result = parseUiHierarchy(xml, 800, { raw: true });
   assert.equal(result.nodes.length, 1);
-  assert.equal(result.nodes[0]!.value, 'Hello');
+  assert.equal(result.nodes[0]!.value, undefined);
   assert.equal(result.nodes[0]!.label, 'Hello');
   assert.equal(result.nodes[0]!.identifier, 'com.demo:id/title');
   assert.deepEqual(result.nodes[0]!.rect, { x: 10, y: 20, width: 100, height: 40 });
@@ -66,7 +69,7 @@ test('parseUiHierarchy supports mixed quote styles in one node', () => {
 
   const result = parseUiHierarchy(xml, 800, { raw: true });
   assert.equal(result.nodes.length, 1);
-  assert.equal(result.nodes[0]!.value, 'Hello');
+  assert.equal(result.nodes[0]!.value, undefined);
   assert.equal(result.nodes[0]!.label, 'Hello');
   assert.equal(result.nodes[0]!.identifier, 'com.demo:id/title');
 });
@@ -77,7 +80,7 @@ test('parseUiHierarchy decodes XML entities in Android node attributes', () => {
 
   const result = parseUiHierarchy(xml, 800, { raw: true });
   assert.equal(result.nodes.length, 1);
-  assert.equal(result.nodes[0]!.value, 'Line 1\nLine 2\t&<>"\'');
+  assert.equal(result.nodes[0]!.value, undefined);
   assert.equal(result.nodes[0]!.label, 'Line 1\nLine 2\t&<>"\'');
 });
 
@@ -109,7 +112,48 @@ test('interactive Android snapshots keep Compose semantic views inside actionabl
 
   assert.equal(result.nodes[0]?.hittable, true);
   assert.equal(result.nodes[1]?.label, 'Start a call');
+  assert.equal(result.nodes[1]?.contentDescription, undefined);
   assert.equal(result.nodes[1]?.parentIndex, 0);
+});
+
+test('an Android content description beside text is carried, and one that is the label is not repeated', () => {
+  const xml = `<hierarchy>
+  <node class="android.widget.EditText" package="com.example.app" text="Ada Lovelace" content-desc="Name field" resource-id="name-input" bounds="[0,0][390,44]" visible-to-user="true"/>
+  <node class="android.widget.EditText" package="com.example.app" text="Type your name" content-desc="Name field" hint-showing="true" resource-id="empty-input" bounds="[0,60][390,104]" visible-to-user="true"/>
+  <node class="android.widget.TextView" package="com.example.app" text="Plain controls" content-desc="Plain controls" bounds="[0,120][390,164]" visible-to-user="true"/>
+  <node class="android.widget.TextView" package="com.example.app" text="Untitled" bounds="[0,180][390,224]" visible-to-user="true"/>
+</hierarchy>`;
+
+  const result = parseUiHierarchy(xml, 800, { raw: true });
+
+  assert.equal(result.nodes[0]?.label, 'Ada Lovelace');
+  assert.equal(result.nodes[0]?.contentDescription, 'Name field');
+  assert.equal(result.nodes[1]?.label, 'Type your name');
+  assert.equal(result.nodes[1]?.hintShowing, true);
+  assert.equal(result.nodes[1]?.contentDescription, 'Name field');
+  assert.equal(result.nodes[2]?.label, 'Plain controls');
+  assert.equal(result.nodes[2]?.contentDescription, undefined);
+  assert.equal(result.nodes[3]?.contentDescription, undefined);
+});
+
+test('an Android view labelled by its content description carries an empty text, and one labelled by its text carries none', () => {
+  const xml = `<hierarchy>
+  <node class="android.widget.TextView" package="com.example.app" text="" content-desc="saved_task" bounds="[0,0][390,44]" visible-to-user="true"/>
+  <node class="android.widget.TextView" package="com.example.app" text="saved_task" bounds="[0,60][390,104]" visible-to-user="true"/>
+  <node class="android.widget.TextView" package="com.example.app" text="Release checklist" content-desc="saved_task" bounds="[0,120][390,164]" visible-to-user="true"/>
+  <node class="android.widget.TextView" package="com.example.app" text="" resource-id="empty" bounds="[0,180][390,224]" visible-to-user="true"/>
+</hierarchy>`;
+
+  const result = parseUiHierarchy(xml, 800, { raw: true });
+
+  assert.equal(result.nodes[0]?.label, 'saved_task');
+  assert.equal(result.nodes[0]?.text, '');
+  assert.equal(result.nodes[1]?.label, 'saved_task');
+  assert.equal(result.nodes[1]?.text, undefined);
+  assert.equal(result.nodes[2]?.label, 'Release checklist');
+  assert.equal(result.nodes[2]?.text, undefined);
+  assert.equal(result.nodes[3]?.label, undefined);
+  assert.equal(result.nodes[3]?.text, undefined);
 });
 
 test('interactive Android snapshots keep a fixed sibling outside filtered scroll content (#1377)', () => {
@@ -147,7 +191,7 @@ test('parseUiHierarchy reads Android bounds with negative coordinates', () => {
 
 test('androidUiNodes exposes decoded Android hierarchy metadata', () => {
   const xml =
-    '<hierarchy><node package="com.example.app" class="android.widget.EditText" text="Fish &amp; Chips" content-desc="Search&#10;field" resource-id="com.example.app:id/search" bounds="[10,20][110,70]" clickable="false" enabled="true" visible-to-user="true" drawing-order="4" focusable="true" focused="true" password="true" window-index="0" window-type="1" window-layer="3" window-active="true" window-focused="false" window-bounds="[0,0][390,844]"/></hierarchy>';
+    '<hierarchy><node package="com.example.app" class="android.widget.EditText" text="Fish &amp; Chips" content-desc="Search&#10;field" resource-id="com.example.app:id/search" bounds="[10,20][110,70]" clickable="false" enabled="true" visible-to-user="true" drawing-order="4" focusable="true" focused="true" selected="true" password="true" window-index="0" window-type="1" window-layer="3" window-active="true" window-focused="false" window-bounds="[0,0][390,844]"/></hierarchy>';
 
   assert.deepEqual(Array.from(androidUiNodes(xml)), [
     {
@@ -164,6 +208,7 @@ test('androidUiNodes exposes decoded Android hierarchy metadata', () => {
       drawingOrder: 4,
       focusable: true,
       focused: true,
+      selected: true,
       password: true,
       windowIndex: 0,
       windowType: 1,
@@ -174,6 +219,100 @@ test('androidUiNodes exposes decoded Android hierarchy metadata', () => {
     },
   ]);
   assert.equal('drawingOrder' in parseUiHierarchyTree(xml).children[0]!, false);
+  assert.equal(parseUiHierarchyTree(xml).children[0]!.passiveFacts.selected, true);
+});
+
+// The #2462 screen: a bottom tab bar where the only difference between the selected tab and its
+// sibling is the accessibility `selected` flag the helper now carries.
+const ANDROID_TAB_BAR_XML = `<hierarchy>
+  <node class="android.widget.FrameLayout" resource-id="com.example.app:id/tab_bar" bounds="[0,724][390,800]" enabled="true" visible-to-user="true">
+    <node class="android.view.View" resource-id="com.example.app:id/home-tab" content-desc="Home" bounds="[0,724][195,800]" clickable="true" enabled="true" visible-to-user="true" selected="true"/>
+    <node class="android.view.View" resource-id="com.example.app:id/local-tab" content-desc="Local" bounds="[195,724][390,800]" clickable="true" enabled="true" visible-to-user="true" selected="false"/>
+  </node>
+</hierarchy>`;
+
+test('a published Android snapshot answers a selected-qualified read (#2462)', async () => {
+  const nodes = publishUiHierarchy(ANDROID_TAB_BAR_XML).nodes;
+
+  // The `get attrs` / `is selected` door, not a hand-picked resolution policy.
+  const read = async (expression: string) => {
+    const outcome = await resolveSelectorPipeline(
+      SELECTOR_PIPELINE_POLICIES.readUnique,
+      nodes,
+      expression,
+      { platform: 'android' },
+    );
+    return outcome.kind === 'target' ? outcome.node.identifier : outcome.kind;
+  };
+
+  assert.equal(
+    await read('id=com.example.app:id/home-tab selected=true'),
+    'com.example.app:id/home-tab',
+  );
+  assert.equal(await read('id=com.example.app:id/local-tab selected=true'), 'none');
+  assert.equal(
+    await read('id=com.example.app:id/local-tab selected=false'),
+    'com.example.app:id/local-tab',
+  );
+});
+
+// A React Native screen: the header role is a View flagged as a heading, the tab bar and its tabs
+// are Views with the role description the app set, and the helper writes neither on a plain label.
+const ANDROID_ROLE_FACTS_XML = `<hierarchy>
+  <node class="android.widget.FrameLayout" resource-id="com.example.app:id/root" bounds="[0,0][390,300]" enabled="true" visible-to-user="true">
+    <node class="android.view.View" resource-id="com.example.app:id/header" text="Inventory" heading="true" bounds="[0,0][390,60]" enabled="true" visible-to-user="true"/>
+    <node class="android.view.View" resource-id="com.example.app:id/tabs" role-description="tab list" bounds="[0,60][390,120]" enabled="true" visible-to-user="true">
+      <node class="android.view.View" resource-id="com.example.app:id/tab-fields" text="Fields" role-description="tab" bounds="[0,60][195,120]" clickable="true" enabled="true" visible-to-user="true"/>
+    </node>
+    <node class="android.widget.TextView" resource-id="com.example.app:id/label" text="Wi-Fi" bounds="[0,120][390,180]" enabled="true" visible-to-user="true"/>
+  </node>
+</hierarchy>`;
+
+test('a published Android snapshot carries the heading flag and the role description', () => {
+  const nodes = publishUiHierarchy(ANDROID_ROLE_FACTS_XML).nodes;
+  const byId = (identifier: string) => nodes.find((node) => node.identifier === identifier)!;
+
+  assert.equal(byId('com.example.app:id/header').heading, true);
+  assert.equal(byId('com.example.app:id/tabs').roleDescription, 'tab list');
+  assert.equal(byId('com.example.app:id/tab-fields').roleDescription, 'tab');
+  assert.equal(byId('com.example.app:id/label').heading, undefined);
+  assert.equal(byId('com.example.app:id/label').roleDescription, undefined);
+  assert.deepEqual(
+    Array.from(androidUiNodes(ANDROID_ROLE_FACTS_XML)).map((node) => [
+      node.heading,
+      node.roleDescription,
+    ]),
+    [
+      [undefined, undefined],
+      [true, undefined],
+      [undefined, 'tab list'],
+      [undefined, 'tab'],
+      [undefined, undefined],
+    ],
+  );
+});
+
+// A settings screen: the helper writes `checked` on the checkable switch and radio, with both
+// answers, and nothing on the label beside them.
+const ANDROID_TOGGLES_XML = `<hierarchy>
+  <node class="android.widget.LinearLayout" resource-id="com.example.app:id/toggles" bounds="[0,0][390,200]" enabled="true" visible-to-user="true">
+    <node class="android.widget.TextView" resource-id="com.example.app:id/wifi-label" text="Wi-Fi" bounds="[0,0][195,100]" enabled="true" visible-to-user="true"/>
+    <node class="android.widget.Switch" resource-id="com.example.app:id/wifi-switch" content-desc="Wi-Fi switch" bounds="[195,0][390,100]" clickable="true" enabled="true" visible-to-user="true" checked="true"/>
+    <node class="android.widget.RadioButton" resource-id="com.example.app:id/size-small" text="Small" bounds="[0,100][390,200]" clickable="true" enabled="true" visible-to-user="true" checked="false"/>
+  </node>
+</hierarchy>`;
+
+test('a published Android snapshot carries the checked state of checkable controls only', () => {
+  const nodes = publishUiHierarchy(ANDROID_TOGGLES_XML).nodes;
+  const byId = (identifier: string) => nodes.find((node) => node.identifier === identifier)!;
+
+  assert.equal(byId('com.example.app:id/wifi-switch').checked, true);
+  assert.equal(byId('com.example.app:id/size-small').checked, false);
+  assert.equal(byId('com.example.app:id/wifi-label').checked, undefined);
+  assert.deepEqual(
+    Array.from(androidUiNodes(ANDROID_TOGGLES_XML)).map((node) => node.checked),
+    [undefined, undefined, true, false],
+  );
 });
 
 test('parseUiHierarchy discards stale inactive Android application windows', () => {
@@ -237,6 +376,29 @@ test('parseUiHierarchy keeps only the top active Android application window', ()
     result.nodes.some((node) => node.label === 'Top active content'),
     true,
   );
+});
+
+test('parseUiHierarchy keeps an inactive Android popup window above the active window only', () => {
+  const xml = `<hierarchy>
+  <node class="android.widget.FrameLayout" package="com.example.app" bounds="[0,0][390,844]" window-index="0" window-type="1" window-layer="0" window-active="false" window-focused="false" window-bounds="[0,0][390,844]">
+    <node class="android.widget.TextView" text="Stale below content" bounds="[10,300][200,340]" enabled="true"/>
+  </node>
+  <node class="android.widget.FrameLayout" package="com.example.app" bounds="[0,0][390,844]" window-index="1" window-type="1" window-layer="1" window-active="false" window-focused="false" window-bounds="[0,0][390,844]">
+    <node class="android.widget.TextView" text="Stale same-layer content" bounds="[10,400][200,440]" enabled="true"/>
+  </node>
+  <node class="android.widget.FrameLayout" package="com.example.app" bounds="[0,0][390,844]" window-index="2" window-type="1" window-layer="1" window-active="true" window-focused="true" window-bounds="[0,0][390,844]">
+    <node class="android.widget.AutoCompleteTextView" text="a" bounds="[10,20][380,80]" enabled="true" focused="true"/>
+  </node>
+  <node class="android.widget.FrameLayout" package="com.example.app" bounds="[10,80][380,200]" window-index="3" window-type="1" window-layer="2" window-active="false" window-focused="false" window-bounds="[10,80][380,200]">
+    <node class="android.widget.TextView" text="alpha" bounds="[10,80][380,140]" clickable="true" enabled="true"/>
+  </node>
+</hierarchy>`;
+
+  const result = parseUiHierarchy(xml, 800, {});
+  const labels = new Set(result.nodes.map((node) => node.label));
+  assert.equal(labels.has('alpha'), true);
+  assert.equal(labels.has('Stale same-layer content'), false);
+  assert.equal(labels.has('Stale below content'), false);
 });
 
 test('parseUiHierarchy excludes Android nodes that are not visible to the user', () => {
@@ -779,5 +941,6 @@ test('parseUiHierarchy ignores attribute-name prefix spoofing', () => {
 
   const result = parseUiHierarchy(xml, 800, {});
   assert.equal(result.nodes.length, 1);
-  assert.equal(result.nodes[0]!.value, 'Actual');
+  assert.equal(result.nodes[0]!.value, undefined);
+  assert.equal(result.nodes[0]!.label, 'Actual');
 });

@@ -6,8 +6,10 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import type { Duplex } from 'node:stream';
-import { fileURLToPath } from 'node:url';
-import { closeLoopbackServer, listenOnLoopback } from '../../src/__tests__/test-utils/loopback.ts';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseSync } from 'oxc-parser';
+import { readNamedExports } from '../../scripts/layering/facade-exports.ts';
+import { closeLoopbackServer, listenOnLoopback } from '@agent-device/test-kit';
 import { runCmd, runCmdSync } from '@agent-device/host-kit/command';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -45,7 +47,7 @@ function packInstalledPackage(tempRoot: string): string {
 }
 
 function ensureBuiltPackage(): void {
-  const distMetroPath = path.join(repoRoot, 'dist', 'src', 'metro.js');
+  const distMetroPath = path.join(repoRoot, 'dist', 'src', 'index.js');
   if (fs.existsSync(distMetroPath)) return;
 
   runCmdSync('pnpm', ['build'], {
@@ -54,7 +56,11 @@ function ensureBuiltPackage(): void {
   });
 }
 
-function extractInstalledPackage(tarballPath: string, consumerRoot: string): string {
+function extractInstalledPackage(
+  tarballPath: string,
+  consumerRoot: string,
+  packageName = 'agent-device',
+): string {
   const nodeModulesRoot = path.join(consumerRoot, 'node_modules');
   fs.mkdirSync(nodeModulesRoot, { recursive: true });
   runCmdSync('tar', ['-xzf', tarballPath, '-C', nodeModulesRoot], {
@@ -62,7 +68,8 @@ function extractInstalledPackage(tarballPath: string, consumerRoot: string): str
     timeoutMs: SUBPROCESS_TIMEOUT_MS,
   });
   const extractedPackageRoot = path.join(nodeModulesRoot, 'package');
-  const installedPackageRoot = path.join(nodeModulesRoot, 'agent-device');
+  const installedPackageRoot = path.join(nodeModulesRoot, packageName);
+  fs.mkdirSync(path.dirname(installedPackageRoot), { recursive: true });
   fs.renameSync(extractedPackageRoot, installedPackageRoot);
   return installedPackageRoot;
 }
@@ -88,6 +95,113 @@ async function runNodeModuleJson(cwd: string, args: string[], script: string): P
     cwd,
   });
   return readJson(stdout);
+}
+
+// Compiling a consumer catches removals. Check the reverse direction too, including
+// type-only exports that an import() of the installed JavaScript cannot see.
+function assertSdkImportsCoverDeclarations(installedRoot: string, consumer: string): void {
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(installedRoot, 'package.json'), 'utf8'),
+  ) as {
+    exports: Record<string, { types: string }>;
+  };
+  const { module, errors } = parseSync(consumer, fs.readFileSync(consumer, 'utf8'));
+  assert.deepEqual(errors, []);
+  for (const [subpath, target] of Object.entries(manifest.exports)) {
+    const specifier = path.posix.join('agent-device', subpath);
+    const imported = module.staticImports
+      .filter((entry) => entry.moduleRequest.value === specifier)
+      .flatMap((entry) => entry.entries.map((binding) => binding.importName.name));
+    const declarations = fs.readFileSync(path.join(installedRoot, target.types), 'utf8');
+    assert.deepEqual(readNamedExports(declarations), imported.sort(), specifier);
+  }
+}
+
+/** Compile the retained SDK names and official plugins against packed declarations. */
+async function typeCheckInstalledPluginContract(
+  consumerRoot: string,
+  installedRoot: string,
+): Promise<void> {
+  for (const name of ['maestro', 'replay']) {
+    const tarball = path.join(consumerRoot, `${name}.tgz`);
+    runCmdSync('pnpm', ['pack', '--out', tarball], {
+      cwd: path.join(repoRoot, 'packages', name),
+      timeoutMs: SUBPROCESS_TIMEOUT_MS,
+    });
+    extractInstalledPackage(tarball, consumerRoot, `@agent-device/${name}`);
+  }
+  const source = path.join(consumerRoot, 'plugin-contract-smoke.ts');
+  fs.writeFileSync(
+    source,
+    `import { createAgentDeviceClient, ensureDaemon, stopDaemon, formatPinnedRef, AppError, isAgentDeviceError, normalizeAgentDeviceError } from 'agent-device';
+import type { AgentDeviceClient, CaptureScreenshotResult, CaptureSnapshotResult, DaemonStopReport, DeviceBootOptions, LeaseAllocateOptions, LeaseScopedOptions, PressOptions, SnapshotNode, StopDaemonOptions } from 'agent-device';
+import { defaultHintForCode } from 'agent-device/contracts';
+import { parseSelectorChain, listSelectorChainMatches } from 'agent-device/selectors';
+import type { AgentDevicePlugin, AttachmentInput, AttachmentJson, HostedAttachmentSupport, MacOsPlatformLeafContribution, PlatformBackgroundProcess, PlatformContribution, PlatformHost, PlatformOutputSink, PlatformSetup, PluginConnection, PluginConnectionContext, PluginRuntimeSetup, ProviderAgentDevicePlugin, ProviderPluginHost, RunHostCommand } from 'agent-device/plugins';
+import maestro from '@agent-device/maestro/agent-device';
+import replay from '@agent-device/replay/agent-device';
+declare const scroll: Awaited<ReturnType<AgentDeviceClient['interactions']['scroll']>>;
+type Movement = 'moved' | 'at-edge' | 'unchanged' | 'unobserved';
+declare const movement: Movement;
+const minimalScroll: typeof scroll = { direction: 'down' };
+const observedScroll: typeof scroll = { direction: 'down', movement };
+scroll.direction satisfies 'up' | 'down' | 'left' | 'right';
+scroll.movement satisfies Movement | undefined;
+scroll.passes satisfies number | undefined;
+scroll.cost?.nodeCount satisfies number | undefined;
+declare const removal: Awaited<ReturnType<AgentDeviceClient['apps']['uninstall']>>;
+removal.wasInstalled satisfies boolean;
+if (removal.wasInstalled) removal.appId satisfies string;
+else removal.appId satisfies undefined;
+const plugins: AgentDevicePlugin[] = [maestro(), replay()];
+const runtime: PluginRuntimeSetup['runtime'] = {
+  provider: 'example',
+  async shutdown() {},
+  leaseLifecycle: {},
+  ownsDevice: () => false,
+  getInteractor(_device, context) {
+    context?.signal satisfies AbortSignal | undefined;
+    return undefined;
+  },
+  deviceInventoryProvider: async () => [],
+};
+// @ts-expect-error An active interactor must implement the shared app actions.
+(() => ({})) satisfies typeof runtime.getInteractor;
+runtime satisfies Required<Pick<typeof runtime, 'leaseLifecycle' | 'ownsDevice' | 'getInteractor' | 'deviceInventoryProvider'>>;
+void [plugins, createAgentDeviceClient, ensureDaemon, stopDaemon, formatPinnedRef, AppError, isAgentDeviceError, normalizeAgentDeviceError, defaultHintForCode, parseSelectorChain, listSelectorChainMatches];
+type PublicTypes = [AgentDeviceClient, AttachmentInput, AttachmentJson, HostedAttachmentSupport, CaptureScreenshotResult, CaptureSnapshotResult, DaemonStopReport, DeviceBootOptions, LeaseAllocateOptions, LeaseScopedOptions, PressOptions, SnapshotNode, StopDaemonOptions, MacOsPlatformLeafContribution, PlatformBackgroundProcess, PlatformContribution, PlatformHost, PlatformOutputSink, PlatformSetup, PluginConnection, PluginConnectionContext, PluginRuntimeSetup, ProviderAgentDevicePlugin, ProviderPluginHost, RunHostCommand];
+export type { PublicTypes };
+const client: AgentDeviceClient = createAgentDeviceClient({ daemonRpc: 'checked' }, {
+  host: { cwd: '/', env: {} },
+  transport: async () => ({ ok: true, data: {} }),
+});
+// @ts-expect-error The CLI owns the checked connection fingerprint.
+createAgentDeviceClient({ daemonRpcTarget: 'target' });
+// @ts-expect-error Only the CLI and MCP inject a device pin.
+createAgentDeviceClient({}, { devicePin: undefined });
+// @ts-expect-error The embedded host owns replay backend resolution.
+createAgentDeviceClient({}, { resolveReplayBackend: undefined });
+`,
+  );
+  await execFileText(
+    process.execPath,
+    [
+      path.join(repoRoot, 'node_modules/typescript/bin/tsc'),
+      '--noEmit',
+      '--strict',
+      '--target',
+      'es2022',
+      '--lib',
+      'es2022,dom,esnext.disposable',
+      '--module',
+      'nodenext',
+      '--moduleResolution',
+      'nodenext',
+      source,
+    ],
+    { cwd: consumerRoot },
+  );
+  assertSdkImportsCoverDeclarations(installedRoot, source);
 }
 
 function acceptWebSocket(socket: Duplex, key: string): void {
@@ -225,7 +339,63 @@ test('installed package exposes Node APIs and packaged companion tunnel entrypoi
       fs.existsSync(path.join(installedPackageRoot, 'dist', 'src', 'companion-tunnel.js')),
       false,
     );
+    assert.equal(
+      fs.existsSync(path.join(installedPackageRoot, 'dist/src/internal/run-script-child.js')),
+      false,
+    );
 
+    const pluginTypes = fs.readFileSync(path.join(installedPackageRoot, 'dist/src/plugins.d.ts'));
+    assert.ok(pluginTypes.length < 16 * 1024);
+    for (const exported of [
+      'AgentDevicePlugin',
+      'PluginConnection',
+      'PluginRuntimeSetup',
+      'ProviderPluginHost',
+    ]) {
+      assert.match(
+        pluginTypes.toString(),
+        new RegExp(`export (?:type )?\\{[^}]*\\b${exported}\\b`),
+      );
+    }
+    await typeCheckInstalledPluginContract(consumerRoot, installedPackageRoot);
+    const managedHome = path.join(consumerRoot, 'managed-plugin-home');
+    const replayArchive = path.join(consumerRoot, 'replay.tgz');
+    const expectedIntegrity = `sha512-${crypto.createHash('sha512').update(fs.readFileSync(replayArchive)).digest('base64')}`;
+    const cli = path.join(installedPackageRoot, 'bin/agent-device.mjs');
+    const pluginCommandOptions = {
+      cwd: consumerRoot,
+      env: {
+        ...process.env,
+        HOME: managedHome,
+        AGENT_DEVICE_HOME: managedHome,
+        AGENT_DEVICE_STATE_DIR: path.join(managedHome, 'state'),
+      },
+      timeoutMs: SUBPROCESS_TIMEOUT_MS,
+    };
+    const added = await runCmd(
+      process.execPath,
+      [cli, 'plugins', 'add', replayArchive, '--json'],
+      pluginCommandOptions,
+    );
+    const receipt = readJson(added.stdout);
+    assert.equal(receipt.success, true);
+    const selection = receipt.data.artifact;
+    assert.equal(selection.name, '@agent-device/replay');
+    assert.equal(selection.integrity, expectedIntegrity);
+    assert.equal(selection.compatibility, 'unchecked');
+    const inventory = await runCmd(
+      process.execPath,
+      [cli, 'plugins', 'list', '--json'],
+      pluginCommandOptions,
+    );
+    const selectedPlugin = readJson(inventory.stdout).data.plugins.find(
+      (plugin: { name?: string }) => plugin.name === '@agent-device/replay',
+    );
+    assert.equal(selectedPlugin?.installation, selection.installation);
+    assert.equal(selectedPlugin?.integrity, expectedIntegrity);
+    assert.equal(selectedPlugin?.version, selection.version);
+    assert.equal(selectedPlugin?.backend, 'ad');
+    assert.equal(selectedPlugin?.compatible, true);
     metroPort = await listenOnLoopback(metroServer);
     t.after(async () => {
       await closeLoopbackServer(metroServer);
@@ -271,138 +441,33 @@ test('installed package exposes Node APIs and packaged companion tunnel entrypoi
       consumerRoot,
       ['--input-type=module', '-e'],
       `
-        import { readFileSync } from 'node:fs';
-        import nodePath from 'node:path';
-        import * as agentDeviceRoot from 'agent-device';
-        import 'agent-device/contracts';
-        import { createLocalArtifactAdapter as createIoArtifactAdapter } from 'agent-device/io';
-        import { buildBundleUrl, normalizeBaseUrl } from 'agent-device/metro';
-        const client = agentDeviceRoot.createAgentDeviceClient();
-        const exportSubpaths = Object.keys(
-          JSON.parse(
-            readFileSync(
-              nodePath.join(process.cwd(), 'node_modules', 'agent-device', 'package.json'),
-              'utf8',
-            ),
-          ).exports,
-        ).sort();
-        const subpathSmoke = {
-          '.': (mod) => mod.centerOfRect({ x: 0, y: 0, width: 10, height: 4 }),
-          './ai-sdk': (mod) => typeof mod.createAgentDeviceTools,
-          './android-adb': (mod) => {
-            const manager = mod.createAndroidPortReverseManager(async () => ({
-              stdout: '',
-              stderr: '',
-              exitCode: 0,
-            }));
-            return typeof manager.ensure;
-          },
-          './artifacts': async (mod) => {
-            const name = await mod.resolveAndroidArchivePackageName(
-              nodePath.join(process.cwd(), 'package.json'),
-            );
-            return String(name);
-          },
-          './batch': async (mod) => {
-            const response = await mod.runBatch(
-              { command: 'batch', positionals: [], flags: { batchOnError: 'continue' } },
-              'smoke-session',
-              async () => {
-                throw new Error('batch invoke should not run');
-              },
-            );
-            return response.ok === false ? response.error.code : 'unexpected-success';
-          },
-          './contracts': (mod) => mod.centerOfRect({ x: 2, y: 2, width: 6, height: 6 }),
-          './finders': (mod) => mod.findBestMatchesByLocator([], 'text', 'anything').matches.length,
-          './install-source': (mod) => typeof mod.isTrustedInstallSourceUrl('https://example.test/app.apk'),
-          './io': (mod) => typeof mod.createLocalArtifactAdapter({ cwd: process.cwd() }).reserveOutput,
-          './limrun': async (mod) => {
-            const runtime = new mod.LimrunRuntime({ apiKey: 'lim_test_key' });
-            await runtime.shutdown();
-            return runtime.provider;
-          },
-          './metro': (mod) => mod.buildBundleUrl('https://public.example.test', 'ios'),
-          './remote-config': (mod) => typeof mod,
-          './selectors': (mod) =>
-            mod.isSelectorToken('||') && typeof mod.parseSelectorChain === 'function',
-        };
-        const subpathSmokeResults = {};
-        for (const subpath of Object.keys(subpathSmoke).sort()) {
-          const mod = await import('agent-device' + subpath.slice(1));
-          subpathSmokeResults[subpath] = await subpathSmoke[subpath](mod);
-        }
-        const removedSubpaths = await Promise.all([
-          'agent-device/backend',
-          'agent-device/commands',
-          'agent-device/testing/conformance',
-          'agent-device/observability',
-        ].map(async (specifier) => {
-          try {
-            await import(specifier);
-            return false;
-          } catch {
-            return true;
-          }
-        }));
-        console.log(JSON.stringify({
-          bundleUrl: buildBundleUrl('https://public.example.test', 'ios'),
-          rootExports: Object.keys(agentDeviceRoot).sort(),
-          rootClientSnapshot: typeof client.capture.snapshot,
-          rootArtifactAdapter: typeof agentDeviceRoot.createLocalArtifactAdapter({
-            cwd: process.cwd(),
-          }).reserveOutput,
-          ioArtifactAdapter: typeof createIoArtifactAdapter({ cwd: process.cwd() }).reserveOutput,
-          removedSubpathsBlocked: removedSubpaths.every(Boolean),
-          normalizedBaseUrl: normalizeBaseUrl('https://public.example.test///'),
-          protocolBundleUrl: buildBundleUrl('https://public.example.test', 'android'),
-          exportSubpaths,
-          smokedSubpaths: Object.keys(subpathSmoke).sort(),
-          subpathSmokeResults,
-        }));
-      `,
+      const entries = ['agent-device', 'agent-device/contracts', 'agent-device/selectors', 'agent-device/plugins'];
+      const exports = await Promise.all(entries.map(async (entry) => Object.keys(await import(entry)).sort()));
+      const removed = ['ai-sdk', 'android-adb', 'artifacts', 'batch', 'finders', 'install-source', 'io', 'metro', 'remote-config'];
+      const denied = await Promise.all(removed.map(async (entry) => {
+        try { await import('agent-device/' + entry); return false; }
+        catch (error) { return error.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED'; }
+      }));
+      const { formatPinnedRef } = await import('agent-device');
+      console.log(JSON.stringify({ exports, denied, pinnedRef: formatPinnedRef('@e4', 7) }));
+    `,
     );
-    assert.equal(
-      imports.bundleUrl,
-      'https://public.example.test/index.bundle?platform=ios&dev=true&minify=false',
-    );
-    assert.deepEqual(imports.rootExports, [
-      'AppError',
-      'centerOfRect',
-      'createAgentDeviceClient',
-      'createLocalArtifactAdapter',
-      'isAgentDeviceError',
-      'normalizeAgentDeviceError',
+    assert.deepEqual(imports.exports, [
+      [
+        'AppError',
+        'createAgentDeviceClient',
+        'ensureDaemon',
+        'formatPinnedRef',
+        'isAgentDeviceError',
+        'normalizeAgentDeviceError',
+        'stopDaemon',
+      ],
+      ['defaultHintForCode'],
+      ['listSelectorChainMatches', 'parseSelectorChain'],
+      [],
     ]);
-    assert.equal(imports.rootClientSnapshot, 'function');
-    assert.equal(imports.rootArtifactAdapter, 'function');
-    assert.equal(imports.ioArtifactAdapter, 'function');
-    assert.equal(imports.removedSubpathsBlocked, true);
-    assert.equal(imports.normalizedBaseUrl, 'https://public.example.test');
-    assert.equal(
-      imports.protocolBundleUrl,
-      'https://public.example.test/index.bundle?platform=android&dev=true&minify=false',
-    );
-    // Every subpath in the packed package's exports map must have a smoke check
-    // above; adding a subpath without one fails here.
-    assert.deepEqual(imports.smokedSubpaths, imports.exportSubpaths);
-    assert.deepEqual(imports.subpathSmokeResults, {
-      '.': { x: 5, y: 2 },
-      './ai-sdk': 'function',
-      './android-adb': 'function',
-      './artifacts': 'undefined',
-      './batch': 'INVALID_ARGS',
-      './contracts': { x: 5, y: 5 },
-      './finders': 0,
-      './install-source': 'boolean',
-      './io': 'function',
-      './limrun': 'limrun',
-      // Type-only subpath: resolving the module from the packed exports map is
-      // the entire runtime check.
-      './remote-config': 'object',
-      './metro': 'https://public.example.test/index.bundle?platform=ios&dev=true&minify=false',
-      './selectors': true,
-    });
+    assert.ok(imports.denied.every(Boolean));
+    assert.equal(imports.pinnedRef, '@e4-s7');
     const cliStdout = await execFileText(
       process.execPath,
       [
@@ -427,4 +492,224 @@ test('installed package exposes Node APIs and packaged companion tunnel entrypoi
     await closeLoopbackServer(metroServer);
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('private source host isolates embedded runtimes, attachment, and shutdown', async (t) => {
+  const consumerRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-device-source-host-'));
+  t.after(() => fs.rmSync(consumerRoot, { recursive: true, force: true }));
+  fs.writeFileSync(
+    path.join(consumerRoot, 'fixture-plugin.mjs'),
+    String.raw`
+export const disposed = [];
+export const setups = [];
+export function fixture(provider, setupOverride) {
+  return {
+    apiVersion: 3,
+    contributes: [{
+      kind: 'provider',
+      provider,
+      credentials: { variables: [] },
+      setup: setupOverride ?? ((host) => {
+        setups.push([provider, host.env.HOST_MARKER]);
+        return {
+          runtime: {
+            provider,
+            leaseLifecycle: {},
+            ownsDevice: () => false,
+            getInteractor: () => undefined,
+            deviceInventoryProvider: () => ({ listDevices: async () => [] }),
+            shutdown: async () => {
+              disposed.push(provider + ':shutdown');
+            },
+          },
+          platformModule: {
+            owner: { kind: 'provider-runtime', provider, instance: provider },
+            loadRuntime: async () => ({}),
+          },
+          dispose: () => {
+            disposed.push(provider + ':dispose');
+          },
+        };
+      }),
+    }],
+  };
+}
+`,
+  );
+  const hosted = readJson(
+    await execFileText(
+      process.execPath,
+      [
+        '--experimental-strip-types',
+        '--input-type=module',
+        '-e',
+        String.raw`
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { createAgentDeviceClient } from ${JSON.stringify(pathToFileURL(path.join(repoRoot, 'packages/client/src/index.ts')).href)};
+import { startAgentDevice } from ${JSON.stringify(pathToFileURL(path.join(repoRoot, 'src/host.ts')).href)};
+
+const exec = promisify(execFile);
+const cwd = process.cwd();
+const beforeEnv = { ...process.env };
+const listeners = ['SIGINT', 'SIGTERM', 'uncaughtException', 'unhandledRejection'];
+const beforeListeners = listeners.map((event) => process.listeners(event));
+import { fixture, disposed, setups } from './fixture-plugin.mjs';
+fs.mkdirSync(path.join(cwd, '.agent-device'), { recursive: true });
+fs.writeFileSync(path.join(cwd, '.agent-device/config.json'), '{broken plugin store');
+const supplied = {
+  cwd,
+  env: {
+    HOME: cwd,
+    PATH: process.env.PATH,
+    HOST_MARKER: 'A',
+    AGENT_DEVICE_DAEMON_BASE_URL: 'http://127.0.0.1:9',
+  },
+};
+const a = await startAgentDevice({
+  stateDir: 'host-a',
+  host: supplied,
+  plugins: [
+    fixture('fixture-a'),
+    fixture('cloud'),
+    null,
+    { ...fixture('wrong-version'), apiVersion: 1 },
+    fixture('broken', () => {
+      throw new Error('fixture setup failure');
+    }),
+  ],
+});
+const bCwd = path.join(cwd, 'b-cwd');
+fs.mkdirSync(bCwd);
+const b = await startAgentDevice({
+  stateDir: 'host-b',
+  host: { cwd: bCwd, env: { ...supplied.env, HOST_MARKER: 'B' } },
+  plugins: [fixture('fixture-b')],
+});
+try {
+  supplied.env.HOST_MARKER = 'mutated';
+  assert.deepEqual(await a.client.sessions.list(), []);
+  assert.deepEqual(await b.client.sessions.list(), []);
+  assert.equal(b.clientConfig.cwd, bCwd);
+  assert.deepEqual(setups, [
+    ['fixture-a', 'A'],
+    ['fixture-b', 'B'],
+  ]);
+  const inventory = JSON.parse(fs.readFileSync(path.join(a.clientConfig.stateDir, 'daemon.json'), 'utf8')).plugins;
+  assert.equal(inventory.find((p) => p.provider === 'fixture-a').state, 'active');
+  assert.equal(
+    inventory.filter((p) => p.provider === 'cloud' && p.source === 'embedder')[0].error.reason,
+    'reserved_provider',
+  );
+  assert.equal(inventory.find((p) => p.provider === 'broken').state, 'failed');
+  assert.equal(inventory.find((p) => p.source === 'embedder' && p.provider === undefined).error.reason, 'invalid_plugin');
+  assert.equal(inventory.find((p) => p.provider === 'wrong-version').error.reason, 'incompatible-plugin-api');
+  assert.equal(process.cwd(), cwd);
+  assert.deepEqual({ ...process.env }, beforeEnv);
+  assert.deepEqual(
+    listeners.map((event) => process.listeners(event)),
+    beforeListeners,
+  );
+  await assert.rejects(startAgentDevice({ stateDir: a.clientConfig.stateDir, host: supplied, plugins: [fixture('rollback')] }), (error) => error.details?.reason === 'daemon_registration_refused' && error.details?.status === 'busy');
+  assert.deepEqual(disposed.splice(0), ['rollback:shutdown', 'rollback:dispose']);
+  const unprovenDir = path.join(cwd, 'unproven');
+  fs.mkdirSync(unprovenDir);
+  fs.writeFileSync(path.join(unprovenDir, 'daemon.lock'), 'legacy lock');
+  await assert.rejects(startAgentDevice({ stateDir: unprovenDir, host: supplied, plugins: [fixture('unproven')] }), (error) => error.details?.reason === 'daemon_registration_refused' && error.details?.status === 'unproven');
+  assert.equal(fs.readFileSync(path.join(unprovenDir, 'daemon.lock'), 'utf8'), 'legacy lock');
+  assert.deepEqual(disposed.splice(0), ['unproven:shutdown', 'unproven:dispose']);
+  const config = JSON.stringify(a.clientConfig);
+  const child = await exec(
+    process.execPath,
+    [
+      '--experimental-strip-types',
+      '--input-type=module',
+      '-e',
+      "import { createAgentDeviceClient } from " + JSON.stringify(${JSON.stringify(pathToFileURL(path.join(repoRoot, 'packages/client/src/index.ts')).href)}) + "; console.log(JSON.stringify(await createAgentDeviceClient(" + config + ").sessions.list()));",
+    ],
+    { cwd },
+  );
+  assert.deepEqual(JSON.parse(child.stdout), []);
+  const cli = ${JSON.stringify(path.join(repoRoot, 'src/bin.ts'))};
+  await assert.rejects(
+    exec(
+      process.execPath,
+      ['--experimental-strip-types', cli, 'daemon', 'stop', '--clean', '--state-dir', a.clientConfig.stateDir, '--json'],
+      { cwd },
+    ),
+    (error) => {
+      assert.equal(JSON.parse(error.stdout).error.details.reason, 'daemon-clean-not-detached');
+      return true;
+    },
+  );
+  assert.deepEqual(await a.client.sessions.list(), []);
+  await assert.rejects(
+    exec(
+      process.execPath,
+      ['--experimental-strip-types', cli, 'daemon', 'stop', '--state-dir', a.clientConfig.stateDir, '--json'],
+      { cwd },
+    ),
+    (error) => {
+      assert.equal(JSON.parse(error.stdout).error.details.reason, 'daemon-owner-embedded');
+      return true;
+    },
+  );
+  assert.deepEqual(await a.client.sessions.list(), []);
+  const [first, second] = await Promise.all([a.close(), a.close()]);
+  assert.strictEqual(first, second);
+  assert.deepEqual(first.requests, { drained: 0, abandoned: 0 });
+  assert.deepEqual(disposed, ['fixture-a:shutdown', 'fixture-a:dispose']);
+  assert.deepEqual(await b.client.sessions.list(), []);
+  const replacement = await startAgentDevice({
+    stateDir: a.clientConfig.stateDir,
+    host: { cwd, env: supplied.env },
+  });
+  try {
+    await assert.rejects(
+      createAgentDeviceClient(a.clientConfig).sessions.list(),
+      (error) => error.details?.reason === 'daemon-binding-mismatch',
+    );
+    const wrongToken = createAgentDeviceClient({
+      ...replacement.clientConfig,
+      daemonBinding: { ...replacement.clientConfig.daemonBinding, token: 'wrong-token' },
+    });
+    await assert.rejects(
+      wrongToken.sessions.list(),
+      (error) => error.details?.reason === 'daemon-binding-mismatch',
+    );
+  } finally {
+    await replacement.close();
+  }
+  console.log(
+    JSON.stringify({
+      attachedFromChild: true,
+      cleanRefused: true,
+      externalStopRefused: true,
+      siblingPreserved: true,
+      replacementRefused: true,
+      report: first,
+    }),
+  );
+} finally {
+  await a.close();
+  await b.close();
+}
+assert.deepEqual(disposed, [
+  'fixture-a:shutdown',
+  'fixture-a:dispose',
+  'fixture-b:shutdown',
+  'fixture-b:dispose',
+]);
+assert.equal(fs.existsSync(path.join(cwd, 'host-a', 'daemon.json')), false);
+
+`,
+      ],
+      { cwd: consumerRoot },
+    ),
+  );
+  assert.equal(hosted.attachedFromChild, true);
+  assert.equal(hosted.replacementRefused, true);
 });

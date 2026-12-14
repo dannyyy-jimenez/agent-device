@@ -19,6 +19,7 @@
 // non-.ts fixture whose owning suite cannot be derived). Existing GitHub CI
 // remains authoritative; this only optimizes local/agent feedback.
 
+import nativeDupesConfig from '../../.jscpd-native.json' with { type: 'json' };
 import { WIRE_SURFACE_FILES } from '../../test/wire-compat/surface.ts';
 import { deviceLaneOwnership } from './device-lanes.ts';
 
@@ -27,72 +28,9 @@ import { deviceLaneOwnership } from './device-lanes.ts';
 // the command-reference docs gate, which used to be reachable only as a workflow
 // job nothing in this repo could name. The run-gate action is the only way a CI lane
 // declares ownership, so `check:gate-manifest` fails when a registered check has no lane.
-// Raw shell earns no ownership credit.
-export type CheckId =
-  | 'format'
-  | 'lint'
-  | 'typecheck'
-  | 'test-app-typecheck'
-  | 'test-app-security'
-  | 'layering'
-  | 'di-seams'
-  | 'fallow'
-  | 'mcp-metadata'
-  | 'build'
-  | 'package'
-  | 'vitest-related'
-  | 'unit'
-  | 'unit-ci'
-  | 'coverage'
-  | 'provider-integration'
-  | 'integration-node'
-  | 'macos-coverage'
-  | 'ios-snapshot-differential'
-  | 'integration-progress'
-  | 'swift-runner-ios'
-  | 'swift-runner-macos'
-  | 'android-helpers'
-  | 'macos-helper'
-  | 'web-smoke'
-  | 'replay-compat'
-  | 'daemon-wire-compat'
-  // Tooling gates: each proves one of the checkers above still behaves.
-  | 'affected-selector'
-  | 'gate-manifest'
-  | 'gate-manifest-model'
-  | 'depgraph'
-  | 'tmpdir-leaks'
-  | 'tmpdir-leaks-model'
-  | 'coverage-model'
-  | 'wire-compat-model'
-  | 'production-exports'
-  | 'bundle-owner-files'
-  | 'freerange'
-  | 'fixture-cache'
-  | 'fixture-fallback'
-  | 'command-docs'
-  | 'agent-guidance'
-  | 'xctest-selection'
-  // Gates that drive their own runner — declared nowhere, registered here.
-  | 'maestro-conformance'
-  | 'maestro-differential'
-  | 'maestro-regenerate'
-  | 'fuzz-parsers'
-  | 'mutation'
-  | 'mutation-affected'
-  | 'mutation-check'
-  | 'mutation-model'
-  | 'concurrency-torture'
-  | 'replay-ios'
-  | 'replay-ios-device'
-  | 'replay-macos'
-  | 'replay-linux'
-  | 'linux-command-evidence'
-  | 'replay-android';
-
-// The complete local check universe. A fail-open plan selects all of these;
-// keep it in sync with the catalog in checks.ts (asserted by the self-test).
-export const ALL_CHECKS: readonly CheckId[] = [
+// Raw shell earns no ownership credit. A fail-open plan selects all of these; keep it in sync
+// with the catalog in checks.ts (asserted by the self-test).
+export const ALL_CHECKS = [
   'format',
   'lint',
   'typecheck',
@@ -101,6 +39,8 @@ export const ALL_CHECKS: readonly CheckId[] = [
   'layering',
   'di-seams',
   'fallow',
+  'native-dupes',
+  'native-dupes-model',
   'mcp-metadata',
   'build',
   'package',
@@ -113,10 +53,14 @@ export const ALL_CHECKS: readonly CheckId[] = [
   'unit',
   'unit-ci',
   'coverage',
+  'coverage-crap',
   'provider-integration',
   'integration-progress',
   'swift-runner-ios',
   'swift-runner-macos',
+  'swift-runner-tvos',
+  'swift-runner-visionos',
+  'swift-runner-watchos',
   'android-helpers',
   'macos-helper',
   'web-smoke',
@@ -129,6 +73,7 @@ export const ALL_CHECKS: readonly CheckId[] = [
   'tmpdir-leaks',
   'tmpdir-leaks-model',
   'coverage-model',
+  'coverage-crap-model',
   'wire-compat-model',
   'production-exports',
   'bundle-owner-files',
@@ -136,8 +81,15 @@ export const ALL_CHECKS: readonly CheckId[] = [
   'fixture-cache',
   'fixture-fallback',
   'command-docs',
+  'adr-citations',
+  'capabilities-matrix',
+  'docs-links',
+  'docs-prose',
   'agent-guidance',
+  'pr-body',
   'xctest-selection',
+  'runner-error-codes',
+  'packaged-runner-swift',
   'maestro-conformance',
   'maestro-differential',
   'maestro-regenerate',
@@ -153,7 +105,9 @@ export const ALL_CHECKS: readonly CheckId[] = [
   'replay-linux',
   'linux-command-evidence',
   'replay-android',
-];
+] as const;
+
+export type CheckId = (typeof ALL_CHECKS)[number];
 
 export type SelectionReason = {
   check: CheckId;
@@ -189,9 +143,12 @@ const ROOT_TOOLING = new Set([
   'pnpm-workspace.yaml',
   'tsconfig.json',
   'tsconfig.lib.json',
+  'tsconfig.typecheck.json',
   'tsdown.config.ts',
   'vitest.config.ts',
   '.fallowrc.json',
+  '.jscpd-native.json',
+  'native-dupes-baseline.json',
   'oxlint.config.ts',
   '.oxfmtrc.json',
   '.npmrc',
@@ -213,7 +170,7 @@ function isWorkflowTooling(file: string): boolean {
   );
 }
 
-export function isDocs(file: string): boolean {
+function isDocs(file: string): boolean {
   // skills/ Markdown is agent guidance prose with no owning suite (the
   // SkillGym harness was removed), so it classifies as docs like the rest.
   return (
@@ -261,11 +218,25 @@ const staticTsGates: OwnershipRule = ({ file, isTs, underSrc, underTest }) =>
       ]
     : [];
 
+// Unit-suite gates such as eager-closure-budgets read production sources as text (git trees,
+// parsed module graphs) instead of importing them, so `vitest related` cannot select them. A
+// production source change therefore runs the whole unit suite, beside the related run that
+// covers the other Vitest projects.
+function textReadingUnitGates(file: string): SelectionReason {
+  return reason(
+    'unit',
+    file,
+    'own:unit-text-gates',
+    'unit-suite gates read production sources as text, which the Vitest module graph cannot trace',
+  );
+}
+
 const srcProdGate: OwnershipRule = ({ file, isSrcProd }) => {
   if (!isSrcProd) return [];
   return [
     reason('layering', file, 'gate:layering', 'layering guard reads production src/ modules'),
     reason('build', file, 'src-prod', 'production source is compiled by the build'),
+    textReadingUnitGates(file),
   ];
 };
 
@@ -287,6 +258,38 @@ const vitestRelatedOwnership: OwnershipRule = ({ file, isTs, underSrc, underTest
           'vitest:related',
           'Vitest resolves affected tests through its static module graph',
         ),
+      ]
+    : [];
+
+const replayBackendOwnership: OwnershipRule = ({ file }) =>
+  (file.endsWith('.ts') &&
+    (file.startsWith('packages/maestro/src/') ||
+      file.startsWith('packages/maestro/test/conformance/') ||
+      file.startsWith('packages/replay-port/src/'))) ||
+  /^packages\/plugins\/src\/(?:registry|replay-backend|store|discovery|validate)\./.test(file)
+    ? [
+        reason(
+          'maestro-conformance',
+          file,
+          'own:replay-backend-conformance',
+          'managed replay backends retain the generated conformance oracle',
+        ),
+        reason(
+          'maestro-differential',
+          file,
+          'own:replay-backend-differential',
+          'installed replay backends retain live outcome and timing invariants',
+        ),
+        ...(file.startsWith('packages/maestro/test/conformance/')
+          ? [
+              reason(
+                'unit',
+                file,
+                'own:maestro-conformance-unit',
+                'the unit suite covers conformance selector projection and its shared helpers',
+              ),
+            ]
+          : []),
       ]
     : [];
 
@@ -314,13 +317,16 @@ const workspacePackageOwnership: OwnershipRule = ({ file, isTs }) => {
   if (!isTestPath(file)) {
     selections.push(
       reason('build', file, 'package-src', 'package source is bundled into the published artifact'),
+      textReadingUnitGates(file),
     );
   }
   return selections;
 };
 
+// The Apple runner package is the Apple-family engine platform-apple composes, so it carries the
+// same scenario ownership as a platform package despite its name.
 const platformPackageScenarioOwnership: OwnershipRule = ({ file, isTs }) => {
-  if (!isTs || !/^packages\/platform-[^/]+\/src\//.test(file)) {
+  if (!isTs || !/^packages\/(?:platform-[^/]+|apple-runner)\/src\//.test(file)) {
     return [];
   }
   return [
@@ -438,6 +444,28 @@ const daemonWireCompatOwnership: OwnershipRule = ({ file }) => {
   ];
 };
 
+// The runner compiles the snapshot bridge reader from apple/snapshot-bridge. The directory prefix
+// selects the build for a reader file added there without a second file list in this module; the
+// runner cache key itself hashes only SHARED_SNAPSHOT_BRIDGE_READER_FILENAMES.
+const ownsAppleRunnerBuildSource = (file: string): boolean =>
+  file.startsWith('apple/runner/') ||
+  file.startsWith('apple/snapshot-presentation/') ||
+  file.startsWith('apple/snapshot-bridge/') ||
+  (file.startsWith('packages/apple-runner/src/') && !file.includes('/__tests__/')) ||
+  file.endsWith('.swift');
+
+const nativeDupesOwnership: OwnershipRule = ({ file }) =>
+  nativeDupesConfig.path.some((root) => file.startsWith(`${root}/`))
+    ? [
+        reason(
+          'native-dupes',
+          file,
+          'own:native-dupes',
+          'jscpd compares native code against the clone baseline',
+        ),
+      ]
+    : [];
+
 const BUILD_OWNERSHIP: ReadonlyArray<{
   check: CheckId;
   rule: string;
@@ -450,22 +478,43 @@ const BUILD_OWNERSHIP: ReadonlyArray<{
     detail: 'the required macOS lane runs the Swift/TypeScript snapshot differential',
     owns: (file) =>
       file.startsWith('packages/capture-kit/src/ios-snapshot-engine/') ||
+      file === 'packages/capture-kit/test/ios-snapshot-differential.test.ts' ||
       file.startsWith('apple/snapshot-presentation/') ||
-      file === 'contracts/fixtures/ios-snapshot-engine-conformance.json',
+      file === 'packages/kernel/src/rect.ts' ||
+      file === 'contracts/fixtures/ios-snapshot-engine-conformance.json' ||
+      file === 'contracts/fixtures/snapshot-actionability-policy.json',
   },
-  // Both platform builds compile the same runner sources, and each is a separate
-  // gate in a separate lane, so a Swift change owns both.
+  // The native runner cache hashes these source trees for both Apple targets.
+  // Keep the build owner broader than the current file extensions.
   {
     check: 'swift-runner-ios',
     rule: 'own:swift',
     detail: 'Swift runner sources require the iOS XCUITest build',
-    owns: (file) => file.startsWith('apple/runner/') || file.endsWith('.swift'),
+    owns: ownsAppleRunnerBuildSource,
   },
   {
     check: 'swift-runner-macos',
     rule: 'own:swift',
     detail: 'Swift runner sources require the macOS XCUITest build',
-    owns: (file) => file.startsWith('apple/runner/') || file.endsWith('.swift'),
+    owns: ownsAppleRunnerBuildSource,
+  },
+  {
+    check: 'swift-runner-tvos',
+    rule: 'own:swift',
+    detail: 'Swift runner sources require the tvOS XCUITest build',
+    owns: ownsAppleRunnerBuildSource,
+  },
+  {
+    check: 'swift-runner-visionos',
+    rule: 'own:swift',
+    detail: 'Swift runner sources require the visionOS XCUITest build',
+    owns: ownsAppleRunnerBuildSource,
+  },
+  {
+    check: 'swift-runner-watchos',
+    rule: 'own:swift',
+    detail: 'Swift runner sources require the watchOS XCUITest build',
+    owns: ownsAppleRunnerBuildSource,
   },
   // The PR lane names each runner XCTest method it runs, so renaming or deleting one
   // silently shrinks that lane. Selected here so the drift shows up on the change that
@@ -475,6 +524,28 @@ const BUILD_OWNERSHIP: ReadonlyArray<{
     rule: 'own:xctest-selection',
     detail: 'runner test methods must stay selected in CI and stripped from the npm source bundle',
     owns: (file) => file.startsWith('apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests/'),
+  },
+  // The Swift error-code enums are generated from the TypeScript declarations, so each of the
+  // three files that decide the result owns the drift check.
+  {
+    check: 'runner-error-codes',
+    rule: 'own:runner-error-codes',
+    detail: 'the Swift runner error-code enums are generated from runner-contract.ts',
+    owns: (file) =>
+      file === 'apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests/RunnerErrorCodes.swift' ||
+      file === 'packages/apple-runner/src/runner-contract.ts' ||
+      file === 'scripts/generate-runner-error-codes.ts',
+  },
+  // The platform builds compile the checkout. Users compile the packaged runner.
+  {
+    check: 'packaged-runner-swift',
+    rule: 'own:packaged-runner-swift',
+    detail: 'packaged runner sources must drop eligible comments and keep checkout line numbers',
+    owns: (file) =>
+      file.startsWith('apple/runner/') ||
+      file === 'apple/snapshot-bridge/ForegroundApplicationGeometry.h' ||
+      file === 'scripts/package-apple-runner-source.mjs' ||
+      file === 'scripts/strip-swift-comments.mjs',
   },
   {
     check: 'android-helpers',
@@ -486,22 +557,29 @@ const BUILD_OWNERSHIP: ReadonlyArray<{
   {
     check: 'unit',
     rule: 'own:android-package-test-fixture',
-    detail: 'the Android package test fixture is consumed by the unit suite',
+    detail: 'Android package test fixtures are consumed by the unit suite',
     owns: (file) =>
-      file ===
-      'packages/platform-android/src/__tests__/test-utils/fixtures/android-helper-apk.fixture',
+      file.startsWith('packages/platform-android/') &&
+      file.includes('/fixtures/') &&
+      (file.endsWith('.fixture') || file.endsWith('.apk')),
   },
   {
     check: 'macos-helper',
     rule: 'own:macos-helper',
     detail: 'macOS helper is a separate Swift package build',
-    owns: (file) => file.startsWith('apple/macos-helper/'),
+    owns: (file) => file.startsWith('packages/platform-macos/macos-helper/'),
   },
   {
     check: 'mcp-metadata',
     rule: 'own:mcp',
     detail: 'MCP registry metadata must stay in sync',
     owns: (file) => file === 'server.json' || file === 'smithery.yaml',
+  },
+  {
+    check: 'docs-links',
+    rule: 'own:docs-links',
+    detail: 'the site builds /.well-known/mcp.json from server.json',
+    owns: (file) => file === 'server.json',
   },
   // image-size ships no fixed version for its parser DoS advisories; the in-tree
   // pnpm patch is the mitigation, and only its defining files own the proof.
@@ -513,6 +591,19 @@ const BUILD_OWNERSHIP: ReadonlyArray<{
       file.startsWith('examples/test-app/patches/') ||
       file.startsWith('examples/test-app/security/') ||
       file === 'examples/test-app/pnpm-workspace.yaml',
+  },
+  // In-package payload captures: a recorded tool response checked in under a package's fixture
+  // directory (`packages/*/**/__tests__/fixtures/*.json`, or a `fixtures/` dir beside the module that
+  // reads it). Nothing builds them and no `.ts` sibling names them, so without this a capture edit
+  // fails the gate open even though exactly one suite asserts against it.
+  {
+    check: 'unit',
+    rule: 'own:package-capture',
+    detail: 'the vitest unit suite reads the captured payload',
+    owns: (file) =>
+      file.startsWith('packages/') &&
+      file.endsWith('.json') &&
+      (file.includes('/__tests__/fixtures/') || file.includes('/fixtures/')),
   },
   // TS/Swift golden tables (`contracts/fixtures/*.json`): the vitest parity test and the
   // runner XCTest twin both read them, so a table edit owns the unit lane and both runner
@@ -559,32 +650,93 @@ const buildOwnership: OwnershipRule = ({ file }, input) => {
 // carry executable contracts and must reach their focused workflow even when the
 // main CI workflow ignores documentation.
 const COMMAND_DOCS = 'website/docs/docs/commands.md';
-const AGENT_GUIDANCE = new Set(['AGENTS.md', 'CONTEXT.md']);
+const AGENT_GUIDANCE = new Set(['AGENTS.md', 'docs/adr/FORMAT.md']);
+
+const ADR_RECORD = /^docs\/adr\/\d{4}-.*\.md$/;
 
 function isAgentGuidance(file: string): boolean {
   return AGENT_GUIDANCE.has(file) || file.startsWith('docs/agents/');
 }
 
-const docsOwnership: OwnershipRule = ({ file }) =>
-  isAgentGuidance(file)
-    ? [
-        reason(
-          'agent-guidance',
-          file,
-          'own:agent-guidance',
-          'agent guidance is held to glossary, routing, and context-budget contracts',
-        ),
-      ]
-    : file === COMMAND_DOCS
-      ? [
-          reason(
-            'command-docs',
-            file,
-            'own:command-docs',
-            'the command reference is asserted against the CLI in both directions',
-          ),
-        ]
-      : [];
+// The user docs: README and the docs site pages. `check:doc-prose` reads them; `check:doc-links`
+// resolves their links and also reruns when the site's own code changes: its manifest, config,
+// pages and components (everything in website/ outside the docs tree and loose Markdown).
+function isSiteBuildInput(file: string): boolean {
+  return file.startsWith('website/') && !file.startsWith('website/docs/') && !/\.mdx?$/.test(file);
+}
+
+// The generated capabilities page. Its cells are a read of the runtime facts, so the
+// page and the generator that renders it share one drift gate.
+const CAPABILITIES_PAGE = 'website/docs/docs/capabilities.md';
+
+function isUserDocPage(file: string): boolean {
+  return file === 'README.md' || (file.startsWith('website/docs/') && /\.mdx?$/.test(file));
+}
+
+const docsOwnership: OwnershipRule = ({ file }) => {
+  const selections: SelectionReason[] = [];
+  if (isAgentGuidance(file)) {
+    selections.push(
+      reason(
+        'agent-guidance',
+        file,
+        'own:agent-guidance',
+        'agent guidance is held to glossary, routing, and context-budget contracts',
+      ),
+    );
+  }
+  if (file === COMMAND_DOCS) {
+    selections.push(
+      reason(
+        'command-docs',
+        file,
+        'own:command-docs',
+        'the command reference is asserted against the CLI in both directions',
+      ),
+    );
+  }
+  if (ADR_RECORD.test(file)) {
+    selections.push(
+      reason(
+        'adr-citations',
+        file,
+        'own:adr-citations',
+        'every repository file an ADR cites must exist',
+      ),
+    );
+  }
+  if (file === CAPABILITIES_PAGE) {
+    selections.push(
+      reason(
+        'capabilities-matrix',
+        file,
+        'own:capabilities-matrix',
+        'the capabilities page is generated from runtime facts and must match them',
+      ),
+    );
+  }
+  if (isUserDocPage(file) || isSiteBuildInput(file)) {
+    selections.push(
+      reason(
+        'docs-links',
+        file,
+        'own:docs-links',
+        'internal docs links must land on an existing page and heading',
+      ),
+    );
+  }
+  if (isUserDocPage(file)) {
+    selections.push(
+      reason(
+        'docs-prose',
+        file,
+        'own:docs-prose',
+        'user docs avoid filler, marketing, and time-relative words',
+      ),
+    );
+  }
+  return selections;
+};
 
 // Live device lanes, by platform family (device-lanes.ts). Selected here alongside the
 // static gates so a TypeScript-only Apple change carries its iOS/macOS lanes in the plan.
@@ -601,8 +753,10 @@ const OWNERSHIP_RULES: readonly OwnershipRule[] = [
   macosCoverageOwnership,
   testAppOwnership,
   replayCompatOwnership,
+  replayBackendOwnership,
   daemonWireCompatOwnership,
   buildOwnership,
+  nativeDupesOwnership,
   deviceLaneRule,
 ];
 

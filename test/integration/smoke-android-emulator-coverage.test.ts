@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { PUBLIC_COMMANDS } from '@agent-device/command-registry/catalog';
+import { assertCoverageClassificationSummaryWiredToManifest } from './support/coverage-classification.ts';
 import { ANDROID_EMULATOR_BEHAVIOR_COVERAGE } from './android-emulator-e2e/behavior-coverage.ts';
 import { ANDROID_PERMISSION_PROMPT_COMMAND } from './android-emulator-e2e/live-lifecycle-scenario.ts';
 import {
@@ -19,8 +20,9 @@ import {
   selectAndroidEmulatorScenarios,
 } from './android-emulator-e2e/scenarios.ts';
 
-test('Android emulator coverage exhaustively classifies the public catalog', () => {
-  const publicCommands = Object.values(PUBLIC_COMMANDS).sort();
+const publicCommands = Object.values(PUBLIC_COMMANDS).sort();
+
+test('Android emulator coverage declarations cover exactly the public catalog with an assertion and owner', () => {
   assert.deepEqual(Object.keys(ANDROID_EMULATOR_E2E_COVERAGE).sort(), publicCommands);
   for (const command of publicCommands) {
     const entry = ANDROID_EMULATOR_E2E_COVERAGE[command];
@@ -37,18 +39,16 @@ test('Android emulator coverage exhaustively classifies the public catalog', () 
   }
 });
 
-test('Android coverage report summary accounts for every manifest classification', () => {
-  const summary = ANDROID_EMULATOR_COVERAGE_CLASSIFICATION_SUMMARY;
-  assert.deepEqual(summary, {
-    contract: 13,
-    gap: 0,
-    live: 41,
-    total: 54,
-  });
-  assert.equal(summary.live + summary.contract + summary.gap, summary.total);
+test('Android coverage classification summary is the rollup of the manifest declarations', () => {
+  assertCoverageClassificationSummaryWiredToManifest(
+    'Android emulator',
+    ANDROID_EMULATOR_E2E_COVERAGE,
+    ANDROID_EMULATOR_COVERAGE_CLASSIFICATION_SUMMARY,
+    publicCommands,
+  );
 });
 
-test('Android live command ownership is structural and exhaustive', () => {
+test('Android scenario command declarations equal the live manifest rows with one owner per command', () => {
   assert.deepEqual(
     [...ANDROID_EMULATOR_FIXTURE_BOOTSTRAP.commands].sort(),
     liveCommandsForScenario(ANDROID_EMULATOR_FIXTURE_BOOTSTRAP.id).sort(),
@@ -169,7 +169,7 @@ test('Android emulator scenarios can be selected as an ordered subset', () => {
   assert.equal(scenarioIdsFromEnv(undefined), undefined);
 });
 
-test('Android emulator coverage completeness is scoped to the executed subset', () => {
+test('Android emulator completeness checks selected scenario completion and recorded command and behavior evidence', () => {
   const captureScenario = selectAndroidEmulatorScenarios(['smoke:capture-close'])[0];
   assert.ok(captureScenario);
   const selected = [ANDROID_EMULATOR_FIXTURE_BOOTSTRAP, captureScenario];
@@ -209,7 +209,7 @@ test('Android emulator coverage completeness is scoped to the executed subset', 
   );
 });
 
-test('Android command-contract declarations are unique and exhaustive', () => {
+test('Android command-contract evidence names an existing test file and claims exactly the rows that cite it', () => {
   const contractEntries = Object.entries(ANDROID_EMULATOR_E2E_COVERAGE).filter(
     (
       entry,
@@ -221,31 +221,44 @@ test('Android command-contract declarations are unique and exhaustive', () => {
       >,
     ] => entry[1].level === 'command-contract',
   );
-  const declarations = new Map<string, (typeof contractEntries)[number][1]['evidence']>();
+  const declarations = new Map<
+    string,
+    { evidence: (typeof contractEntries)[number][1]['evidence']; citedBy: string[] }
+  >();
   for (const [command, entry] of contractEntries) {
     const { evidence } = entry;
-    assert.ok(evidence.testName.trim().length > 0, `${evidence.owner} needs an executable test`);
-    if (evidence.owner.endsWith('.ts')) {
-      const evidencePath = path.resolve(evidence.owner);
-      assert.equal(fs.existsSync(evidencePath), true, `${command} owner does not exist`);
-      assert.equal(
-        fs.readFileSync(evidencePath, 'utf8').includes(evidence.testName),
-        true,
-        `${command} evidence is not named in ${evidence.owner}`,
-      );
-    }
+    assert.ok(evidence.testName.trim().length > 0, `${evidence.owner} needs a named test`);
+    const evidencePath = path.resolve(evidence.owner);
+    assert.equal(
+      fs.existsSync(evidencePath),
+      true,
+      `${command} owner ${evidence.owner} is no file`,
+    );
+    assert.equal(
+      fs.readFileSync(evidencePath, 'utf8').includes(evidence.testName),
+      true,
+      `${command} owner file lacks the evidence test text in ${evidence.owner}`,
+    );
     const declarationKey = `${evidence.owner}:${evidence.testName}`;
     const existing = declarations.get(declarationKey);
     if (existing) {
-      assert.deepEqual(existing, evidence, `${command} contract evidence is inconsistent`);
+      assert.deepEqual(existing.evidence, evidence, `${command} contract evidence is inconsistent`);
+      existing.citedBy.push(command);
     } else {
-      declarations.set(declarationKey, evidence);
+      declarations.set(declarationKey, { evidence, citedBy: [command] });
     }
   }
-  assert.ok(declarations.size > 0, 'Android command contracts need executable evidence');
+  assert.ok(declarations.size > 0, 'Android command contracts need declared evidence');
+  for (const { evidence, citedBy } of declarations.values()) {
+    assert.deepEqual(
+      [...evidence.commands].sort(),
+      citedBy.sort(),
+      `${evidence.owner} must claim exactly the command-contract rows that cite it`,
+    );
+  }
 });
 
-test('Android behavior patterns are owned by live fixture journeys', () => {
+test('Android behavior declarations equal the scenario behavior declarations with one owner each', () => {
   const claimedBehaviors = ANDROID_EMULATOR_LIVE_SCENARIOS.flatMap(
     (scenario) => scenario.behaviors,
   );
@@ -271,7 +284,7 @@ test('Android behavior patterns are owned by live fixture journeys', () => {
   );
 });
 
-test('Android fact-owned denials carry runtime contract evidence', () => {
+test('Android fact-owned denials are declared command-contract', () => {
   assert.equal(
     ANDROID_EMULATOR_E2E_COVERAGE[PUBLIC_COMMANDS.tvRemote].level,
     'command-contract',

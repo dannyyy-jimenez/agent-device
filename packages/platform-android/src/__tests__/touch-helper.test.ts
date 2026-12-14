@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 import './test-utils/android-host-test-setup.ts';
-import { buildGesturePlan } from '@agent-device/contracts/gesture-plan';
+import { buildGesturePlan } from '@agent-device/gestures/gesture-plan';
 import { AppError } from '@agent-device/kernel/errors';
 import { withAndroidAdbProvider } from '../adb-executor.ts';
+import { doubleTapAndroid } from '../input-actions.ts';
 import { resetAndroidSnapshotHelperSessions } from '../snapshot-helper-session-lifecycle.ts';
 import { executeAndroidTouchPlan } from '../touch-executor.ts';
 import { lowerAndroidTouchPlan } from '../touch-plan-lowering.ts';
@@ -12,7 +13,7 @@ import {
   executeAndroidTouchHelperPlan,
   normalizeAndroidTouchHelperGestureRequest,
   readAndroidTouchHelperFinalRecord,
-  readAndroidTouchHelperViewport,
+  readAndroidTouchHelperViewportReading,
 } from '../touch-helper.ts';
 import { resolveAndroidHelperArtifact } from '../helper-package-install.ts';
 import { ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT } from './test-utils/android-snapshot-helper.ts';
@@ -81,6 +82,50 @@ test('dual-pointer plans normalize to a transform request and preserve exact sam
   );
 });
 
+test('a multi-finger tap normalizes to a tap request with one stationary path per contact', () => {
+  const tap = buildGesturePlan(
+    {
+      intent: 'tap',
+      points: [
+        { x: 100, y: 200 },
+        { x: 200, y: 300 },
+        { x: 300, y: 400 },
+      ],
+      holdMs: 40,
+    },
+    viewport,
+  );
+  const request = normalizeAndroidTouchHelperGestureRequest(lowerAndroidTouchPlan(tap));
+
+  assert.deepEqual(request, {
+    kind: 'tap',
+    durationMs: 40,
+    pointers: [
+      {
+        pointerId: 0,
+        samples: [
+          { offsetMs: 0, x: 100, y: 200 },
+          { offsetMs: 40, x: 100, y: 200 },
+        ],
+      },
+      {
+        pointerId: 1,
+        samples: [
+          { offsetMs: 0, x: 200, y: 300 },
+          { offsetMs: 40, x: 200, y: 300 },
+        ],
+      },
+      {
+        pointerId: 2,
+        samples: [
+          { offsetMs: 0, x: 300, y: 400 },
+          { offsetMs: 40, x: 300, y: 400 },
+        ],
+      },
+    ],
+  });
+});
+
 test('long press lowers to a stationary single-pointer helper request', () => {
   const request = normalizeAndroidTouchHelperGestureRequest(longPressPlan());
   assert.equal(request.kind, 'swipe');
@@ -137,9 +182,82 @@ test('readAndroidTouchHelperFinalRecord throws when no final result record is pr
   });
 });
 
+test('Android double tap sends one helper gesture at the requested coordinates', async () => {
+  const device = makeIsolatedDevice();
+  const controller = new AbortController();
+  const payloads: unknown[] = [];
+  let dispatchedSignal: AbortSignal | undefined;
+  await withAndroidAdbProvider(
+    {
+      exec: currentVersionAdb(async (args, options) => {
+        assert.deepEqual(args.slice(0, 9), [
+          'shell',
+          'am',
+          'instrument',
+          '-w',
+          '-e',
+          'mode',
+          'gesture',
+          '-e',
+          'payloadBase64',
+        ]);
+        payloads.push(JSON.parse(Buffer.from(args[9]!, 'base64').toString('utf8')));
+        dispatchedSignal = options?.signal;
+        return {
+          exitCode: 0,
+          stdout: resultRecord({ ok: 'true', kind: 'doubleTap', injectedEvents: '4' }),
+          stderr: '',
+        };
+      }),
+    },
+    { serial: device.id },
+    async () => await doubleTapAndroid(device, 108, 216, controller.signal),
+  );
+  assert.deepEqual(payloads, [
+    { protocol: ANDROID_TOUCH_PLAN_PROTOCOL, kind: 'doubleTap', x: 108, y: 216 },
+  ]);
+  assert.equal(dispatchedSignal, controller.signal);
+});
+
+test('Android double tap refuses a helper that cannot plan it, before any tap is sent', async () => {
+  const device = makeIsolatedDevice();
+  vi.mocked(resolveAndroidHelperArtifact).mockResolvedValueOnce({
+    apkPath: ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT.apkPath,
+    manifest: {
+      ...manifest,
+      helperApiVersion: 2,
+      sha256: ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT.manifest.sha256,
+    },
+  } as Awaited<ReturnType<typeof resolveAndroidHelperArtifact>>);
+  let instrumentCalls = 0;
+  await assert.rejects(
+    async () =>
+      await withAndroidAdbProvider(
+        {
+          exec: currentVersionAdb(async () => {
+            instrumentCalls += 1;
+            return { exitCode: 0, stdout: '', stderr: '' };
+          }),
+        },
+        { serial: device.id },
+        async () => await doubleTapAndroid(device, 108, 216),
+      ),
+    (error: unknown) => {
+      assert.ok(error instanceof AppError);
+      assert.equal(error.code, 'UNSUPPORTED_OPERATION');
+      assert.equal(error.details?.reason, 'android-double-tap-helper-unsupported');
+      assert.equal(error.details?.dispatched, 'no');
+      assert.equal(error.details?.helperApiVersion, 2);
+      assert.equal(error.details?.requiredHelperApiVersion, 3);
+      return true;
+    },
+  );
+  assert.equal(instrumentCalls, 0);
+});
+
 test('one-shot gesture instruments the snapshot-helper runner with the touch-plan payload', async () => {
   const device = makeIsolatedDevice();
-  let capturedArgs: string[] | undefined;
+  let capturedArgs: readonly string[] | undefined;
   let capturedTimeoutMs: number | undefined;
   const result = await withAndroidAdbProvider(
     {
@@ -261,11 +379,11 @@ test('a provider-supplied snapshotHelperArtifact overrides the bundled artifact 
       // gestures must install and run the provider's helper, same as snapshots do, never the
       // bundled artifact resolver.
       exec: async (args) => {
-        if (args.includes('--show-versioncode')) {
+        if (args.join(' ').includes('dumpsys package')) {
           probeArgs = [...args];
           return {
             exitCode: 0,
-            stdout: `package:${providerArtifact.manifest.packageName} versionCode:1`,
+            stdout: `Package [${providerArtifact.manifest.packageName}] (0):\n    versionCode=1`,
             stderr: '',
           };
         }
@@ -376,9 +494,36 @@ test('unparseable output with a non-zero exit code reports a helper failure', as
   );
 });
 
+test('a parsed helper result with a non-zero exit keeps the recognized adb failure details', async () => {
+  const device = makeIsolatedDevice();
+  await assert.rejects(
+    withAndroidAdbProvider(
+      {
+        exec: currentVersionAdb(async () => ({
+          exitCode: 1,
+          stdout: [resultRecord({ ok: 'true', kind: 'swipe' }), 'INSTRUMENTATION_CODE: 0'].join(
+            '\n',
+          ),
+          stderr: 'adb: device offline',
+        })),
+      },
+      { serial: device.id },
+      async () => await executeAndroidTouchHelperPlan(device, lowerAndroidTouchPlan(flingPlan())),
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof AppError);
+      assert.equal(error.message, 'Android automation helper failed');
+      assert.equal(error.details?.adbFailure, 'device_offline');
+      assert.equal(typeof error.details?.hint, 'string');
+      assert.equal(error.details?.retriable, true);
+      return true;
+    },
+  );
+});
+
 test('one-shot viewport instruments the snapshot-helper runner and validates bounds', async () => {
   const device = makeIsolatedDevice();
-  let capturedArgs: string[] | undefined;
+  let capturedArgs: readonly string[] | undefined;
   const viewportResult = await withAndroidAdbProvider(
     {
       exec: currentVersionAdb(async (args) => {
@@ -394,7 +539,7 @@ test('one-shot viewport instruments the snapshot-helper runner and validates bou
       }),
     },
     { serial: device.id },
-    async () => await readAndroidTouchHelperViewport(device),
+    async () => await readAndroidTouchHelperViewportReading(device),
   );
 
   assert.deepEqual(capturedArgs, [
@@ -407,7 +552,73 @@ test('one-shot viewport instruments the snapshot-helper runner and validates bou
     'viewport',
     manifest.instrumentationRunner,
   ]);
-  assert.deepEqual(viewportResult, { x: 10, y: 20, width: 300, height: 500 });
+  assert.deepEqual(viewportResult, { viewport: { x: 10, y: 20, width: 300, height: 500 } });
+});
+
+test('one-shot viewport reports the input method window it read beside the app window', async () => {
+  // #2500: the scroll owner needs the live IME bounds, and the helper already walked the window list
+  // that contains them. They arrive in the same absolute screen space as the app window.
+  const device = makeIsolatedDevice();
+  const reading = await withAndroidAdbProvider(
+    {
+      exec: currentVersionAdb(async () => ({
+        exitCode: 0,
+        stdout: [
+          resultRecord({
+            ok: 'true',
+            x: '0',
+            y: '120',
+            width: '1080',
+            height: '2000',
+            keyboardX: '0',
+            keyboardY: '1600',
+            keyboardWidth: '1080',
+            keyboardHeight: '520',
+          }),
+          'INSTRUMENTATION_CODE: 0',
+        ].join('\n'),
+        stderr: '',
+      })),
+    },
+    { serial: device.id },
+    async () => await readAndroidTouchHelperViewportReading(device),
+  );
+
+  assert.deepEqual(reading, {
+    viewport: { x: 0, y: 120, width: 1080, height: 2000 },
+    keyboard: { x: 0, y: 1600, width: 1080, height: 520 },
+  });
+});
+
+test('a helper that reports no input method window yields no keyboard rather than a zero frame', async () => {
+  // An installed helper older than the keyboard read omits the keys entirely; a helper that cannot
+  // see the IME must not become evidence that every scroll is blocked.
+  const device = makeIsolatedDevice();
+  const reading = await withAndroidAdbProvider(
+    {
+      exec: currentVersionAdb(async () => ({
+        exitCode: 0,
+        stdout: [
+          resultRecord({
+            ok: 'true',
+            x: '0',
+            y: '0',
+            width: '1080',
+            height: '2280',
+            keyboardX: '0',
+            keyboardY: '1600',
+            keyboardWidth: '1080',
+          }),
+          'INSTRUMENTATION_CODE: 0',
+        ].join('\n'),
+        stderr: '',
+      })),
+    },
+    { serial: device.id },
+    async () => await readAndroidTouchHelperViewportReading(device),
+  );
+
+  assert.deepEqual(reading, { viewport: { x: 0, y: 0, width: 1080, height: 2280 } });
 });
 
 test('one-shot viewport rejects invalid bounds', async () => {
@@ -425,7 +636,7 @@ test('one-shot viewport rejects invalid bounds', async () => {
         })),
       },
       { serial: device.id },
-      async () => await readAndroidTouchHelperViewport(device),
+      async () => await readAndroidTouchHelperViewportReading(device),
     ),
     { code: 'COMMAND_FAILED' },
   );
@@ -450,7 +661,7 @@ test('one-shot viewport failure preserves its structured message and error type'
         })),
       },
       { serial: device.id },
-      async () => await readAndroidTouchHelperViewport(device),
+      async () => await readAndroidTouchHelperViewportReading(device),
     ),
     (error: unknown) => {
       assert.ok(error instanceof AppError);

@@ -1,21 +1,32 @@
-import { isFlagSupportedForCommand } from '../cli-schema/option-schema.ts';
-import type { FlagKey } from '../commands/cli-grammar/flag-types.ts';
+import type { HostEnvironment } from '@agent-device/kernel/source-value';
+import type { FlagKey } from '@agent-device/command-registry/flag-types';
 import type { CliFlags } from '@agent-device/contracts/command';
-import type { JsonSchema } from '../commands/command-contract.ts';
-import type { CommandName } from '../commands/command-metadata.ts';
-import { resolveConfigBackedFlagDefaults } from '../cli-schema/cli-config.ts';
-import { mergeDefinedFlags } from '../cli-schema/merge-flags.ts';
+import {
+  isFlagSupportedForCommand,
+  mergeDefinedFlags,
+  resolveBindingSettings,
+  resolveConfigDefaults,
+  type BindingSettings,
+  type CommandName,
+  type DevicePin,
+  type JsonSchema,
+} from '@agent-device/command-surface';
 
+/** Applies operator config to a tool call without admitting policy settings from tool input. */
 export function resolveMcpConfigDefaults(
   name: CommandName,
   explicitInput: Record<string, unknown>,
   supportedProperties: Readonly<Record<string, JsonSchema>>,
-): Record<string, unknown> {
-  const defaults = resolveConfigBackedFlagDefaults({
+  host: HostEnvironment,
+): { input: Record<string, unknown>; binding: BindingSettings; devicePin: DevicePin | undefined } {
+  const configDefaults = resolveConfigDefaults({
     command: name,
-    cwd: process.cwd(),
+    cwd: host.cwd,
+    env: host.env,
     cliFlags: explicitInput as CliFlags,
   });
+  const defaults = configDefaults.flags;
+  const devicePin = configDefaults.devicePin;
   const applicableDefaults: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(defaults)) {
     if (
@@ -25,5 +36,20 @@ export function resolveMcpConfigDefaults(
       applicableDefaults[key] = value;
     }
   }
-  return mergeDefinedFlags(applicableDefaults, explicitInput);
+  // A config default must never change a gesture kind it was not requested for: only gesture tap
+  // reads holdMs as a config default. Pan reads it only from the tool call's own field, and every
+  // other kind refuses the field, so a press-oriented config holdMs must not reach any of them.
+  if (name === 'gesture' && explicitInput.kind !== 'tap') {
+    delete applicableDefaults.holdMs;
+  }
+  return {
+    input: mergeDefinedFlags(applicableDefaults, explicitInput),
+    binding: resolveBindingSettings({
+      env: host.env,
+      policyOverrides: { sessionLock: defaults.sessionLock },
+      configuredPlatform: defaults.platform,
+      configuredSession: defaults.session,
+    }),
+    devicePin,
+  };
 }

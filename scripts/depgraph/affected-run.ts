@@ -1,7 +1,7 @@
 // `pnpm depgraph affected <path>` — the blast radius of one file in one query.
 //
 //   pnpm depgraph affected packages/host-kit/src/command.ts
-//   pnpm depgraph affected src/daemon/ref-frame.ts --json --limit 20
+//   pnpm depgraph affected packages/daemon/src/core/ref-frame.ts --json --limit 20
 //
 // Answers, from the sources of truth rather than a second copy of them:
 //   - dependents (direct / transitive, with a zone breakdown) — reverse reachability over the
@@ -19,22 +19,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { PUBLIC_COMMANDS } from '@agent-device/command-registry/catalog';
+import { deriveDaemonCommandDescriptors } from '@agent-device/command-registry/derive';
+import { commandDescriptors } from '@agent-device/command-registry/registry';
 import {
   INTERACTION_DISPATCH_PATHS,
   type InteractionPathId,
 } from '@agent-device/contracts/interaction-guarantees';
-import { DAEMON_COMMAND_DESCRIPTORS } from '../../src/daemon/daemon-command-registry.ts';
 import { parseArgs } from 'node:util';
 import { selectChecks, type CheckPlan } from '../check-affected/model.ts';
 import {
   bound,
   collectDependents,
+  collectExecutableDependents,
   commandsReaching,
   formatBounded,
   guaranteeRowsForFile,
   rankByFanIn,
   weakDirectDependents,
   zoneBreakdown,
+  type CommandAttribution,
   type CommandChain,
   type GuaranteeRow,
 } from './affected.ts';
@@ -48,7 +51,7 @@ const USAGE =
   '  --json    unbounded machine-readable output\n' +
   '  --limit   entries per list in text output (default 10)\n';
 
-const HANDLER_CHAIN_FILE = 'src/daemon/request-handler-chain.ts';
+const HANDLER_CHAIN_FILE = 'packages/daemon/src/sessions/request-handler-chain.ts';
 
 /**
  * The live iOS coverage manifest (#1408) is consumed through the narrowest shape this query
@@ -74,6 +77,10 @@ export type BlastRadius = {
     /** Direct importers over the excluded edge kinds — reported, never mixed into the counts. */
     weakDirect: { type: number; dynamic: number };
   };
+  /** Reverse reachability over value + dynamic edges; `beyondValue` is the part dynamic imports add. */
+  executableDependents: { direct: string[]; transitive: string[]; beyondValue: string[] };
+  /** How far `commands` and `liveOwners` can be trusted; applies to both. */
+  commandAttribution: CommandAttribution;
   gates: { checks: string[]; failOpen: boolean };
   commands: CommandChain[];
   liveOwners: { manifest: string; present: boolean; owners: LiveOwner[] };
@@ -141,19 +148,19 @@ function commandChains(repoRoot: string): CommandChain[] {
   const source = fs.readFileSync(path.join(repoRoot, HANDLER_CHAIN_FILE), 'utf8');
   const routeEntries = parseRouteEntries(source, HANDLER_CHAIN_FILE);
   const publicCommands = new Set<string>(Object.values(PUBLIC_COMMANDS));
-  return DAEMON_COMMAND_DESCRIPTORS.filter((descriptor) =>
-    publicCommands.has(descriptor.command),
-  ).map((descriptor) => {
-    const entry = routeEntries.get(descriptor.route);
-    if (!entry) {
-      throw new Error(
-        `no handler entry for daemon route "${descriptor.route}" — the route table in ` +
-          `${HANDLER_CHAIN_FILE} changed shape; update parseRouteEntries in ` +
-          `scripts/depgraph/affected-run.ts.`,
-      );
-    }
-    return { command: descriptor.command, route: descriptor.route, entry };
-  });
+  return deriveDaemonCommandDescriptors(commandDescriptors)
+    .filter((descriptor) => publicCommands.has(descriptor.command))
+    .map((descriptor) => {
+      const entry = routeEntries.get(descriptor.route);
+      if (!entry) {
+        throw new Error(
+          `no handler entry for daemon route "${descriptor.route}" — the route table in ` +
+            `${HANDLER_CHAIN_FILE} changed shape; update parseRouteEntries in ` +
+            `scripts/depgraph/affected-run.ts.`,
+        );
+      }
+      return { command: descriptor.command, route: descriptor.route, entry };
+    });
 }
 
 /** Flatten the ADR 0011 matrix into one row per (path, guarantee) cell that names a module. */
@@ -218,6 +225,7 @@ export async function computeBlastRadius(repoRoot: string, target: string): Prom
   }
 
   const dependents = collectDependents(target, graph.edges);
+  const executable = collectExecutableDependents(target, graph.edges);
   const plan: CheckPlan = selectChecks({ changedFiles: [target, ...dependents.all] });
   const commands = commandsReaching(target, commandChains(repoRoot), graph.edges);
   const live = await loadLiveOwners(repoRoot, commands);
@@ -234,6 +242,12 @@ export async function computeBlastRadius(repoRoot: string, target: string): Prom
       topByFanIn: rankByFanIn(dependents.all, nodes),
       weakDirect: weakDirectDependents(target, graph.edges),
     },
+    executableDependents: {
+      direct: executable.direct,
+      transitive: executable.transitiveOnly,
+      beyondValue: executable.beyondValue,
+    },
+    commandAttribution: { kind: 'partial', reason: 'injected-calls-not-modeled' },
     gates: { checks: plan.checks, failOpen: plan.failOpen },
     commands,
     liveOwners: { manifest: LIVE_COVERAGE_MANIFEST, present: live.present, owners: live.owners },
@@ -243,7 +257,7 @@ export async function computeBlastRadius(repoRoot: string, target: string): Prom
 
 /** Bounded text form — the shape an agent reads before spending its context on the edit. */
 export function formatBlastRadius(radius: BlastRadius, limit: number): string {
-  const { dependents } = radius;
+  const { dependents, executableDependents } = radius;
   const lines = [
     `blast radius: ${radius.file}  [zone ${radius.zone}, fan-in ${radius.fanIn}, fan-out ${radius.fanOut}]`,
     `dependents: ${dependents.direct.length} direct, ${dependents.transitive.length} transitive (value edges; ` +
@@ -251,10 +265,14 @@ export function formatBlastRadius(radius: BlastRadius, limit: number): string {
     `  by zone: ${formatBounded(bound(dependents.byZone, limit), (entry) => `${entry.zone} ${entry.count}`)}`,
     `  direct:  ${formatBounded(bound(dependents.direct, limit), (file) => file)}`,
     `  widest:  ${formatBounded(bound(dependents.topByFanIn, limit), (entry) => `${entry.file} (fan-in ${entry.fanIn})`)}`,
+    `executable dependents (value + dynamic edges): ${executableDependents.direct.length} direct, ${executableDependents.transitive.length} transitive; ` +
+      `${executableDependents.beyondValue.length} reached only across a dynamic import: ` +
+      formatBounded(bound(executableDependents.beyondValue, limit), (file) => file),
     `gates for this set${radius.gates.failOpen ? ' (fail-open: full set)' : ''}: ${radius.gates.checks.join(', ') || '(none)'}`,
     `  run: pnpm check:affected --run`,
     `public commands whose handler chain reaches it (${radius.commands.length}): ` +
       formatBounded(bound(radius.commands, limit), (chain) => `${chain.command} (${chain.route})`),
+    '  attribution: PARTIAL — import reachability (value + dynamic) only; injected calls are not modeled, so command and live-owner lists are lower bounds',
   ];
 
   if (!radius.liveOwners.present) {
@@ -262,7 +280,7 @@ export function formatBlastRadius(radius: BlastRadius, limit: number): string {
       `live scenario owners: ${radius.liveOwners.manifest} is not in this tree (lands with the iOS simulator e2e manifest) — no live claim available`,
     );
   } else {
-    lines.push(`live scenario owners (${radius.liveOwners.owners.length}):`);
+    lines.push(`live scenario owners (${radius.liveOwners.owners.length}, lower bound):`);
     for (const owner of bound(radius.liveOwners.owners, limit).shown) {
       lines.push(`  ${owner.command} [${owner.level}] ${owner.owner} — ${owner.assertion}`);
     }

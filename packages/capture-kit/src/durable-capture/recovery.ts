@@ -1,3 +1,4 @@
+import { DURABLE_RESOURCE_REASONS } from '@agent-device/kernel/errors';
 import path from 'node:path';
 import type { DurableResourceEnvelope } from '@agent-device/contracts/durable-resource-envelope';
 import {
@@ -6,19 +7,26 @@ import {
   isConfirmedCleanup,
 } from '@agent-device/contracts/durable-resource';
 import type { PlatformRequestScope } from '@agent-device/contracts/platform-runtime-host';
-import { emitDiagnostic } from '@agent-device/host-kit/diagnostics';
+import { emitDiagnostic, type ResourceDiagnostic } from '@agent-device/host-kit/diagnostics';
 import {
   acquireDurableCaptureRecoveryAuthorityBeforeDeadline,
   DurableCaptureRecoveryDeadlineError,
   type DurableCaptureRecoveryAuthority,
   type DurableCaptureRecoveryControl,
 } from './recovery-authority.ts';
-import { withDurableCaptureResourceFence, type DurableCaptureResourceFenceLease } from './fence.ts';
+import { withDurableCaptureResourceFence } from './fence.ts';
 import type { DurableCaptureRecordDefinition } from './definition.ts';
 import { durableCaptureDiagnosticPrefix } from './labels.ts';
-import { transitionCleanupOutcome } from './transitions.ts';
+import {
+  cleanupDurableCaptureDescriptor,
+  finishDurableCaptureHandle,
+  markCompletingDurableCapture,
+  missingOutcomeMetadata,
+  transitionCleanupOutcome,
+  transitionTerminalDurableCapture,
+} from './transitions.ts';
 
-const DEFAULT_RECOVERY_DEADLINE_MS = 5_000;
+const DEFAULT_ACQUISITION_DEADLINE_MS = 5_000;
 
 export type DurableCaptureRecoverySummary = Readonly<{
   scanned: number;
@@ -27,12 +35,6 @@ export type DurableCaptureRecoverySummary = Readonly<{
 }>;
 
 export type DurableCaptureRecoveryOutcome = 'ignored' | 'recovered' | 'retained';
-
-export type DurableCaptureRecoveryDiagnostic = Readonly<{
-  phase: string;
-  resourcePath: string;
-  data: Readonly<Record<string, unknown>>;
-}>;
 
 export type DurableCaptureRecoveryParams<K extends string, H extends LiveResourceHandle<C>, C> = {
   definition: DurableCaptureRecordDefinition<K, C>;
@@ -47,8 +49,13 @@ export type DurableCaptureRecoveryParams<K extends string, H extends LiveResourc
     envelope: DurableResourceEnvelope<K>,
     scope: PlatformRequestScope,
   ): Promise<DurableCaptureRecoveryControl<K, H, C>>;
-  perRecordDeadlineMs?: number;
-  onDiagnostic?: (diagnostic: DurableCaptureRecoveryDiagnostic) => void;
+  /**
+   * Bounds one record's reattach acquisition only. The settle phase that follows has no bound
+   * here: the owner's `forceCleanup` and descriptor cleanup run under the record fence, and control
+   * disposal runs after the fence is released. Each owner must bound its own cleanup.
+   */
+  acquisitionDeadlineMs?: number;
+  onDiagnostic?: (diagnostic: ResourceDiagnostic) => void;
 };
 
 export async function recoverDurableCaptureResourcesAfterDaemonLock<
@@ -59,7 +66,13 @@ export async function recoverDurableCaptureResourcesAfterDaemonLock<
   const paths = params.definition.store.list(params.sessionsDir);
   const outcomes: DurableCaptureRecoveryOutcome[] = [];
   for (const resourcePath of paths) {
-    outcomes.push(await recoverDurableCaptureResource(params, resourcePath));
+    // A canceled scope fails every later acquisition; the remaining records are retained for the
+    // next scan without acquiring control.
+    outcomes.push(
+      params.scope.signal.aborted
+        ? 'retained'
+        : await recoverDurableCaptureResource(params, resourcePath),
+    );
   }
   return {
     scanned: paths.length,
@@ -83,7 +96,7 @@ export async function recoverDurableCaptureResource<
       params,
       resourcePath,
       candidate.envelope,
-      params.perRecordDeadlineMs ?? DEFAULT_RECOVERY_DEADLINE_MS,
+      params.acquisitionDeadlineMs ?? DEFAULT_ACQUISITION_DEADLINE_MS,
     );
     return recovered ? 'recovered' : 'retained';
   } catch (error) {
@@ -164,13 +177,34 @@ async function settleRecoveryAuthority<K extends string, H extends LiveResourceH
     switch (authority.reattached.status) {
       case 'active': {
         const handle = authority.reattached.handle;
+        // Output the owner already journaled is finished and committed first; only a resource with
+        // none is disposed. A finish that fails keeps the record open for the next attempt.
+        if (
+          params.definition.resumeFinish?.(envelope) ||
+          (await params.definition.resumesBeforeDisposal?.(envelope.metadata))
+        ) {
+          await finishDurableCaptureHandle(params.definition, {
+            handle,
+            fence: envelope.fence,
+            resourcePath,
+            intent: 'capture',
+            signal: params.scope.signal,
+          });
+          return true;
+        }
         const cleanup = await withDurableCaptureResourceFence({
           store: params.definition.store,
           resourcePath,
           expected: envelope.fence,
+          // The record committed between selection and this fence. The handle recovery reattached is
+          // still this process's native resource, so the terminal branch signals it too; only the
+          // record's own facts are off limits to it.
+          // The committed record is never revisited, so this cleanup is not canceled with the request.
+          onCompleted: async () => await handle.forceCleanup(),
           run: async (lease) => {
-            markCompleting(lease);
-            const outcome = await handle.forceCleanup();
+            markCompletingDurableCapture(lease);
+            // A cancellation during the read-only proof throws and leaves the record open for retry.
+            const outcome = await handle.forceCleanup(params.scope.signal);
             transitionCleanupOutcome(lease, outcome);
             return outcome;
           },
@@ -178,13 +212,17 @@ async function settleRecoveryAuthority<K extends string, H extends LiveResourceH
         return isConfirmedCleanup(cleanup);
       }
       case 'completed':
-        await transitionTerminal(params, resourcePath, envelope, {
-          ...params.definition.completionMetadata(authority.reattached.result),
+        await transitionTerminalDurableCapture(params.definition.store, {
+          resourcePath,
+          envelope,
+          metadata: params.definition.completionMetadata(authority.reattached.result),
         });
         return true;
       case 'missing':
-        await transitionTerminal(params, resourcePath, envelope, {
-          recoveryStatus: 'already-missing',
+        await transitionTerminalDurableCapture(params.definition.store, {
+          resourcePath,
+          envelope,
+          metadata: missingOutcomeMetadata(authority.reattached.cause),
         });
         return true;
       case 'unreattachable': {
@@ -195,12 +233,10 @@ async function settleRecoveryAuthority<K extends string, H extends LiveResourceH
           });
           return false;
         }
-        const cleanup = await authority.control.cleanup(envelope);
-        await withDurableCaptureResourceFence({
-          store: params.definition.store,
+        const cleanup = await cleanupDurableCaptureDescriptor(params.definition, {
+          envelope,
           resourcePath,
-          expected: envelope.fence,
-          run: async (lease) => transitionCleanupOutcome(lease, cleanup),
+          cleanup: () => authority.control.cleanup(envelope),
         });
         return isConfirmedCleanup(cleanup);
       }
@@ -210,40 +246,14 @@ async function settleRecoveryAuthority<K extends string, H extends LiveResourceH
   }
 }
 
-async function transitionTerminal<K extends string, H extends LiveResourceHandle<C>, C>(
-  params: DurableCaptureRecoveryParams<K, H, C>,
-  resourcePath: string,
-  envelope: DurableResourceEnvelope<K>,
-  metadata: Record<string, unknown>,
-): Promise<void> {
-  await withDurableCaptureResourceFence({
-    store: params.definition.store,
-    resourcePath,
-    expected: envelope.fence,
-    run: async (lease) => {
-      lease.transition('completed', {
-        metadata: { ...(lease.envelope.metadata ?? {}), phase: 'completed', ...metadata },
-      });
-    },
-  });
-}
-
-function markCompleting<K extends string>(lease: DurableCaptureResourceFenceLease<K>): void {
-  lease.transition('open', {
-    metadata: { ...(lease.envelope.metadata ?? {}), phase: 'completing' },
-  });
-}
-
-export function allowsDurableCaptureDescriptorCleanup(
-  reason: ResourceUnreattachableReason,
-): boolean {
+function allowsDurableCaptureDescriptorCleanup(reason: ResourceUnreattachableReason): boolean {
   switch (reason) {
-    case 'descriptor-invalid':
-    case 'descriptor-version-unsupported':
-    case 'ownership-fence-lost':
+    case DURABLE_RESOURCE_REASONS.descriptorInvalid.reason:
+    case DURABLE_RESOURCE_REASONS.descriptorVersionUnsupported.reason:
+    case DURABLE_RESOURCE_REASONS.ownershipFenceLost.reason:
       return false;
-    case 'owner-unavailable':
-    case 'transport-not-reattachable':
+    case DURABLE_RESOURCE_REASONS.ownerUnavailable.reason:
+    case DURABLE_RESOURCE_REASONS.transportNotReattachable.reason:
       return true;
   }
 }

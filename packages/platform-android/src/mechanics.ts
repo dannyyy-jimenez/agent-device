@@ -5,10 +5,25 @@
  * implementation seam for selected Android use; host-bound adb wiring is supplied separately by
  * the root composition module.
  */
+import type { LockScreenState } from '@agent-device/contracts/device';
+import type { DeviceInfo } from '@agent-device/kernel/device';
+
+export {
+  androidAdbHostTarget,
+  androidAdbInvocation,
+  androidAdbSerialTarget,
+  lowerAndroidAdbInvocation,
+  parseAndroidAdbArgv,
+  requireManagedAndroidAdbCommand,
+  requireManagedAndroidAdbSerial,
+  serializeAndroidAdbInvocation,
+  type AndroidAdbInvocation,
+} from './adb-transport.ts';
 export {
   androidAdbResultError,
   attachAdbFailureHint,
   classifyAdbFailure,
+  type AndroidAdbFailureClassification,
   createAndroidPortReverseManager,
   createDeviceAdbExecutor,
   createLocalAndroidAdbProvider,
@@ -19,6 +34,8 @@ export {
   resolveAndroidTextInjector,
   resolveAndroidTouchProvider,
   resolveScopedAndroidAdbBackgroundTransport,
+  runAdbExecOut,
+  runAdbShell,
   runAndroidHostAdb,
   withAndroidAdbProvider,
   withAndroidHostAdbTransport,
@@ -29,13 +46,14 @@ export {
   type AndroidAdbProvider,
   type AndroidPortReverseEndpoint,
   type AndroidTextInputAction,
+  type AndroidTextInjectionRequest,
   type AndroidTouchInjector,
 } from './adb-executor.ts';
 export {
   androidAdbForwardsDeviceExitStatus,
   resetAndroidAdbShellProtocolProbes,
 } from './adb-shell-protocol.ts';
-export { isAndroidShellCommandUnsupported, runAndroidAdb, sleep } from './adb.ts';
+export { runAndroidAdb, runAndroidExecOut, runAndroidShell, sleep } from './adb.ts';
 export { handleAndroidAlert, type AndroidAlertResult } from './alert.ts';
 export {
   classifyAndroidAlertIdentifier,
@@ -86,6 +104,9 @@ export {
   type AndroidBlockingDialogFocus,
   type AndroidBlockingDialogRead,
 } from './app-parsers.ts';
+export async function loadAndroidClipboardSupport() {
+  return await import('./clipboard-shell-response.ts');
+}
 export {
   dismissAndroidKeyboard,
   dismissAndroidKeyboardWithAdb,
@@ -99,11 +120,7 @@ export {
   type AndroidKeyboardState,
 } from './device-input-state.ts';
 export { androidDeviceChecks, androidToolchainCheck } from './doctor.ts';
-export {
-  ensureAndroidEmulatorBooted,
-  waitForAndroidBoot,
-  type AndroidEmulatorLifecycleDependencies,
-} from './emulator-lifecycle.ts';
+export { waitForAndroidBoot } from './emulator-lifecycle.ts';
 export {
   androidFillFailureDetails,
   androidFillFailureMessage,
@@ -140,6 +157,7 @@ export {
 export {
   ANDROID_TEST_IME_SETTINGS_KEYS,
   listAndroidAdbSerialsQuick,
+  observeAndroidAdbDevices,
   readAndroidDefaultInputMethod,
   restoreAndroidTestIme,
   restoreOrphanedAndroidTestImeOnDaemonStartup,
@@ -148,22 +166,28 @@ export {
   setAndroidTestImeActiveForTests,
 } from './ime-lifecycle.ts';
 export {
+  clearAndroidTestImeFlushRecord,
   clearAndroidTestImeRecoveryMarker,
+  readAndroidTestImeFlushRecord,
   readAndroidTestImeRecoveryMarkers,
+  writeAndroidTestImeFlushRecord,
   writeAndroidTestImeRecoveryMarker,
 } from './ime-recovery-marker.ts';
 export {
   appSwitcherAndroid,
   backAndroid,
+  doubleTapAndroid,
   focusAndroid,
   getAndroidScreenSize,
   homeAndroid,
   longPressAndroid,
   pressAndroid,
   pressAndroidEnter,
+  pressAndroidHardwareButton,
   pressAndroidTvRemote,
   scrollAndroid,
   setAndroidOrientation,
+  unlockAndroidOrientation,
 } from './input-actions.ts';
 export {
   prepareAndroidInstallArtifact,
@@ -238,7 +262,7 @@ export {
   buildAndroidNativeToolUnavailableHint,
 } from './perf-native-errors.ts';
 export { androidRevokedPermissionWarning, setAndroidPermission } from './settings-permission.ts';
-export { setAndroidSetting } from './settings.ts';
+export { readAndroidSetting, setAndroidSetting, type AndroidSetting } from './settings.ts';
 export {
   androidCaptureFailureReasonDetail,
   androidCaptureFailureReasonFromExitCode,
@@ -247,6 +271,7 @@ export {
 export {
   androidSnapshotPublicationInput,
   createAndroidSnapshotCapture,
+  requireCompleteAndroidSnapshotCapture,
   type AndroidSnapshotCapture,
   type AndroidSnapshotPublicationInput,
 } from './snapshot-capture.ts';
@@ -255,11 +280,7 @@ export {
   classifyAndroidHelperContent,
   type AndroidHelperContentRecoveryDecision,
 } from './snapshot-content-recovery.ts';
-export {
-  parseAndroidSnapshotHelperManifest,
-  readAndroidSnapshotHelperInstallOptions,
-  type AndroidSnapshotHelperInstallOptions,
-} from './snapshot-helper-artifact.ts';
+export { parseAndroidSnapshotHelperManifest } from './snapshot-helper-artifact.ts';
 export {
   buildAndroidSnapshotHelperArgs,
   buildAndroidSnapshotHelperCaptureOptions,
@@ -271,8 +292,6 @@ export {
 export {
   ensureAndroidSnapshotHelper,
   forgetAndroidSnapshotHelperInstall,
-  getAndroidSnapshotHelperSessionDeviceKey,
-  isAndroidSnapshotHelperRetirementUnconfirmedError,
   parseAndroidSnapshotHelperManifest as parseAndroidHelperManifest,
   resetAndroidSnapshotHelperSessions,
   stopAndroidSnapshotHelperSession,
@@ -289,7 +308,12 @@ export {
   resetAndroidSnapshotHelperRuntime,
   retireAndroidSnapshotHelperAfterContentFailure,
 } from './snapshot-helper-runtime.ts';
-export { snapshotAndroid, type AndroidSnapshotOptions } from './snapshot.ts';
+export {
+  ANDROID_SNAPSHOT_HELPER_CAPTURE_PHASE,
+  ANDROID_SNAPSHOT_HELPER_SESSION_CAPTURE_PHASE,
+  snapshotAndroid,
+  type AndroidSnapshotOptions,
+} from './snapshot.ts';
 export { screenshotAndroid, type AndroidScreenshotOptions } from './screenshot.ts';
 export {
   ANDROID_SNAPSHOT_PRESENTATION_DEFAULT_DEADLINE_MS,
@@ -316,13 +340,18 @@ export type { AndroidImeHelperArtifact, AndroidImeHelperManifest } from './helpe
 export type { AndroidAdbEnvironment, AndroidAdbFileHost, AndroidAdbHost } from './adb-host.ts';
 export { ensureAndroidSdkPathConfigured } from './sdk.ts';
 export { fillAndroid, typeAndroid } from './text-input.ts';
-export { executeAndroidTouchPlan, readAndroidGestureViewport } from './touch-executor.ts';
 export {
+  executeAndroidTouchPlan,
+  readAndroidDisplayDensity,
+  readAndroidGestureViewport,
+} from './touch-executor.ts';
+export {
+  ANDROID_TOUCH_HELPER_GESTURE_PHASE,
   ANDROID_TOUCH_PLAN_PROTOCOL,
   executeAndroidTouchHelperPlan,
   normalizeAndroidTouchHelperGestureRequest,
   readAndroidTouchHelperFinalRecord,
-  readAndroidTouchHelperViewport,
+  readAndroidTouchHelperViewportReading,
 } from './touch-helper.ts';
 export {
   lowerAndroidTouchPlan,
@@ -348,3 +377,55 @@ export {
   type AndroidBlockingDialogObservation,
   type AndroidWindowDumpReader,
 } from './window-state.ts';
+
+export async function createAndroidAppDeploymentOperations(
+  params: Parameters<
+    typeof import('./deployment/runtime.ts').createAndroidAppDeploymentOperations
+  >[0],
+) {
+  const { createAndroidAppDeploymentOperations: bind } = await import('./deployment/runtime.ts');
+  return bind(params);
+}
+
+export async function createAndroidPerfOperations(
+  params: Parameters<typeof import('./perf/runtime.ts').createAndroidPerfOperations>[0],
+) {
+  const { createAndroidPerfOperations: bind } = await import('./perf/runtime.ts');
+  return bind(params);
+}
+
+/** Deferred to keep this entry's eager closure within scripts/__tests__/eager-closure-budgets.test.ts. */
+export async function shakeAndroidEmulator(
+  device: DeviceInfo,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  const { shakeAndroidEmulator: shake } = await import('./shake/console-shake.ts');
+  await shake(device, signal);
+}
+
+/** Deferred to keep this entry's eager closure within scripts/__tests__/eager-closure-budgets.test.ts. */
+export async function lockAndroidScreen(
+  device: DeviceInfo,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  const { lockAndroidScreen: lock } = await import('./lock-screen.ts');
+  await lock(device, signal);
+}
+
+/** Deferred like {@link lockAndroidScreen}. */
+export async function readAndroidLockScreenState(
+  device: DeviceInfo,
+  signal: AbortSignal | undefined,
+): Promise<LockScreenState> {
+  const { readAndroidLockScreenState: read } = await import('./lock-screen.ts');
+  return await read(device, signal);
+}
+
+/** Deferred like {@link lockAndroidScreen}. */
+export async function unlockAndroidScreen(
+  device: DeviceInfo,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  const { unlockAndroidScreen: unlock } = await import('./lock-screen.ts');
+  await unlock(device, signal);
+}

@@ -1,12 +1,17 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { expect, test, vi } from 'vitest';
-import type { DeviceLease, ProviderDeviceRuntime } from '@agent-device/contracts/device';
-import type { PlatformRuntimeProviderModule } from '@agent-device/contracts/platform-runtime-operations';
-import {
-  CLOUD_WEBDRIVER_PROVIDERS,
-  createProviderWebDriver,
-} from '@agent-device/provider-webdriver';
-import { createLimrunRuntime, type LimrunRuntimeDependencies } from '@agent-device/provider-limrun';
+import type { DeviceLease } from '@agent-device/contracts/device';
+import { createBundledCloudWebDriverRuntimes } from './bundled-cloud-webdriver-runtimes.ts';
+import { BROWSERSTACK_PROVIDER, createBrowserStackRuntime } from './browserstack-runtime.ts';
+import { createLimrunRuntime, type LimrunRuntimeDependencies } from '@agent-device/limrun/runtime';
+import { limrunTestDependencies } from '../../../src/platform-runtime-gateway.fixtures.ts';
 import type { DeviceInfo } from '@agent-device/kernel/device';
+import { bindTestCommandHost, mkdtempForTestSync } from '@agent-device/test-kit';
+import { createProviderDeviceRuntimeRequestProviders } from '../../../src/provider-device-runtime.ts';
+import { assertRpcError, assertRpcOk } from './assertions.ts';
+import { createProviderScenarioHarness } from './harness.ts';
 import {
   CloudWebDriverTestServer,
   cloudWebDriverTestJson,
@@ -19,6 +24,8 @@ import {
   awsRegressionContext,
 } from './cloud-webdriver-regression-fixtures.ts';
 import { inspectProviderDeploymentAdmission } from './stale-provider-runtime-admission.fixtures.ts';
+
+bindTestCommandHost();
 
 const limrunState = vi.hoisted(() => ({
   androidCreate: vi.fn(async () => ({
@@ -41,7 +48,6 @@ vi.mock('@limrun/api', () => ({
       delete: limrunState.androidDelete,
     };
     readonly iosInstances = { create: vi.fn(), list: vi.fn(), delete: vi.fn() };
-    readonly assets = { getOrUpload: vi.fn() };
   },
   NotFoundError: class NotFoundError extends Error {},
 }));
@@ -58,10 +64,10 @@ vi.mock('@limrun/api/instance-client', () => ({
   })),
 }));
 
-test('a stale WebDriver device remains provider-owned and fails admission before local execution', async () => {
+test('a released WebDriver device remains provider-owned with deployment unavailable', async () => {
   const server = await startCloudWebDriverTestServer(new StaleWebDriverServer());
-  const runtime = webDriverRuntime(server.url);
-  const lease = providerLease(CLOUD_WEBDRIVER_PROVIDERS.browserStack, 'webdriver-stale');
+  const runtime = await webDriverRuntime(server.url);
+  const lease = providerLease(BROWSERSTACK_PROVIDER, 'webdriver-stale');
 
   try {
     const allocate = runtime.leaseLifecycle.allocate;
@@ -78,7 +84,7 @@ test('a stale WebDriver device remains provider-owned and fails admission before
     await runtime.leaseLifecycle.release?.(lease);
 
     expect(runtime.ownsDevice(device)).toBe(true);
-    const facts = await expectUnsupportedDeploymentAdmission({
+    const facts = await inspectProviderDeploymentAdmission({
       runtime,
       module: runtime.platformRuntimeModule,
       device,
@@ -96,7 +102,7 @@ test('a stale WebDriver device remains provider-owned and fails admission before
   }
 });
 
-test('a stale Limrun session is rejected by admission facts before a deployment bind', async () => {
+test('a released Limrun session exposes unavailable deployment facts before binding', async () => {
   const registration = createLimrunRuntime({ apiKey: 'limrun-test-key' }, limrunDependencies(), {
     includePlatformModule: true,
   });
@@ -105,10 +111,13 @@ test('a stale Limrun session is rejected by admission facts before a deployment 
   try {
     const allocation = await registration.runtime.leaseLifecycle.allocate?.(lease);
     const device = readAllocatedDevice(allocation);
+    expect(limrunState.androidCreate).toHaveBeenCalledTimes(1);
     await registration.runtime.leaseLifecycle.release?.(lease);
+    expect(limrunState.disconnect).toHaveBeenCalled();
 
     expect(registration.runtime.ownsDevice(device)).toBe(true);
-    const facts = await expectUnsupportedDeploymentAdmission({
+    const createCallsBeforeAdmission = limrunState.androidCreate.mock.calls.length;
+    const facts = await inspectProviderDeploymentAdmission({
       runtime: registration.runtime,
       module: registration.platformModule,
       device,
@@ -120,6 +129,7 @@ test('a stale Limrun session is rejected by admission facts before a deployment 
         deployApp: { available: false, reason: 'owner-capability-missing' },
       },
     });
+    expect(limrunState.androidCreate).toHaveBeenCalledTimes(createCallsBeforeAdmission);
   } finally {
     await registration.runtime.shutdown();
   }
@@ -128,91 +138,122 @@ test('a stale Limrun session is rejected by admission facts before a deployment 
 test('an active AWS WebDriver device denies unsupported install from facts before bind or provider execution', async () => {
   const server = await ProviderRegressionServer.start();
   const host = new AwsRemoteAccessHost({ appiumEndpoint: `${server.url}/wd/hub/` });
-  const runtime = awsWebDriverRuntime(host);
-  const lease = providerLease(CLOUD_WEBDRIVER_PROVIDERS.awsDeviceFarm, 'aws-active-install');
+  const runtime = await awsWebDriverRuntime(host);
+  const provider = runtime.platformRuntimeModule;
+  if (!provider) throw new Error('AWS WebDriver runtime requires its platform runtime module');
+  let bindCalls = 0;
+  const countedProvider = Object.freeze({
+    ...provider,
+    loadRuntime: async (...args: Parameters<typeof provider.loadRuntime>) => {
+      const owner = await provider.loadRuntime(...args);
+      return Object.freeze({
+        ...owner,
+        bind: async (request: Parameters<typeof owner.bind>[0]) => {
+          bindCalls += 1;
+          return await owner.bind(request);
+        },
+      });
+    },
+  });
+  const providers = createProviderDeviceRuntimeRequestProviders([runtime]);
+  const daemon = await createProviderScenarioHarness({
+    ...providers,
+    deviceInventorySource: providers.deviceInventorySource!,
+    platformRuntime: {
+      providerRuntimes: [runtime],
+      providerModules: [{ runtime, module: countedProvider }],
+    },
+  });
+  const leaseId = 'a'.repeat(32);
+  const flags = {
+    ...awsRegressionContext().flags,
+    tenant: 'team-a',
+    runId: 'run-a',
+    leaseId,
+    leaseProvider: 'aws-device-farm',
+  };
+  const meta = {
+    tenantId: 'team-a',
+    runId: 'run-a',
+    leaseId,
+    leaseBackend: 'android-instance' as const,
+    leaseProvider: 'aws-device-farm',
+    deviceKey: 'provider-device-regression',
+    clientId: 'client-a',
+  };
+  let lease: DeviceLease | undefined;
 
   try {
-    await runtime.leaseLifecycle.allocate?.(lease, awsRegressionContext());
+    lease = assertRpcOk<{ lease: DeviceLease }>(
+      await daemon.callCommand('lease_allocate', [], flags, { meta }),
+    ).lease;
     const device = await allocatedDevice(runtime, lease);
+    const tempDir = mkdtempForTestSync('agent-device-provider-install-admission-');
+    const appPath = path.join(tempDir, 'demo.apk');
+    fs.writeFileSync(appPath, 'fake apk');
     const providerCallsBeforeAdmission = server.calls.length;
     const hostCallsBeforeAdmission = host.calls.length;
-
-    const facts = await expectUnsupportedDeploymentAdmission({
-      runtime,
-      module: runtime.platformRuntimeModule,
-      device,
-    });
-
-    expect(facts).toMatchObject({
-      device: { providerMode: 'provider-runtime' },
-      operations: {
-        ensureReady: { available: true },
-        deployApp: {
-          available: false,
-          reason: 'owner-capability-missing',
-          hint: expect.stringMatching(/local artifact upload\/install is not implemented/),
-        },
-        materializeAppSource: { available: false, reason: 'owner-capability-missing' },
-        deployMaterializedApp: { available: false, reason: 'owner-capability-missing' },
-      },
-    });
+    const bindCallsBeforeAdmission = bindCalls;
+    const response = await daemon.callCommand(
+      'install',
+      [appPath],
+      { ...flags, serial: device.id },
+      { meta },
+    );
+    const error = assertRpcError(
+      response,
+      500,
+      'UNSUPPORTED_OPERATION',
+      /not supported on this device/,
+    );
+    assert.equal(
+      (error.details as Record<string, unknown> | undefined)?.reason,
+      'owner-capability-missing',
+    );
+    expect(bindCalls).toBe(bindCallsBeforeAdmission);
     expect(server.calls).toHaveLength(providerCallsBeforeAdmission);
     expect(host.calls).toHaveLength(hostCallsBeforeAdmission);
   } finally {
-    await runtime.leaseLifecycle.release?.(lease);
-    await runtime.shutdown();
-    await server.close();
+    try {
+      if (lease) await daemon.callCommand('lease_release', [], flags, { meta });
+    } finally {
+      try {
+        await daemon.close();
+      } finally {
+        try {
+          await runtime.shutdown();
+        } finally {
+          await server.close();
+        }
+      }
+    }
   }
 });
 
-async function expectUnsupportedDeploymentAdmission(params: {
-  runtime: ProviderDeviceRuntime;
-  module: PlatformRuntimeProviderModule;
-  device: DeviceInfo;
-}) {
-  const result = await inspectProviderDeploymentAdmission(params);
-  expect(result.response).toMatchObject({
-    ok: false,
-    error: { code: 'UNSUPPORTED_OPERATION', details: { reason: 'owner-capability-missing' } },
-  });
-  expect(result.inspectFactCalls).toBe(1);
-  expect(result.bindCalls).toBe(0);
-  expect(result.localLoadCalls).toBe(0);
-  return result.facts;
-}
-
-function webDriverRuntime(endpoint: string) {
-  const runtimes = createProviderWebDriver({
-    clientVersion: 'test',
-    runHostCommand: async () => {
-      throw new Error('stale WebDriver admission never invokes host commands');
+async function webDriverRuntime(endpoint: string) {
+  return await createBrowserStackRuntime({
+    env: {
+      BROWSERSTACK_USERNAME: 'browser-user',
+      BROWSERSTACK_ACCESS_KEY: 'browser-key',
+      BROWSERSTACK_WEBDRIVER_ENDPOINT: `${endpoint}/wd/hub/`,
     },
-  }).createDefaultRuntimes({
-    BROWSERSTACK_USERNAME: 'browser-user',
-    BROWSERSTACK_ACCESS_KEY: 'browser-key',
-    BROWSERSTACK_WEBDRIVER_ENDPOINT: `${endpoint}/wd/hub/`,
+    clientVersion: 'test',
   });
-  const runtime = runtimes.find(
-    (candidate) => candidate.provider === CLOUD_WEBDRIVER_PROVIDERS.browserStack,
-  );
-  if (!runtime) throw new Error('Expected BrowserStack WebDriver runtime');
-  return runtime;
 }
 
-function awsWebDriverRuntime(host: AwsRemoteAccessHost) {
-  const runtimes = createProviderWebDriver({
+async function awsWebDriverRuntime(host: AwsRemoteAccessHost) {
+  const runtimes = await createBundledCloudWebDriverRuntimes({
+    env: { AWS_REGION: 'us-west-2' },
     clientVersion: 'test',
     runHostCommand: host.run,
-  }).createDefaultRuntimes({ AWS_REGION: 'us-west-2' });
-  const runtime = runtimes.find(
-    (candidate) => candidate.provider === CLOUD_WEBDRIVER_PROVIDERS.awsDeviceFarm,
-  );
+  });
+  const runtime = runtimes.find((candidate) => candidate.provider === 'aws-device-farm');
   if (!runtime) throw new Error('Expected AWS Device Farm WebDriver runtime');
   return runtime;
 }
 
 async function allocatedDevice(
-  runtime: ReturnType<typeof webDriverRuntime>,
+  runtime: Awaited<ReturnType<typeof webDriverRuntime>>,
   lease: DeviceLease,
 ): Promise<DeviceInfo> {
   const devices = await runtime.deviceInventoryProvider({
@@ -250,6 +291,12 @@ function limrunDependencies(): LimrunRuntimeDependencies {
   return {
     clientVersion: 'test',
     android: {
+      bindPerformance: async () => {
+        throw new Error('Unexpected performance binding');
+      },
+      bindDeployment: async () => {
+        throw new Error('Unexpected deployment binding');
+      },
       createInteractor: () => ({}) as never,
       createPortReverse: async () => ({
         ensure: async () => {},
@@ -269,16 +316,23 @@ function limrunDependencies(): LimrunRuntimeDependencies {
         dismissed: false,
       }),
       readLogs: async () => '',
+      forceStopApp: async () => {},
+      deviceAdbInvocation: (serial: string, command: readonly string[]) => ({
+        target: { selector: { kind: 'serial', serial }, server: { kind: 'ambient' } },
+        command,
+      }),
+      hostAdbInvocation: (command: readonly string[]) => ({
+        target: { selector: { kind: 'unspecified' }, server: { kind: 'ambient' } },
+        command,
+      }),
+      classifyAdbFailure: () => undefined,
       adbError: async (message) => new Error(message) as never,
     },
     host: {
       runAdb: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
-      archiveDirectory: async () => {},
+      downloadFile: async () => undefined,
     },
-    ios: {
-      resolveAppAlias: async (app) => app,
-      readBundleAppName: async () => undefined,
-    },
+    ios: limrunTestDependencies.ios,
   };
 }
 

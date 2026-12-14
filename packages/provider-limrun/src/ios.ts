@@ -1,36 +1,41 @@
-import { isDeepLinkTarget } from '@agent-device/contracts/command';
+import type { LimrunSyncCache } from './sync-cache.ts';
+import type { SettingOptions } from '@agent-device/contracts/settings';
 import type {
   DeviceLease,
-  DeviceRotation,
   ProviderDeviceInstallOptions,
   ProviderDeviceInstallResult,
 } from '@agent-device/contracts/device';
-import type { Interactor } from '@agent-device/contracts/interactor-types';
+import type { Interactor, RunnerContext } from '@agent-device/contracts/interactor-types';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { AppError } from '@agent-device/kernel/errors';
-import type Limrun from '@limrun/api';
 import {
   createInstanceClient as createIosInstanceClient,
   type InstanceClient as LimrunIosClient,
 } from '@limrun/api/ios-client';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { toIosSelector, writeBase64File } from './snapshot.ts';
 import { normalizeOptionalString } from './strings.ts';
 import {
   awaitLimrunDeploymentOperation,
   type LimrunRequestOperationDrain,
 } from './request-cancellation.ts';
-import type { LimrunRuntimeDependencies } from './runtime-dependencies.ts';
+import type { LimrunInstanceOwnership } from './instance-access.ts';
+import type { LimrunRuntimeDependencies, LimrunIosRunner } from './runtime-dependencies.ts';
 
 export type LimrunIosSession = {
   platform: 'ios';
   lease: DeviceLease;
   instanceId: string;
+  readonly apiUrl: string;
+  runner: LimrunIosRunner;
+  appBundleId?: string;
+  readonly ownership: LimrunInstanceOwnership;
   device: DeviceInfo;
+  syncCache?: LimrunSyncCache;
   client: LimrunIosClient;
+  /** Instance bearer token; the recording download the SDK would run inline is done by the host instead. */
+  readonly token: string;
   readonly dependencies: Pick<LimrunRuntimeDependencies, 'host' | 'ios'>;
 };
 
@@ -50,29 +55,39 @@ export async function createLimrunIosSession(
   options: {
     lease: DeviceLease;
     instanceId: string;
+    ownership: LimrunInstanceOwnership;
     device: DeviceInfo;
     apiUrl: string;
     token: string;
   },
   dependencies: Pick<LimrunRuntimeDependencies, 'host' | 'ios'>,
 ): Promise<LimrunIosSession> {
-  const client = await createIosInstanceClient({
+  // The wrapper is loaded here, not imported: the runtime façade keeps its merge-base eager closure
+  // (ADR-0027).
+  const { connectLimrunInstanceClient } = await import('./instance-error-scrubbing.ts');
+  const client = await connectLimrunInstanceClient(createIosInstanceClient, {
     apiUrl: options.apiUrl,
     token: options.token,
-    logLevel: 'warn',
   });
-  return {
-    platform: 'ios',
-    lease: options.lease,
-    instanceId: options.instanceId,
-    device: options.device,
-    client,
-    dependencies,
-  };
+  try {
+    const { model, osVersion } = client.deviceInfo;
+    const appleOs = model.startsWith('Apple Watch')
+      ? 'watchos'
+      : model.startsWith('iPad')
+        ? 'ipados'
+        : undefined;
+    const device: DeviceInfo = appleOs
+      ? { ...options.device, appleOs, name: model, model, osVersion }
+      : options.device;
+    const runner = await dependencies.ios.createRunner({ ...options, device, client });
+    return { ...options, device, platform: 'ios', client, runner, dependencies };
+  } catch (error) {
+    client.disconnect();
+    throw error;
+  }
 }
 
 export async function installLimrunIosApp(
-  limrun: Limrun,
   session: LimrunIosSession,
   installablePath: string,
   options?: ProviderDeviceInstallOptions,
@@ -80,44 +95,76 @@ export async function installLimrunIosApp(
   operationDrain?: LimrunRequestOperationDrain,
 ): Promise<ProviderDeviceInstallResult> {
   signal?.throwIfAborted();
-  const prepared = await prepareLimrunIosAsset(installablePath, session.dependencies);
-  try {
-    signal?.throwIfAborted();
-    const asset = await awaitLimrunDeploymentOperation(
-      operationDrain,
-      limrun.assets.getOrUpload(
-        {
-          path: prepared.uploadPath,
-          name: prepared.assetName,
-        },
-        { signal },
-      ),
-      signal,
-    );
-    const result = await installLimrunIosRemoteApp(
-      session,
-      asset.signedDownloadUrl,
-      {
-        md5: asset.md5,
-        relaunch: options?.relaunch,
-        appIdentifierHint: options?.appIdentifierHint,
-      },
-      signal,
-      operationDrain,
-    );
-    const bundleId = result.appId;
-    return {
-      ...(bundleId ? { bundleId, launchTarget: bundleId } : {}),
-      ...(prepared.appName ? { appName: prepared.appName } : {}),
-    };
-  } finally {
-    await prepared.cleanup();
-  }
+  const { LimrunSyncCache } = await import('./sync-cache.ts');
+  const syncCache = (session.syncCache ??= new LimrunSyncCache());
+  const stat = await fs.promises.stat(installablePath);
+  const appName =
+    (stat.isDirectory()
+      ? await session.dependencies.ios.readBundleAppName(installablePath)
+      : undefined) ?? inferAppNameFromPath(installablePath);
+  const result = await verifyLimrunIosInstall(
+    session,
+    async () => {
+      signal?.throwIfAborted();
+      // The shared deployment owner must retain the artifact until sync finishes reading it.
+      const synced = await awaitLimrunDeploymentOperation(
+        operationDrain,
+        syncCache.run(
+          installablePath,
+          'ios',
+          (basisCacheDir) =>
+            session.client.syncApp(installablePath, {
+              basisCacheDir,
+              install: true,
+              watch: false,
+              launchMode: options?.relaunch ? 'RelaunchIfRunning' : 'None',
+            }),
+          signal,
+        ),
+      );
+      signal?.throwIfAborted();
+      return synced.installedBundleId;
+    },
+    options,
+    signal,
+    operationDrain,
+  );
+  const bundleId = result.appId;
+  return {
+    ...(bundleId ? { bundleId, launchTarget: bundleId } : {}),
+    ...(appName ? { appName } : {}),
+  };
 }
 
 export async function installLimrunIosRemoteApp(
   session: LimrunIosSession,
   url: string,
+  options?: LimrunIosRemoteInstallOptions,
+  signal?: AbortSignal,
+  operationDrain?: LimrunRequestOperationDrain,
+): Promise<LimrunIosRemoteInstallResult> {
+  return await verifyLimrunIosInstall(
+    session,
+    async () => {
+      const result = await awaitLimrunDeploymentOperation(
+        operationDrain,
+        session.client.installApp(url, {
+          // The server's digest cache survives uninstall, so every requested install must run.
+          launchMode: options?.relaunch ? 'RelaunchIfRunning' : undefined,
+        }),
+        signal,
+      );
+      return result.bundleId;
+    },
+    options,
+    signal,
+    operationDrain,
+  );
+}
+
+async function verifyLimrunIosInstall(
+  session: LimrunIosSession,
+  install: () => Promise<string | undefined>,
   options?: LimrunIosRemoteInstallOptions,
   signal?: AbortSignal,
   operationDrain?: LimrunRequestOperationDrain,
@@ -131,15 +178,7 @@ export async function installLimrunIosRemoteApp(
     if (signal?.aborted) throw error;
     return undefined;
   });
-  const result = await awaitLimrunDeploymentOperation(
-    operationDrain,
-    session.client.installApp(url, {
-      md5: options?.md5,
-      launchMode: options?.relaunch ? 'RelaunchIfRunning' : 'ForegroundIfRunning',
-    }),
-    signal,
-  );
-  const resultBundleId = normalizeOptionalString(result.bundleId);
+  const resultBundleId = normalizeOptionalString(await install());
   const requestedBundleId = normalizeOptionalString(options?.appIdentifierHint);
   let afterInstallApps: LimrunIosApp[] = [];
   for (const delayMs of IOS_APP_INVENTORY_RETRY_DELAYS_MS) {
@@ -157,207 +196,96 @@ export async function installLimrunIosRemoteApp(
     });
     if (verifiedBundleId) return { appId: verifiedBundleId };
   }
+  const { safeInstanceErrorText } = await import('./error-text.ts');
+  const scrubId = (value?: string) =>
+    value === undefined ? undefined : safeInstanceErrorText(value, [session.token]);
   throw new AppError('COMMAND_FAILED', 'Limrun iOS app installation could not be verified.', {
-    resultBundleId,
-    requestedBundleId,
+    resultBundleId: scrubId(resultBundleId),
+    requestedBundleId: scrubId(requestedBundleId),
     installedUserApps: afterInstallApps
       .filter(isUserInstalledIosApp)
-      .map((app) => app.bundleId)
+      .map((app) => safeInstanceErrorText(app.bundleId, [session.token]))
       .sort(),
   });
 }
 
-export function createLimrunIosInteractor(session: LimrunIosSession): Interactor {
-  return new LimrunIosInteractor(session);
+export function createLimrunIosInteractor(
+  session: LimrunIosSession,
+  runner?: RunnerContext,
+): Interactor {
+  const context = {
+    ...runner,
+    get appBundleId() {
+      return runner?.appBundleId ?? session.appBundleId;
+    },
+  };
+  const shared = session.runner.createInteractor(context);
+  const host = new LimrunIosHostInteractor(session, shared, context);
+  return {
+    ...shared,
+    open: host.open.bind(host),
+    openDevice: host.openDevice.bind(host),
+    close: host.close.bind(host),
+    setSetting: host.setSetting.bind(host),
+  };
 }
 
-class LimrunIosInteractor implements Interactor {
+class LimrunIosHostInteractor {
   private readonly session: LimrunIosSession;
 
-  constructor(session: LimrunIosSession) {
+  private readonly signal?: AbortSignal;
+  private readonly context: RunnerContext;
+  private readonly shared: Interactor;
+
+  constructor(session: LimrunIosSession, shared: Interactor, context: RunnerContext) {
     this.session = session;
+    this.shared = shared;
+    this.context = context;
+    this.signal = context.signal;
   }
 
-  async open(app: string, options?: { url?: string }): Promise<void> {
-    if (options?.url) {
-      await this.session.client.launchApp(await this.session.dependencies.ios.resolveAppAlias(app));
-      await this.session.client.openUrl(options.url);
-      return;
-    }
-    if (isDeepLinkTarget(app)) {
-      await this.session.client.openUrl(app);
-      return;
-    }
-    await this.session.client.launchApp(await this.session.dependencies.ios.resolveAppAlias(app));
+  async open(app: string, options?: Parameters<Interactor['open']>[1]): Promise<void> {
+    const target =
+      options?.appBundleId ??
+      (
+        await this.session.runner.applicationTools.resolveOpenTarget(this.session.device, {
+          target: app,
+          currentAppBundleId: this.context.appBundleId,
+          surface: 'app',
+        })
+      ).appBundleId;
+    await this.shared.open(app, { ...options, appBundleId: target });
+    this.session.appBundleId = target;
   }
 
   async openDevice(): Promise<void> {}
 
   async close(app: string): Promise<void> {
-    if (app) {
-      await this.session.client
-        .terminateApp(await this.session.dependencies.ios.resolveAppAlias(app))
-        .catch(() => {});
-    }
-  }
-
-  async tap(x: number, y: number): Promise<void> {
-    await this.session.client.tap(x, y);
-  }
-
-  async tapElementSelector(selector: {
-    key: 'id' | 'label' | 'text' | 'value';
-    value: string;
-  }): Promise<Record<string, unknown> | void> {
-    await this.session.client.tapElement(toIosSelector(selector));
-  }
-
-  async doubleTap(x: number, y: number): Promise<void> {
-    await this.tap(x, y);
-    await this.tap(x, y);
-  }
-
-  async longPress(): Promise<never> {
-    throw unsupported('longpress', 'Limrun iOS direct sessions do not expose long press yet.');
-  }
-
-  async focus(x: number, y: number): Promise<void> {
-    await this.tap(x, y);
-  }
-
-  async type(text: string, delayMs?: number): Promise<void> {
-    if (delayMs && delayMs > 0) {
-      for (const char of Array.from(text)) {
-        await this.session.client.typeText(char);
-        await sleep(delayMs);
-      }
-      return;
-    }
-    await this.session.client.typeText(text);
-  }
-
-  async fill(x: number, y: number, text: string): Promise<void> {
-    await this.tap(x, y);
-    await this.session.client.typeText(text);
-  }
-
-  async scroll(direction: 'up' | 'down' | 'left' | 'right', options?: { pixels?: number }) {
-    await this.session.client.scroll(direction, options?.pixels ?? 300);
-  }
-
-  async screenshot(outPath: string): Promise<void> {
-    const screenshot = await this.session.client.screenshot();
-    await writeBase64File(outPath, screenshot.base64);
-  }
-
-  async snapshot() {
-    const { captureLimrunIosSnapshot } = await import('./ios-snapshot-adapter.ts');
-    return await captureLimrunIosSnapshot(this.session);
-  }
-
-  async back(): Promise<void> {
-    await this.session.client.pressKey('escape');
-  }
-
-  async home(): Promise<never> {
-    throw unsupported('home', 'Limrun iOS direct sessions do not expose home yet.');
-  }
-
-  async setOrientation(orientation: DeviceRotation): Promise<void> {
-    if (orientation === 'portrait-upside-down') {
-      throw unsupported(
-        'orientation',
-        'Limrun iOS direct sessions support portrait and landscape orientation, not portrait upside-down.',
-      );
-    }
-    await this.session.client.setOrientation(orientation === 'portrait' ? 'Portrait' : 'Landscape');
-  }
-
-  async performGesture(): Promise<never> {
-    throw unsupported(
-      'gesture',
-      'Limrun iOS direct sessions do not expose portable gesture execution yet.',
+    const { appBundleId } = await this.session.runner.applicationTools.resolveOpenTarget(
+      this.session.device,
+      {
+        target: app,
+        surface: 'app',
+      },
     );
+    await this.shared.close(appBundleId ?? app);
+    if (appBundleId !== undefined && this.session.appBundleId === appBundleId) {
+      await this.session.runner.resetTarget(this.signal);
+      this.session.appBundleId = undefined;
+    }
   }
 
-  async appSwitcher(): Promise<never> {
-    throw unsupported('app-switcher', 'Limrun iOS direct sessions do not expose app switcher yet.');
+  async setSetting(
+    setting: string,
+    state: string,
+    appId?: string,
+    options?: SettingOptions,
+  ): Promise<Record<string, unknown> | void> {
+    if (setting.toLowerCase() === 'reset-keychain') {
+      throw new AppError('UNSUPPORTED_OPERATION', 'Limrun does not expose keychain reset.');
+    }
+    return await this.shared.setSetting(setting, state, appId, options);
   }
-
-  async tvRemote(): Promise<never> {
-    throw unsupported('tv-remote', 'Limrun iOS direct sessions do not expose tv remote control.');
-  }
-
-  async readAlert(): Promise<never> {
-    throw unsupported('alert', LIMRUN_IOS_ALERT_UNSUPPORTED);
-  }
-
-  async awaitAlert(): Promise<never> {
-    throw unsupported('alert', LIMRUN_IOS_ALERT_UNSUPPORTED);
-  }
-
-  async acceptAlert(): Promise<never> {
-    throw unsupported('alert', LIMRUN_IOS_ALERT_UNSUPPORTED);
-  }
-
-  async dismissAlert(): Promise<never> {
-    throw unsupported('alert', LIMRUN_IOS_ALERT_UNSUPPORTED);
-  }
-
-  async readClipboard(): Promise<never> {
-    throw unsupported('clipboard', 'Limrun iOS direct sessions do not expose clipboard read yet.');
-  }
-
-  async writeClipboard(): Promise<never> {
-    throw unsupported('clipboard', 'Limrun iOS direct sessions do not expose clipboard write yet.');
-  }
-
-  async setSetting(): Promise<never> {
-    throw unsupported('settings', 'Limrun iOS direct sessions do not expose settings changes yet.');
-  }
-}
-
-async function prepareLimrunIosAsset(
-  artifactPath: string,
-  dependencies: Pick<LimrunRuntimeDependencies, 'host' | 'ios'>,
-): Promise<{
-  uploadPath: string;
-  assetName: string;
-  appName?: string;
-  cleanup: () => Promise<void>;
-}> {
-  const stat = await fs.promises.stat(artifactPath);
-  if (!stat.isDirectory()) {
-    return {
-      uploadPath: artifactPath,
-      assetName: path.basename(artifactPath),
-      appName: inferAppNameFromPath(artifactPath),
-      cleanup: async () => {},
-    };
-  }
-
-  const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agent-device-limrun-ios-app-'));
-  const zipPath = path.join(tempDir, `${path.basename(artifactPath)}.zip`);
-  try {
-    await dependencies.host.archiveDirectory({
-      sourceDirectory: path.dirname(artifactPath),
-      entryName: path.basename(artifactPath),
-      archivePath: zipPath,
-    });
-  } catch (error) {
-    await fs.promises.rm(tempDir, { recursive: true, force: true });
-    throw error;
-  }
-  return {
-    uploadPath: zipPath,
-    assetName: path.basename(zipPath),
-    appName:
-      (await dependencies.ios.readBundleAppName(artifactPath)) ??
-      inferAppNameFromPath(artifactPath),
-    cleanup: async () => {
-      await fs.promises.rm(tempDir, { recursive: true, force: true });
-    },
-  };
 }
 
 function inferAppNameFromPath(appPath: string): string | undefined {
@@ -401,12 +329,4 @@ export function isUserInstalledIosApp(app: LimrunIosApp): boolean {
   return (
     !app.bundleId.startsWith('com.apple.') && !app.installType.toLowerCase().includes('system')
   );
-}
-
-/** One sentence for all four alert legs: this session has no XCUITest runner to read a sheet. */
-const LIMRUN_IOS_ALERT_UNSUPPORTED =
-  'Limrun iOS direct sessions do not expose alert inspection yet.';
-
-function unsupported(command: string, message: string): never {
-  throw new AppError('UNSUPPORTED_OPERATION', message, { command });
 }

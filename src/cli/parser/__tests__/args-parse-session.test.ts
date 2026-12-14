@@ -19,21 +19,13 @@ test('parseArgs recognizes command-specific flag combinations', async () => {
       },
     },
     {
-      label: 'open --test-ime forces the Android test IME on',
-      argv: ['open', 'settings', '--platform', 'android', '--test-ime'],
+      label: 'connect adc --platform android --target tv',
+      argv: ['connect', 'adc', '--platform', 'android', '--target', 'tv'],
       strictFlags: true,
       assertParsed: (parsed) => {
-        assert.equal(parsed.command, 'open');
-        assert.equal(parsed.flags.testIme, true);
-      },
-    },
-    {
-      label: 'open --no-test-ime forces the Android test IME off',
-      argv: ['open', 'settings', '--platform', 'android', '--no-test-ime'],
-      strictFlags: true,
-      assertParsed: (parsed) => {
-        assert.equal(parsed.command, 'open');
-        assert.equal(parsed.flags.testIme, false);
+        assert.equal(parsed.command, 'connect');
+        assert.equal(parsed.flags.platform, 'android');
+        assert.equal(parsed.flags.target, 'tv');
       },
     },
     {
@@ -55,6 +47,15 @@ test('parseArgs recognizes command-specific flag combinations', async () => {
         assert.equal(parsed.flags.platform, 'android');
         assert.equal(parsed.flags.device, 'Pixel_9_Pro_XL');
         assert.equal(parsed.flags.headless, true);
+      },
+    },
+    {
+      label: 'boot --pick newest',
+      argv: ['boot', '--platform', 'ios', '--pick', 'newest'],
+      strictFlags: true,
+      assertParsed: (parsed) => {
+        assert.equal(parsed.command, 'boot');
+        assert.equal(parsed.flags.pick, 'newest');
       },
     },
     {
@@ -293,14 +294,14 @@ test('parseArgs recognizes network include flag', () => {
   assert.equal(parsed.flags.networkInclude, 'headers');
 });
 
-test('parseArgs preserves react-devtools arguments as passthrough positionals', () => {
+test('parseArgs preserves react-devtools profile options as passthrough positionals', () => {
   const parsed = parseArgs(
     [
       'react-devtools',
       'profile',
-      'diff',
-      '--threshold',
-      '10',
+      'stop',
+      '--metro-device',
+      'Pixel 9',
       '--limit=5',
       '--json',
       '--session',
@@ -311,14 +312,25 @@ test('parseArgs preserves react-devtools arguments as passthrough positionals', 
   assert.equal(parsed.command, 'react-devtools');
   assert.equal(parsed.flags.json, true);
   assert.equal(parsed.flags.session, 'rn');
-  assert.deepEqual(parsed.positionals, ['profile', 'diff', '--threshold', '10', '--limit=5']);
+  assert.deepEqual(parsed.positionals, [
+    'profile',
+    'stop',
+    '--metro-device',
+    'Pixel 9',
+    '--limit=5',
+  ]);
 });
 
-test('parseArgs supports explicit passthrough boundary for react-devtools global flag names', () => {
-  const parsed = parseArgs(['react-devtools', '--', 'status', '--json'], { strictFlags: true });
-  assert.equal(parsed.command, 'react-devtools');
-  assert.equal(parsed.flags.json, false);
-  assert.deepEqual(parsed.positionals, ['status', '--json']);
+test('parseArgs preserves react-devtools inspection options as passthrough positionals', () => {
+  assert.deepEqual(
+    parseArgs(['react-devtools', 'tree', '@c3', '--depth', '3'], { strictFlags: true }).positionals,
+    ['tree', '@c3', '--depth', '3'],
+  );
+  assert.deepEqual(
+    parseArgs(['react-devtools', 'find', 'Row', '--exact', '--limit', '2'], { strictFlags: true })
+      .positionals,
+    ['find', 'Row', '--exact', '--limit', '2'],
+  );
 });
 
 test('parseArgs preserves cdp arguments as passthrough positionals', () => {
@@ -424,28 +436,6 @@ test('parseArgs accepts install with artifact path only', () => {
   assert.deepEqual(parsed.positionals, ['./build/app.apk']);
 });
 
-test('parseArgs accepts install-from-source url and repeated headers', () => {
-  const parsed = parseArgs(
-    [
-      'install-from-source',
-      'https://example.com/builds/app.apk',
-      '--header',
-      'authorization: Bearer token',
-      '--header',
-      'x-build-id: 42',
-      '--retain-paths',
-      '--retention-ms',
-      '60000',
-    ],
-    { strictFlags: true },
-  );
-  assert.equal(parsed.command, 'install-from-source');
-  assert.deepEqual(parsed.positionals, ['https://example.com/builds/app.apk']);
-  assert.deepEqual(parsed.flags.header, ['authorization: Bearer token', 'x-build-id: 42']);
-  assert.equal(parsed.flags.retainPaths, true);
-  assert.equal(parsed.flags.retentionMs, 60000);
-});
-
 test('parseArgs accepts open --launch-args with plain values', () => {
   const parsed = parseArgs(
     ['open', 'com.example.app', '--launch-args', 'fixtureMode', '--launch-args', 'verbose'],
@@ -490,23 +480,6 @@ test('parseArgs accepts open --launch-args with double-dash-prefixed values', ()
   );
   assert.equal(parsed.command, 'open');
   assert.deepEqual(parsed.flags.launchArgs, ['--es', 'EXTRA_CONFIG', '{"mode":"debug"}']);
-});
-
-test('parseArgs accepts install-from-source GitHub Actions artifact flag', () => {
-  const parsed = parseArgs(
-    [
-      'install-from-source',
-      '--github-actions-artifact',
-      'thymikee/RNCLI83:6635342232',
-      '--platform',
-      'android',
-    ],
-    { strictFlags: true },
-  );
-  assert.equal(parsed.command, 'install-from-source');
-  assert.deepEqual(parsed.positionals, []);
-  assert.equal(parsed.flags.githubActionsArtifact, 'thymikee/RNCLI83:6635342232');
-  assert.equal(parsed.flags.platform, 'android');
 });
 
 test('parseArgs accepts metro prepare arguments', () => {
@@ -654,6 +627,11 @@ test('parseArgs scopes daemon and device flags to supported commands', () => {
     () => parseArgs(['auth', 'status', '--platform', 'ios'], { strictFlags: true }),
     /not supported for command auth/,
   );
+
+  assert.throws(
+    () => parseArgs(['open', 'settings', '--pick', 'newest'], { strictFlags: true }),
+    /not supported for command open/,
+  );
 });
 
 test('parseArgs recognizes connect lease backend force and no-login flags', () => {
@@ -745,16 +723,21 @@ test('parseArgs recognizes connect device-feature flags and their short aliases'
       '--network-profile',
       '4g-lte-advanced-good',
       '--provider-no-resign-app',
+      '--provider-network-logs',
+      '--appium-version',
+      '3.2.0',
     ],
     { strictFlags: true },
   );
   assert.equal(parsed.flags.providerDeviceOrientation, 'portrait');
   assert.equal(parsed.flags.providerGeoLocation, 'US');
   assert.equal(parsed.flags.providerTimezone, 'New_York');
+  assert.equal(parsed.flags.providerAppiumVersion, '3.2.0');
   assert.equal(parsed.flags.providerLanguage, 'Fr');
   assert.equal(parsed.flags.providerLocale, 'Fr');
   assert.equal(parsed.flags.providerNetworkProfile, '4g-lte-advanced-good');
   assert.equal(parsed.flags.providerNoResignApp, true);
+  assert.equal(parsed.flags.providerNetworkLogs, true);
 });
 
 test('parseArgs rejects an orientation the provider cannot start a session in', () => {
@@ -763,7 +746,7 @@ test('parseArgs rejects an orientation the provider cannot start a session in', 
       parseArgs(['connect', 'browserstack', '--provider-device-orientation', 'landscape-left'], {
         strictFlags: true,
       }),
-    /Invalid provider-device-orientation: landscape-left/,
+    /Invalid provider-device-orientation\. Expected one of: portrait, landscape\./,
   );
 });
 
@@ -796,17 +779,22 @@ test('parseArgs recognizes connect aws-device-farm provider flags', () => {
   assert.equal(parsed.flags.awsInteractionMode, 'INTERACTIVE');
 });
 
-test('parseArgs accepts auth management subcommands', () => {
+test('parseArgs accepts auth management subcommands and rejects --remote-config', () => {
   const status = parseArgs(['auth', 'status'], { strictFlags: true });
   assert.equal(status.command, 'auth');
   assert.deepEqual(status.positionals, ['status']);
 
-  const login = parseArgs(['auth', 'login', '--remote-config', './remote.json'], {
+  const login = parseArgs(['auth', 'login', '--state-dir', './tmp-state'], {
     strictFlags: true,
   });
   assert.equal(login.command, 'auth');
   assert.deepEqual(login.positionals, ['login']);
-  assert.equal(login.flags.remoteConfig, './remote.json');
+  assert.equal(login.flags.stateDir, './tmp-state');
+
+  assert.throws(
+    () => parseArgs(['auth', 'login', '--remote-config', './remote.json'], { strictFlags: true }),
+    /Flag --remote-config is not supported for command auth\./,
+  );
 });
 
 test('parseArgs accepts proxy command flags', () => {
@@ -821,6 +809,8 @@ test('parseArgs accepts proxy command flags', () => {
       '4310',
       '--daemon-auth-token',
       'proxy-secret',
+      '--public-origin',
+      'https://public.example:8443',
     ],
     { strictFlags: true },
   );
@@ -828,6 +818,7 @@ test('parseArgs accepts proxy command flags', () => {
   assert.equal(parsed.flags.stateDir, './tmp/ad-state');
   assert.equal(parsed.flags.proxyHost, '0.0.0.0');
   assert.equal(parsed.flags.proxyPort, 4310);
+  assert.equal(parsed.flags.publicOrigin, 'https://public.example:8443');
   assert.equal(parsed.flags.daemonAuthToken, 'proxy-secret');
 });
 
@@ -839,15 +830,6 @@ test('parseArgs recognizes explicit config file flag', () => {
   assert.equal(parsed.flags.config, './agent-device.json');
 });
 
-test('parseArgs recognizes open Device Hub opt-in flag', () => {
-  const parsed = parseArgs(['open', 'settings', '--platform', 'ios', '--device-hub'], {
-    strictFlags: true,
-  });
-  assert.equal(parsed.command, 'open');
-  assert.equal(parsed.flags.platform, 'ios');
-  assert.equal(parsed.flags.deviceHub, true);
-});
-
 test('parseArgs recognizes session lock policy flag', () => {
   const parsed = parseArgs(['snapshot', '--session-lock', 'strip'], { strictFlags: true });
   assert.equal(parsed.command, 'snapshot');
@@ -857,11 +839,11 @@ test('parseArgs recognizes session lock policy flag', () => {
 test('parseArgs rejects removed session lock aliases with a pointer to --session-lock', () => {
   assert.throws(
     () => parseArgs(['snapshot', '--session-locked'], { strictFlags: true }),
-    /Unknown flag: --session-locked\. Use --session-lock reject\|strip instead\./,
+    /Unknown flag\. Use --session-lock reject\|strip instead\./,
   );
   assert.throws(
     () => parseArgs(['snapshot', '--session-lock-conflicts', 'strip'], { strictFlags: true }),
-    /Unknown flag: --session-lock-conflicts\. Use --session-lock reject\|strip instead\./,
+    /Unknown flag\. Use --session-lock reject\|strip instead\./,
   );
 });
 
@@ -880,7 +862,7 @@ test('batch requires exactly one step source', () => {
   assert.equal(inline.flags.steps, '[]');
   assert.throws(
     () => parseArgs(['batch', '--steps', '[]', '--on-error', 'continue'], { strictFlags: true }),
-    /Invalid on-error: continue/,
+    /Invalid on-error\. Expected one of: stop\./,
   );
 });
 
@@ -941,7 +923,7 @@ test('apps defaults to user-installed filter and allows overrides', () => {
 
   assert.throws(
     () => parseArgs(['apps', '--user-installed'], { strictFlags: true }),
-    /Unknown flag: --user-installed/,
+    /Unknown flag\./,
   );
 });
 
@@ -991,4 +973,14 @@ test('relaunch passes non-command args through to open validation untouched', ()
   assert.equal(parsed.command, 'open');
   assert.deepEqual(parsed.positionals, ['rne://url']);
   assert.equal(parsed.flags.relaunch, true);
+});
+
+test('parseArgs reads --max-usd as text for connect cloud only', () => {
+  const parsed = parseArgs(['connect', 'cloud', '--platform', 'android', '--max-usd', '0.50'], {
+    strictFlags: true,
+  });
+  assert.equal(parsed.flags.maxUsd, '0.50');
+  assert.throws(() => parseArgs(['snapshot', '--max-usd', '0.50'], { strictFlags: true }), {
+    code: 'INVALID_ARGS',
+  });
 });

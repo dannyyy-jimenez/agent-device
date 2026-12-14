@@ -18,8 +18,11 @@ export default function SettingsRoute() {
         onConfirmReset={state.resetLabState}
         onLoadDiagnostics={state.loadDiagnostics}
         onOpenAccessorySetup={() => router.push('/accessory-setup')}
+        onOpenAuthSessionLab={() => router.push('/auth-session-lab')}
         onOpenAutomationLab={() => router.push('/automation')}
+        onOpenHeavyFeed={() => router.push('/heavy-feed')}
         onOpenInertSurface={() => router.push('/inert')}
+        onOpenSnapshotDepth={() => router.push('/snapshot-depth')}
         onOpenWebViewLab={() => router.push('/webview')}
         onRetryDiagnostics={state.retryDiagnostics}
         onSetNotificationsEnabled={state.setNotificationsEnabled}

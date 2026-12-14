@@ -7,8 +7,13 @@ import {
   type ResponseLevel,
   isNonDefaultResponseLevel,
 } from '@agent-device/kernel/contracts';
-import { AppError, asAppError, type DaemonError } from '@agent-device/kernel/errors';
-import { isRecord } from '@agent-device/kernel/record';
+import {
+  AppError,
+  asAppError,
+  BOUNDED_COMPOSITE_REASONS,
+  type DaemonError,
+} from '@agent-device/kernel/errors';
+import { isRecord, namesSessionExplicitly } from '@agent-device/kernel/record';
 import {
   DEFAULT_BATCH_MAX_STEPS,
   assertBatchStepCount,
@@ -19,8 +24,10 @@ import {
   BATCH_DAEMON_STEP_KEYS,
   INHERITED_PARENT_FLAG_KEYS,
   assertBatchRuntimeCommandAllowed,
+  BATCH_STEP_REASONS,
   normalizeBatchCommandName,
 } from './batch-policy.ts';
+import { resolveCommandRecordingEffect } from './registry.ts';
 
 const batchAllowedStepKeys = new Set<string>(BATCH_DAEMON_STEP_KEYS);
 
@@ -115,31 +122,11 @@ export async function runBatch(
         })),
       });
       if (!stepResponse.ok) {
-        return {
-          ok: false,
-          error: {
-            code: stepResponse.error.code,
-            message: `Batch failed at step ${stepResponse.step} (${step.command}): ${stepResponse.error.message}`,
-            hint: stepResponse.error.hint,
-            diagnosticId: stepResponse.error.diagnosticId,
-            logPath: stepResponse.error.logPath,
-            ...(stepResponse.error.retriable === undefined
-              ? {}
-              : { retriable: stepResponse.error.retriable }),
-            ...(stepResponse.error.supportedOn === undefined
-              ? {}
-              : { supportedOn: stepResponse.error.supportedOn }),
-            details: {
-              ...(stepResponse.error.details ?? {}),
-              step: stepResponse.step,
-              command: step.command,
-              positionals: step.positionals,
-              executed: index,
-              total: steps.length,
-              partialResults,
-            },
-          },
-        };
+        return batchStepFailure(stepResponse, step, {
+          executedSteps: steps.slice(0, index),
+          total: steps.length,
+          partialResults,
+        });
       }
       partialResults.push(stepResponse.result);
     }
@@ -157,6 +144,53 @@ export async function runBatch(
     const appErr = asAppError(error);
     return batchErrorResponse(appErr.code, appErr.message, appErr.details);
   }
+}
+
+type BatchStepFailure = Extract<Awaited<ReturnType<typeof runBatchStep>>, { ok: false }>;
+
+function batchStepFailure(
+  stepResponse: BatchStepFailure,
+  step: NormalizedBatchStep,
+  progress: {
+    executedSteps: readonly NormalizedBatchStep[];
+    total: number;
+    partialResults: BatchStepResult[];
+  },
+): Extract<BatchRunResponse, { ok: false }> {
+  const { error } = stepResponse;
+  return {
+    ok: false,
+    error: {
+      code: error.code,
+      message: `Batch failed at step ${stepResponse.step} (${step.command}): ${error.message}`,
+      hint: error.hint,
+      diagnosticId: error.diagnosticId,
+      logPath: error.logPath,
+      ...(error.retriable === undefined ? {} : { retriable: error.retriable }),
+      ...(error.supportedOn === undefined ? {} : { supportedOn: error.supportedOn }),
+      details: {
+        ...(error.details ?? {}),
+        ...(progress.executedSteps.some(stepMayMutateApp) &&
+        !(
+          error.details?.reason === BOUNDED_COMPOSITE_REASONS.resourceUnsupported.reason &&
+          error.details.dispatched === 'no'
+        )
+          ? { dispatched: 'unknown' }
+          : {}),
+        step: stepResponse.step,
+        command: step.command,
+        positionals: step.positionals,
+        executed: progress.executedSteps.length,
+        total: progress.total,
+        partialResults: progress.partialResults,
+      },
+    },
+  };
+}
+
+/** A batch reports no only when every executed step is a declared read. */
+function stepMayMutateApp(step: NormalizedBatchStep): boolean {
+  return resolveCommandRecordingEffect(step) !== 'observes-app';
 }
 
 export function validateAndNormalizeBatchSteps(
@@ -200,18 +234,36 @@ export function validateAndNormalizeBatchSteps(
     if (step.flags !== undefined && !isRecord(step.flags)) {
       throw new AppError('INVALID_ARGS', `Batch step ${index + 1} flags must be an object.`);
     }
+    assertNoTextStdinStep(step.flags, index + 1);
     if (step.input !== undefined && !isRecord(step.input)) {
       throw new AppError('INVALID_ARGS', `Batch step ${index + 1} input must be an object.`);
     }
     normalized.push({
       command,
       positionals: positionals as string[],
-      input: step.input as Record<string, unknown> | undefined,
-      flags: (step.flags ?? {}) as Record<string, unknown>,
+      input: step.input,
+      flags: step.flags ?? {},
       runtime: parseBatchStepRuntime(step.runtime, index + 1),
     });
   }
   return normalized;
+}
+
+/**
+ * A batch step has no stdin of its own, and a failed step reports its positionals. The CLI refuses
+ * `textStdin: true` on a step before reading stdin; this refuses it for every other daemon client.
+ * `false` is the ordinary argv path, and a value of another type is refused per step by the router.
+ */
+function assertNoTextStdinStep(
+  flags: Record<string, unknown> | undefined,
+  stepNumber: number,
+): void {
+  if (flags?.textStdin !== true) return;
+  throw new AppError(
+    'INVALID_ARGS',
+    `Batch step ${stepNumber}: fill textStdin is not supported because batch steps have no stdin of their own.`,
+    { reason: BATCH_STEP_REASONS.fillTextStdin.reason },
+  );
 }
 
 function buildBatchStepFlags(
@@ -280,7 +332,11 @@ async function runBatchStep(
   const isFinalStep = stepNumber === totalSteps;
   const stepStartedAt = Date.now();
   const stepFlags = buildBatchStepFlags(req.flags, step.flags);
-  if (stepFlags.session === undefined) {
+  // The step is already addressed through `session:` below. Stamp the flag only when the caller
+  // genuinely named a session: an unconditional stamp would make a sessionless batch look
+  // caller-addressed to the daemon's named-session refusal, which no caller of this surface asked
+  // for (#3674). A step's own recorded flag always wins, explicit parent or not.
+  if (stepFlags.session === undefined && namesSessionExplicitly(req)) {
     stepFlags.session = sessionName;
   }
   const response = await invoke(
@@ -316,7 +372,7 @@ async function runBatchStep(
 function readBatchFlags(
   flags: BatchFlags | Record<string, unknown> | undefined,
 ): BatchFlags | undefined {
-  return flags as BatchFlags | undefined;
+  return flags;
 }
 
 function batchErrorResponse(

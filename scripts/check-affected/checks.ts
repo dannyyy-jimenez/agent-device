@@ -9,8 +9,8 @@
 // workflows by scripts/gate/model.ts, so the "GitHub-authoritative" claim an
 // agent reads before skipping a check locally cannot go stale.
 
-import { ALL_CHECKS, type CheckId } from './model.ts';
-import { DEFAULT_VITEST_MAX_WORKERS } from '../lib/vitest-concurrency.ts';
+import { UNIT_TEST_PROJECTS } from '../lib/vitest-projects.ts';
+import { ALL_CHECKS, type CheckId, type CheckPlan } from './model.ts';
 
 export type CheckKind =
   | { readonly type: 'script'; readonly script: string }
@@ -25,10 +25,17 @@ export type CheckSpec = {
   // torture), and the instrumented coverage run stay authoritative on
   // GitHub CI.
   readonly localRunnable: boolean;
+  // Whether `pnpm gate` takes the host validation lock before it runs the check. Set it for a check that
+  // runs a whole-repo suite or spawns many workers.
+  readonly hostLocked: boolean;
 };
 
 function gate(id: CheckId, label: string, script: string, localRunnable = true): CheckSpec {
-  return { id, label, kind: { type: 'script', script }, localRunnable };
+  return { id, label, kind: { type: 'script', script }, localRunnable, hostLocked: false };
+}
+
+function heavyGate(id: CheckId, label: string, script: string, localRunnable = true): CheckSpec {
+  return { ...gate(id, label, script, localRunnable), hostLocked: true };
 }
 
 export const CHECK_CATALOG: readonly CheckSpec[] = [
@@ -47,6 +54,12 @@ export const CHECK_CATALOG: readonly CheckSpec[] = [
   gate('layering', 'Import-direction layering guard', 'check:layering'),
   gate('di-seams', 'Test-only DI seam guard', 'check:di-seams'),
   gate('fallow', 'Fallow code-quality audit', 'check:fallow'),
+  gate('native-dupes', 'New native code clones (jscpd)', 'check:native-dupes'),
+  gate(
+    'native-dupes-model',
+    'Native clone detection and baseline policy',
+    'check:native-dupes:test',
+  ),
   gate('mcp-metadata', 'MCP registry metadata sync', 'check:mcp-metadata'),
   gate('build', 'Build (tsdown + declarations)', 'build'),
   gate('package', 'Published package (publint, attw, clean-install resolution)', 'check:package'),
@@ -63,11 +76,17 @@ export const CHECK_CATALOG: readonly CheckSpec[] = [
     label: 'Tests related by Vitest module graph',
     kind: { type: 'vitest-related' },
     localRunnable: true,
+    hostLocked: false,
   },
-  gate('unit', 'Unit + smoke suite', 'check:unit'),
+  heavyGate('unit', 'Unit + smoke suite', 'check:unit'),
   // CI owns the default coverage run; the scripts remain available for explicit local diagnosis.
   gate('coverage', 'Changed-line coverage', 'check:coverage-changed', false),
-  gate('provider-integration', 'Provider-backed integration suite', 'test:integration:provider'),
+  gate('coverage-crap', 'Coverage-based CRAP verdict', 'check:coverage-crap', false),
+  heavyGate(
+    'provider-integration',
+    'Provider-backed integration suite',
+    'test:integration:provider',
+  ),
   gate(
     'integration-progress',
     'Integration architecture-progress gate',
@@ -75,11 +94,14 @@ export const CHECK_CATALOG: readonly CheckSpec[] = [
   ),
   gate('swift-runner-ios', 'Swift runner build (iOS)', 'build:xcuitest:ios', false),
   gate('swift-runner-macos', 'Swift runner build (macOS)', 'build:xcuitest:macos', false),
+  gate('swift-runner-tvos', 'Swift runner build (tvOS)', 'build:xcuitest:tvos', false),
+  gate('swift-runner-visionos', 'Swift runner build (visionOS)', 'build:xcuitest:visionos', false),
+  gate('swift-runner-watchos', 'Swift runner build (watchOS)', 'build:xcuitest:watchos', false),
   // `build:android`, not `build:android-snapshot-helper`: the Android lane needs both
   // helpers packaged into `android/*/dist` (what the replay host verifies), where the
   // build script writes only the snapshot helper into `.tmp/`.
   gate('android-helpers', 'Android helper builds (snapshot + IME)', 'build:android', false),
-  gate('macos-helper', 'macOS helper build', 'build:macos-helper', false),
+  gate('macos-helper', 'macOS helper build and tests', 'check:macos-helper', false),
   gate('web-smoke', 'Live web platform smoke', 'test:smoke:web', false),
   // Needs full history and tags, so it runs in the shared fetch-depth: 0 job
   // rather than inside the shallow-clone-safe unit lane.
@@ -97,7 +119,7 @@ export const CHECK_CATALOG: readonly CheckSpec[] = [
   //
   // `unit-ci` is the CI form of the unit suite under coverage. Local affected checks use Vitest's
   // related graph without instrumentation; CI owns the full coverage run and changed-line verdict.
-  gate('unit-ci', 'CI unit suite under coverage', 'test:coverage:ci', false),
+  heavyGate('unit-ci', 'CI unit suite under coverage', 'test:coverage:ci', false),
   gate('affected-selector', 'Affected-check selector model', 'check:affected:test'),
   gate('gate-manifest', 'Gate manifest — every gate owned and wired', 'check:gate-manifest'),
   gate('gate-manifest-model', 'Gate manifest model', 'check:gate-manifest:test'),
@@ -105,6 +127,7 @@ export const CHECK_CATALOG: readonly CheckSpec[] = [
   gate('tmpdir-leaks', 'Leaked test tmpdir detector', 'check:tmpdir-leaks'),
   gate('tmpdir-leaks-model', 'TMPDIR redirection model', 'check:tmpdir-leaks:test'),
   gate('coverage-model', 'Changed-line coverage model', 'check:coverage-changed:test'),
+  gate('coverage-crap-model', 'Coverage-based CRAP report model', 'check:coverage-crap:test'),
   gate('wire-compat-model', 'Wire-compat rules model', 'check:daemon-wire-compat:test'),
   gate('production-exports', 'Production-unused exports', 'check:production-exports'),
   gate('bundle-owner-files', 'Bundle owner-file manifest', 'check:bundle-owner-files'),
@@ -114,13 +137,43 @@ export const CHECK_CATALOG: readonly CheckSpec[] = [
   gate('freerange', 'Numeric range audit', 'check:freerange', false),
   gate('fixture-cache', 'Trusted fixture-artifact selection', 'test:fixture-cache'),
   gate('fixture-fallback', 'Fixture-app cache-failure fallback', 'test:fixture-fallback'),
-  gate('command-docs', 'Command reference doc coverage', 'check:command-docs'),
+  gate('command-docs', 'Command reference coverage and generated blocks', 'check:command-docs'),
+  gate('adr-citations', 'ADR citations name tracked files', 'check:adr-citations'),
+  // The docs page's cells are generated from the runtime facts, so the check is
+  // the guard over that generation: it regenerates and diffs, proves the drift
+  // report fires on a changed cell, and proves every qualified cell still names
+  // facts that hold. It loads the platform runtimes against a stub host and a
+  // scripted provider wire, so it needs no device or network.
+  gate(
+    'capabilities-matrix',
+    'Capabilities page matches runtime facts',
+    'check:capabilities-matrix',
+  ),
+  gate('docs-links', 'Docs internal links and heading anchors', 'check:doc-links'),
+  gate('docs-prose', 'Docs filler, marketing, and time-relative words', 'check:doc-prose'),
+  // Reads the pull request from the event payload the runner writes, so it has nothing to grade
+  // outside CI.
+  gate('pr-body', 'Pull request body sections and word limit', 'check:pr-body', false),
   gate('agent-guidance', 'Agent guidance ownership and context budgets', 'check:agent-guidance'),
   // Parses ios.yml and the Swift sources; no Xcode, no simulator, so it runs anywhere.
   gate(
     'xctest-selection',
     'Runner XCTest selection and package-source boundary',
     'check:xctest-selection',
+  ),
+  // Renders the Swift enums from the TypeScript declarations and compares them with the checked-in
+  // file; no Xcode.
+  gate(
+    'runner-error-codes',
+    'Generated runner error-code enums match runner-contract.ts',
+    'check:runner-error-codes',
+  ),
+  // Line parity needs no toolchain; the `swiftc -parse` half reports itself skipped on a host
+  // without Swift, so the gate is declared on the macOS lane where both halves run.
+  gate(
+    'packaged-runner-swift',
+    'Packaged runner comment removal, line numbering and Swift parsing',
+    'check:packaged-runner-swift',
   ),
 
   // --- Gates that drive their own runner -------------------------------------
@@ -143,12 +196,12 @@ export const CHECK_CATALOG: readonly CheckSpec[] = [
     'maestro:conformance:regenerate',
     false,
   ),
-  gate('fuzz-parsers', 'Parser fuzz invariants', 'fuzz:parsers', false),
-  gate('mutation', 'Mutation sweep', 'mutation:run', false),
-  gate('mutation-affected', 'Affected mutation shard selection', 'mutation:affected', false),
+  heavyGate('fuzz-parsers', 'Parser fuzz invariants', 'fuzz:parsers', false),
+  heavyGate('mutation', 'Mutation sweep', 'mutation:run', false),
+  heavyGate('mutation-affected', 'Affected mutation shard selection', 'mutation:affected', false),
   gate('mutation-check', 'Mutation score for an existing report', 'mutation:check', false),
   gate('mutation-model', 'Mutation harness self-test', 'mutation:test'),
-  gate(
+  heavyGate(
     'concurrency-torture',
     'Session/lease/lock torture sweep',
     'test:concurrency-torture',
@@ -167,6 +220,13 @@ export const CHECK_CATALOG: readonly CheckSpec[] = [
   gate('replay-android', 'Android replay suite', 'test:replay:android', false),
 ];
 
+type RelatedRunScope = {
+  readonly changedFiles: readonly string[];
+  // The same run executes `unit`, which runs every test of UNIT_TEST_PROJECTS. The related run
+  // then leaves those projects out instead of running their tests twice.
+  readonly unitSuiteRuns: boolean;
+};
+
 export function getCheckSpec(id: CheckId): CheckSpec {
   const spec = CHECK_CATALOG.find((entry) => entry.id === id);
   if (!spec) throw new Error(`No catalog entry for check "${id}".`);
@@ -175,14 +235,18 @@ export function getCheckSpec(id: CheckId): CheckSpec {
 
 // Resolve the runnable command for a check. Script-backed checks are validated
 // against package.json so a renamed/removed script fails loudly instead of
-// silently skipping a gate. `fallow` threads the same --base the audit uses.
+// silently skipping a gate. `fallow` threads the same --base the audit uses; with no base (a
+// full run has no diff), fallow takes its own merge-base, so a clone without origin/main works.
 export function resolveCommand(
   spec: CheckSpec,
   scripts: Readonly<Record<string, string>>,
-  base: string,
-  changedFiles: readonly string[] = [],
+  base: string | undefined,
+  related: RelatedRunScope = { changedFiles: [], unitSuiteRuns: false },
 ): string[] {
   if (spec.kind.type === 'vitest-related') {
+    const unitProjects = related.unitSuiteRuns
+      ? UNIT_TEST_PROJECTS.map((name) => `--project=!${name}`)
+      : [];
     return [
       'pnpm',
       'exec',
@@ -190,8 +254,8 @@ export function resolveCommand(
       'related',
       '--run',
       '--passWithNoTests',
-      `--maxWorkers=${DEFAULT_VITEST_MAX_WORKERS}`,
-      ...changedFiles,
+      ...unitProjects,
+      ...related.changedFiles,
     ];
   }
   const { script } = spec.kind;
@@ -201,8 +265,33 @@ export function resolveCommand(
     );
   }
   const command = ['pnpm', 'run', script];
-  if (spec.id === 'fallow') command.push('--base', base);
+  if (spec.id === 'fallow' && base !== undefined) command.push('--base', base);
   return command;
+}
+
+// The plan `pnpm check` runs: the whole catalog except `vitest-related`, which the full `unit`
+// suite replaces. Host-locked suites run last so a cheap failure shows first. `runChecks` skips
+// the checks that are not locally runnable and records each skip with its owning lane. The plan
+// is deliberate, not a fail-open fallback, so each check carries a `full-run` reason.
+export function fullCheckPlan(): CheckPlan {
+  const catalog = CHECK_CATALOG.filter((spec) => spec.id !== 'vitest-related');
+  const checks = [
+    ...catalog.filter((spec) => !spec.hostLocked),
+    ...catalog.filter((spec) => spec.hostLocked),
+  ].map((spec) => spec.id);
+  return {
+    failOpen: false,
+    checks,
+    reasons: checks.map((check) => ({
+      check,
+      path: 'scripts/check-affected/checks.ts',
+      rule: 'full-run',
+      detail:
+        'pnpm check walks the catalog except vitest-related; non-local gates are skipped with their owning lane',
+    })),
+    failOpenReasons: [],
+    docsOnlyPaths: [],
+  };
 }
 
 // Guard: the catalog must cover exactly the CheckId universe. The self-test

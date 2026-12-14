@@ -1,9 +1,6 @@
 import path from 'node:path';
-import type { LocalInstallSource } from '@agent-device/kernel/contracts';
-import {
-  isTrustedInstallSourceUrl,
-  materializeInstallablePath,
-} from '@agent-device/provision-kit/install-source';
+import type { DaemonInstallSource } from '@agent-device/kernel/contracts';
+import { materializeInstallablePath } from '@agent-device/provision-kit/install-source';
 import * as manifest from './manifest.ts';
 
 export type PreparedAndroidInstallArtifact = {
@@ -14,23 +11,32 @@ export type PreparedAndroidInstallArtifact = {
 };
 
 export async function prepareAndroidInstallArtifact(
-  source: LocalInstallSource,
-  options?: { signal?: AbortSignal; resolveIdentity?: boolean },
+  source: DaemonInstallSource,
+  options: {
+    signal?: AbortSignal;
+    resolveIdentity?: boolean;
+    /** The epoch-ms cutoff the daemon derived for this transfer; see `materializeInstallablePath`. */
+    materializationDeadlineMs?: number;
+    /** The host environment whose proxy settings apply to a network download. */
+    environment: NodeJS.ProcessEnv;
+  },
 ): Promise<PreparedAndroidInstallArtifact> {
-  const trustedUrlSource = source.kind === 'url' && isTrustedInstallSourceUrl(source.url);
   const materialized = await materializeInstallablePath({
     source,
     isInstallablePath: (candidatePath, stat) =>
       stat.isFile() && isAndroidInstallablePath(candidatePath),
     installableLabel: 'Android installable (.apk or .aab)',
-    allowArchiveExtraction: source.kind !== 'url' || trustedUrlSource,
-    signal: options?.signal,
+    signal: options.signal,
+    ...(options.materializationDeadlineMs !== undefined
+      ? { materializationDeadlineMs: options.materializationDeadlineMs }
+      : {}),
+    environment: options.environment,
   });
   try {
     const identity =
-      options?.resolveIdentity === false
+      options.resolveIdentity === false
         ? {}
-        : await inspectAndroidArtifactIdentity(materialized.installablePath, options?.signal);
+        : await inspectAndroidArtifactIdentity(materialized.installablePath, options.signal);
     return {
       archivePath: materialized.archivePath,
       installablePath: materialized.installablePath,

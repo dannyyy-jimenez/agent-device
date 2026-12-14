@@ -11,6 +11,8 @@ export type {
   AppOpenResult,
   AppPushOptions,
   AppTriggerEventOptions,
+  AppUninstallOptions,
+  AppUninstallResponse,
   DeviceSelectionMetadata,
   DeviceSelectionReason,
   DeviceSelectionSource,
@@ -18,6 +20,7 @@ export type {
   MaterializationReleaseResult,
 } from '../client-app.ts';
 export type {
+  CaptureAuditOptions,
   CaptureDiffOptions,
   CaptureScreenshotOptions,
   CaptureScreenshotResult,
@@ -33,7 +36,12 @@ export type {
   AgentDeviceIdentifiers,
   AgentDeviceRequestOverrides,
   AgentDeviceSelectionOptions,
+  DaemonConnection,
+  DaemonIdentity,
+  DaemonLifecycle,
+  DaemonBinding,
   DeviceCommandBaseOptions,
+  EnsureDaemonOptions,
 } from '../client-connection.ts';
 export type {
   AgentDeviceCapabilitiesResult,
@@ -50,10 +58,12 @@ export type {
   FillOptions,
   FlingOptions,
   FocusOptions,
+  GestureOptions,
   HoverOptions,
   LongPressOptions,
   PanOptions,
   PinchOptions,
+  PostGestureStabilizationOptions,
   PressOptions,
   RepeatedPressOptions,
   RotateGestureOptions,
@@ -61,16 +71,20 @@ export type {
   SettleCommandOptions,
   SwipeGestureOptions,
   SwipeOptions,
+  TapGestureOptions,
   TransformGestureOptions,
   TypeTextOptions,
 } from '../client-gesture.ts';
 export type {
   CloudArtifactsOptions,
+  EndedLease,
   HumanControlHold,
   HumanControlHoldOptions,
   HumanControlHoldScope,
   Lease,
   LeaseAllocateOptions,
+  LeaseDevice,
+  LeaseDeviceSpec,
   LeaseOptions,
   LeaseScopedOptions,
 } from '../client-lease.ts';
@@ -90,11 +104,7 @@ export type {
   ReplayRunOptions,
   ReplayTestOptions,
 } from '../client-replay.ts';
-export type {
-  CommandExecutionOptions,
-  CommandRequestResult,
-  InternalRequestOptions,
-} from '../client-request.ts';
+export type { CommandRequestResult } from '../client-request.ts';
 export type {
   FindBaseOptions,
   FindOptions,
@@ -109,19 +119,29 @@ export type {
   SessionSaveScriptOptions,
   SessionSaveScriptResult,
 } from '../client-session.ts';
-export type { PermissionTarget, SettingsUpdateOptions } from '../client-settings.ts';
+export type {
+  ModeFreePermissionUpdateOptions,
+  PermissionTarget,
+  SettingsUpdateOptions,
+} from '../client-settings.ts';
 export type {
   AlertCommandOptions,
   AppStateCommandOptions,
+  ActionButtonCommandOptions,
   AppSwitcherCommandOptions,
   BackCommandOptions,
   ClipboardCommandOptions,
+  FoldCommandOptions,
   DoctorCommandOptions,
+  HardwareButtonCommandOptions,
+  LockScreenCommandOptions,
   HomeCommandOptions,
   KeyboardCommandOptions,
   OrientationCommandOptions,
   PrepareCommandOptions,
   ReactNativeCommandOptions,
+  ShakeCommandOptions,
+  TelephonyCommandOptions,
   TvRemoteCommandOptions,
   ViewportCommandOptions,
   WaitCommandOptions,
@@ -134,5 +154,4 @@ export type {
   RefTarget,
   SelectorTarget,
 } from '../client-target.ts';
-export { isRecord } from '../json.ts';
 export type { JsonObject, JsonPrimitive, JsonValue } from '../json.ts';

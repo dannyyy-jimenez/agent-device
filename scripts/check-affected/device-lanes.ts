@@ -8,13 +8,14 @@
 //
 // What enumerates the surface. The import graph cannot: the daemon value-imports every
 // platform module (`src/platform-runtime.ts` composes all six families; `src/core/interactors/*`
-// import each family's actions; `src/daemon/session-teardown.ts` calls Android cleanup on every
+// import each family's actions; `packages/daemon/src/sessions/session-teardown.ts` calls Android cleanup on every
 // session close), so reachability from `src/bin.ts` is the whole tree, and the layering graph
 // does not resolve relative imports inside `packages/`. The repo's *enforced* platform partition
 // can: `CANONICAL_PLATFORM_FAMILIES` names the families, layering R13 pins each family's runtime
 // to `packages/platform-<family>/`, and the remaining family-owned
-// trees are named by a family or Apple-leaf directory segment (`android/`, `linux/`,
-// `test/integration/replays/<leaf>/`, `packages/capture-kit/src/ios-snapshot-engine/`) or, under
+// trees are named by a family or Apple-leaf directory segment (`android/`, `apple/`,
+// `packages/platform-<family>/<asset>/`, `test/integration/replays/<leaf>/`,
+// `packages/capture-kit/src/ios-snapshot-engine/`) or, under
 // `test/integration/`, by the lane prefix of the smoke file. A path tagged with exactly one
 // family owns that family's lanes; a path tagged with none — or with two — is shared runtime
 // surface and owns every lane. Unit tests (`*.test.ts`, `__tests__/`) under `src/` and
@@ -35,8 +36,7 @@ export type PlatformFamily = (typeof CANONICAL_PLATFORM_FAMILIES)[number];
 export type Leaf = PlatformFamily | 'ios' | 'macos' | 'fixture-app';
 
 // The one place a family (or Apple leaf) is mapped to the lanes that exercise it. Families
-// with no CI lane (HarmonyOS and Vega; see the hardware policy in
-// docs/agents/testing.md) own nothing here and fall through to static gates only.
+// with no CI lane (HarmonyOS and Vega) own nothing here and fall through to static gates only.
 const LEAF_LANES: Readonly<Record<Leaf, readonly CheckId[]>> = {
   ios: ['replay-ios', 'replay-ios-device'],
   macos: ['replay-macos'],
@@ -51,15 +51,18 @@ const LEAF_LANES: Readonly<Record<Leaf, readonly CheckId[]>> = {
 };
 
 // Directory segments that tag a path with a family. Apple's leaves are separate tags so a
-// macOS-only tree does not own the iOS lane; a tree tagged `apple` (or `tvos`/`visionos`/
-// `xcuitest`, whose only lanes today are the Apple family's) owns every Apple lane.
+// macOS-only tree does not own the iOS lane; a tree tagged `apple` (or `tvos`/`visionos`/`watchos`/
+// `xcuitest`, whose only lanes today are the Apple family's, or `apple-runner`, the Apple-family
+// runner engine package) owns every Apple lane.
 const APPLE_LEAF_TAGS: Readonly<Record<string, 'ios' | 'macos' | 'apple'>> = {
   ios: 'ios',
   'ios-snapshot-engine': 'ios',
   macos: 'macos',
   apple: 'apple',
+  'apple-runner': 'apple',
   tvos: 'apple',
   visionos: 'apple',
+  watchos: 'apple',
   xcuitest: 'apple',
 };
 
@@ -77,7 +80,7 @@ function leafOfSegment(segment: string): Leaf | null {
 
 // Under test/integration/ the smoke files carry their lane in the leading tokens of the first
 // segment (`smoke-android-emulator.test.ts`, `ios-simulator-e2e/`, `android-emulator-e2e/`).
-// Elsewhere only directory segments tag: `src/daemon/android-system-dialog.ts` is a naming
+// Elsewhere only directory segments tag: `packages/daemon/src/execution/android-system-dialog.ts` is a naming
 // convention in a shared directory, not an enforced boundary, so it stays shared.
 function tagSegments(file: string): string[] {
   const segments = file.split('/');
@@ -134,7 +137,12 @@ const RUNTIME_SURFACE: ReadonlyArray<{ root: string; owns: (file: string) => boo
   // Native runner and helper sources — build inputs of the lanes that boot them.
   { root: 'apple/', owns: () => true },
   { root: 'android/', owns: () => true },
-  { root: 'linux/', owns: () => true },
+  // The Linux plugin's AT-SPI helper: a runtime asset the Linux lanes execute through the plugin.
+  { root: 'packages/platform-linux/linux/', owns: () => true },
+  // The macOS plugin's Swift helper: source the plugin builds on the host the macOS lane drives.
+  { root: 'packages/platform-macos/macos-helper/', owns: () => true },
+  // macOS host Swift helpers that recording post-processing compiles on the daemon host.
+  { root: 'packages/host-swift/swift/', owns: () => true },
   // TS/Swift golden tables (own:golden-table in model.ts): the parity XCTest runs on the lane.
   { root: 'contracts/fixtures/', owns: () => true },
 ];

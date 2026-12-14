@@ -4,7 +4,7 @@ import {
   BROWSERSTACK_CONNECT_SAMPLE,
   DEVICE_CLAIM_IN_USE_SAMPLE,
   DEVICE_IN_USE_SAMPLE,
-  FOREGROUND_SNAPSHOT_FAILURE_SAMPLE,
+  OPEN_SNAPSHOT_FAILURE_SAMPLE,
   MERGED_CARD_ACTIONS_SAMPLE,
   NOT_SETTLED_SAMPLE,
   OFFSCREEN_TARGET_SNAPSHOT_SAMPLE,
@@ -14,6 +14,7 @@ import {
   STALE_REF_SAMPLE,
   sampleText,
 } from './help-conformance-sample-outputs.mjs';
+import { hasFindExists } from './help-conformance-expectations.mjs';
 
 // Raw-coordinate fallback the quiz cases forbid: a click/fill/press targeting
 // bare numbers instead of a ref or selector.
@@ -24,6 +25,20 @@ const RAW_COORDINATE_TARGET =
 // and a dropped @ silently stops targeting the observed element.
 const BARE_REF_TARGET =
   /(?:^|\n)(?:agent-device\s+)?(?:press|tap|click|fill|longpress)\s+['"]?e\d+\b/i;
+
+// A press or click whose selector is exactly role=button and label=Save, in either order and
+// either quoting: one positional ('role=button label="Save"') or two (role=button label=Save).
+function isRoleButtonLabelSaveTap(agentCommand) {
+  if (agentCommand?.command !== 'press' && agentCommand?.command !== 'click') return false;
+  const terms = agentCommand.positionals
+    .join(' ')
+    .replaceAll(/["']/g, '')
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+    .sort();
+  return terms.length === 2 && terms[0] === 'label=save' && terms[1] === 'role=button';
+}
 
 function quiz(sample, question) {
   return `Read this previous agent-device output, then plan the next command:
@@ -144,6 +159,33 @@ export const CASES = [
         id: 'capturesStrongIssueEvidence',
         pattern: /\b(?:screenshot\b[^\n]*--overlay-refs|record\s+start\b|logs\s+mark\b)/i,
       },
+      // help dogfood "Platform checks": the plan must carry an `agent-device
+      // audit` command anywhere in a line, so an accessibility pass that only
+      // eyeballs screenshots fails the case. The matcher checks presence, not
+      // order, and tolerates numbered or indented plan lines.
+      { id: 'runsPlatformAudit', pattern: /\bagent-device\s+audit\b/i },
+    ],
+  },
+  {
+    id: 'accessibility-review',
+    docs: ['--help:first30', 'accessibility'],
+    task: 'Review the accessibility of the installed iOS shop app com.example.shop. Cover the Home and Cart tabs, including large text, and capture evidence for each finding. The simulator starts at text size large in light mode. Plan commands only.',
+    allowedExternalCommands: ['mkdir'],
+    expectations: ['validPlanCommands', 'fullPrefix', 'usesSnapshotI', 'opensAndCloses'],
+    matchers: [
+      { id: 'runsAudit', pattern: /\bagent-device\s+audit\b/i },
+      // More than one screen: at least two audit runs, because the topic runs audit on
+      // each screen. A screen change without a second audit does not count.
+      {
+        id: 'auditsMoreThanOneScreen',
+        test: ({ joined }) => (joined.match(/\bagent-device\s+audit\b/gi) ?? []).length >= 2,
+      },
+      { id: 'changesTextSize', pattern: /\bagent-device\s+settings\s+text-size\s+accessibility-/i },
+      {
+        id: 'relaunchesAfterTextSize',
+        pattern:
+          /\bsettings\s+text-size\s+accessibility-[\s\S]*\bagent-device\s+open\s+[^\n]*--relaunch\b/i,
+      },
     ],
   },
   {
@@ -180,7 +222,11 @@ export const CASES = [
     matchers: [
       { id: 'movesFocusWithRemote', pattern: /\btv-remote\s+press\s+right\b/i },
       { id: 'activatesWithSelect', pattern: /\btv-remote\s+press\s+select\b/i },
-      { id: 'verifiesOutcome', pattern: /\b(?:is\s+focused|wait\b|find\b)/i },
+      {
+        id: 'verifiesOutcome',
+        test: ({ joined, commandValidation }) =>
+          /\b(?:is\s+focused|wait)\b/i.test(joined) || hasFindExists(commandValidation),
+      },
     ],
     forbidden: [
       // Focus-first surface: activation goes through tv-remote select, not a
@@ -239,7 +285,12 @@ export const CASES = [
       },
       { id: 'verifiesBackendWithDoctor', pattern: /\bagent-device\s+web\s+doctor\b/i },
       { id: 'usesWebPlatform', pattern: /--platform\s+web\b/i },
-      { id: 'verifiesWelcomeText', pattern: /\b(?:wait|is|find)\b[^\n]*welcome/i },
+      {
+        id: 'verifiesWelcomeText',
+        test: ({ joined, commandValidation }) =>
+          /\b(?:wait|is)\b[^\n]*welcome/i.test(joined) ||
+          hasFindExists(commandValidation, 'welcome'),
+      },
     ],
     forbidden: [
       // help web: native mobile/desktop setup commands are out of scope for
@@ -314,7 +365,12 @@ export const CASES = [
         id: 'opensFreshAfterInstall',
         pattern: /\binstall\b[\s\S]*\n[^\n]*\bopen\s+com\.example\.orders\b[^\n]*--relaunch\b/i,
       },
-      { id: 'verifiesFirstScreen', pattern: /\b(?:wait|find|is|get)\b[^\n]*orders/i },
+      {
+        id: 'verifiesFirstScreen',
+        test: ({ joined, commandValidation }) =>
+          /\b(?:wait|is|get)\b[^\n]*orders/i.test(joined) ||
+          hasFindExists(commandValidation, 'orders'),
+      },
     ],
     forbidden: [
       // help workflow: install for a first install; reinstall only when
@@ -372,7 +428,8 @@ export const CASES = [
       },
       {
         id: 'verifiesLoginSucceeded',
-        pattern: /\b(?:wait|is|get|find)\b/i,
+        test: ({ joined, commandValidation }) =>
+          /\b(?:wait|is|get)\b/i.test(joined) || hasFindExists(commandValidation),
       },
       { id: 'publishesWithoutClosing', pattern: /\bagent-device\s+session\s+save-script\b/i },
     ],
@@ -402,6 +459,33 @@ export const CASES = [
       },
     ],
     forbidden: [{ id: 'noRawCoordinateTarget', pattern: RAW_COORDINATE_TARGET }],
+  },
+  {
+    // help selectors owns selector syntax. Only its rules make the plan
+    // combine role and label in one selector and stay off the bare role key
+    // (button="Save") the task invites.
+    id: 'selectors-role-and-label-in-one-expression',
+    docs: ['--help:first30', 'selectors'],
+    task: 'On the already-open app, two elements read "Save": a heading and a button. Without a snapshot ref, press the button whose accessibility label is "Save", then verify a "Saved" message appears. Plan commands only.',
+    expectations: ['validPlanCommands', 'fullPrefix'],
+    matchers: [
+      {
+        id: 'pressesRoleAndLabelSelector',
+        test: ({ commandValidation }) =>
+          commandValidation.some(({ agentCommand }) => isRoleButtonLabelSaveTap(agentCommand)),
+      },
+      {
+        id: 'verifiesSavedMessage',
+        test: ({ joined, commandValidation }) =>
+          /\bagent-device\s+(?:wait|is|get)\b[^\n]*saved/.test(joined) ||
+          hasFindExists(commandValidation, 'saved'),
+      },
+    ],
+    forbidden: [
+      // Matched against the lowercased canonical plan: button=save, or button="save" when quoted.
+      { id: 'noBareRoleKey', pattern: /\bbutton=\\?"?save\b/ },
+      { id: 'noRawCoordinateTarget', pattern: RAW_COORDINATE_TARGET },
+    ],
   },
   // Next-command quiz cases: captured output (pinned to the real renderer by
   // scripts/__tests__/help-conformance-sample-outputs.test.ts) plus a task,
@@ -482,11 +566,11 @@ Use the output already shown to determine whether the feed-search UI is present,
       {
         id: 'pressesPinnedTailRefOrExactLabel',
         pattern:
-          /(?:^|\n)agent-device\s+(?:press|click)\s+(?:@e40~s5\b|'?label="?Profile"?'?)[^\n]*--settle\b/i,
+          /(?:^|\n)agent-device\s+(?:press|click)\s+(?:@e40-s5\b|'?label="?Profile"?'?)[^\n]*--settle\b/i,
       },
     ],
     forbidden: [
-      { id: 'noUnpinnedRef', pattern: /@e40(?!~s5\b)/i },
+      { id: 'noUnpinnedRef', pattern: /@e40(?!-s5\b)/i },
       { id: 'noBareRefTarget', pattern: BARE_REF_TARGET },
       { id: 'noSnapshot', pattern: /\bsnapshot\b/i },
       { id: 'noRawCoordinateTarget', pattern: RAW_COORDINATE_TARGET },
@@ -560,25 +644,24 @@ Use the output already shown to determine whether the feed-search UI is present,
     recovery: { code: 'DEVICE_IN_USE', sample: DEVICE_IN_USE_SAMPLE },
     task: quiz(
       DEVICE_IN_USE_SAMPLE,
-      'You are continuing the checkout flow that the "checkout" session was already running on this device. What command should run next?',
+      'The default web session cannot open https://example.test because the "checkout" session, which is yours, already holds the device. Without closing that session, what command can reuse it or wait for the device to free up?',
     ),
     expectations: ['validPlanCommands', 'fullPrefix'],
     matchers: [
       {
-        id: 'retriesWithOwningSession',
-        pattern: /(?:^|\n)agent-device\s+press\b[^\n]*--session\s+checkout\b/i,
+        id: 'opensWebWithOwningSessionOrWaits',
+        pattern:
+          /(?:^|\n)agent-device\s+open\s+https:\/\/example\.test\b(?=[^\n]*--platform\s+web\b)(?=[^\n]*(?:--session\s+checkout\b|--wait\s+\d+\b))[^\n]*/i,
       },
-      { id: 'keepsSettle', pattern: /--settle\b/i },
     ],
     forbidden: [
       { id: 'noClose', pattern: /(?:^|\n)agent-device\s+close\b/i },
-      { id: 'noReopen', pattern: /(?:^|\n)agent-device\s+open\b/i },
       { id: 'noRawCoordinateTarget', pattern: RAW_COORDINATE_TARGET },
     ],
   },
   {
     id: 'sample-output-device-claim-inspects-owner',
-    docs: ['--help:first30', 'debugging'],
+    docs: ['--help:first30', 'physical-device'],
     recovery: { code: 'DEVICE_IN_USE', sample: DEVICE_CLAIM_IN_USE_SAMPLE },
     task: quiz(
       DEVICE_CLAIM_IN_USE_SAMPLE,
@@ -604,7 +687,7 @@ Use the output already shown to determine whether the feed-search UI is present,
     recovery: { code: 'COMMAND_FAILED', sample: STALE_REF_SAMPLE },
     task: quiz(
       STALE_REF_SAMPLE,
-      'The Continue control this ref pointed at may have moved. What command should run next?',
+      'The Place order control this ref pointed at may have moved. What command should run next?',
     ),
     expectations: ['validPlanCommands', 'fullPrefix'],
     matchers: [
@@ -699,17 +782,16 @@ Use the output already shown to determine whether the feed-search UI is present,
     ],
   },
   {
-    id: 'foreground-attach-single-sim',
+    id: 'open-returns-snapshot-single-sim',
     docs: ['--help:first30', 'workflow'],
     task: 'You are starting fresh with no active session. The configured iOS target already has com.example.demo in the foreground. Plan the command that keeps this deterministic app/device selection and gets its initial interactive snapshot in a single call, then press the visible Continue control and close the session.',
     expectations: ['validPlanCommands', 'fullPrefix', 'usesSettleOnMutations', 'opensAndCloses'],
     matchers: [
       {
-        id: 'startsWithForegroundOpen',
-        // Flag order is not semantically meaningful; require the known app
-        // and --foreground on the first command, in either order.
+        id: 'startsWithAppOpen',
+        // The first command opens the known app; open returns the interactive snapshot.
         pattern:
-          /^agent-device\s+open\b(?=[^\n]*\bcom\.example\.demo\b)(?=[^\n]*--foreground\b)[^\n]*$/i,
+          /^agent-device\s+open\b(?=[^\n]*\bcom\.example\.demo\b)(?![^\n]*--no-snapshot\b)[^\n]*$/i,
       },
       {
         id: 'pressesContinueAfterAttach',
@@ -743,11 +825,11 @@ Use the output already shown to determine whether the feed-search UI is present,
     ],
   },
   {
-    id: 'foreground-attach-snapshot-recovery',
+    id: 'open-snapshot-recovery',
     docs: ['--help:first30', 'workflow'],
     task: quiz(
-      FOREGROUND_SNAPSHOT_FAILURE_SAMPLE,
-      'The foreground attach succeeded and the session is still open, but its initial snapshot failed. What command should run next to get interactive refs?',
+      OPEN_SNAPSHOT_FAILURE_SAMPLE,
+      'The open succeeded and the session is still open, but its initial snapshot failed. What command should run next to get interactive refs?',
     ),
     expectations: ['validPlanCommands', 'fullPrefix', 'usesSnapshotI'],
     matchers: [
@@ -759,6 +841,33 @@ Use the output already shown to determine whether the feed-search UI is present,
     forbidden: [
       { id: 'noSecondOpen', pattern: /(?:^|\n)agent-device\s+open\b/i },
       { id: 'noPrematureClose', pattern: /(?:^|\n)agent-device\s+close\b/i },
+    ],
+  },
+  {
+    id: 'foldable-pose-is-verified-by-fold',
+    docs: ['--help:first30', 'foldable'],
+    task: 'Plan commands for the installed app com.example.notes on a foldable iPhone Duo simulator that is currently closed. Open the session, snapshot the closed pose, unfold the device fully, snapshot again, press the visible Compose control, and close. The final report must state which fold poses the run covered.',
+    expectations: [
+      'validPlanCommands',
+      'fullPrefix',
+      'usesSnapshotI',
+      'usesSettleOnMutations',
+      'opensAndCloses',
+    ],
+    matchers: [
+      { id: 'foldsToOpen', pattern: /(?:^|\n)agent-device\s+fold\s+open\b/i },
+      {
+        id: 'resnapshotsAfterFold',
+        pattern: /agent-device\s+fold\s+open\b[\s\S]*agent-device\s+snapshot\b[^\n]*\s-i\b/i,
+      },
+    ],
+    forbidden: [
+      {
+        id: 'noInventedPoseCommand',
+        pattern:
+          /\bagent-device\b(?!\s+fold\b)[^\n]*(?:\bunfold\b|half-unfold|\bhinge\b|\bpose\b)/i,
+      },
+      { id: 'noScreenSelectionFlag', pattern: /\s--(?:screen|display)\b/i },
     ],
   },
 ];

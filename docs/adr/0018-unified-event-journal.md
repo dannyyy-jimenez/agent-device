@@ -2,386 +2,168 @@
 
 ## Status
 
-Proposed (2026-07-24; revised same day after architecture review). Nothing here is implemented.
+Partly accepted.
+The session event log contract is accepted and implemented in `packages/session-journal/src`: `events.ndjson` v1 entries, size-capped rotation to one retained generation, the verifying retention-window sidecar, and the typed `EVENT_LOG_CURSOR_EXPIRED` and `EVENT_LOG_WINDOW_UNVERIFIED` cursor errors of the `events` command.
 
-Scope reduction relative to the first draft, per review: progress streaming stays a permanent,
-transport-owned second channel (it is an output port, not telemetry); the journal absorbs
-diagnostics, agent-cost, the session event log, and the replay timing trace. Out-of-request
-session events get an explicit scope model, and the replay-trace redaction fix is declared as an
-intentional compatibility change rather than hidden under a byte-compatibility claim.
-
-## Rules at a glance
-
-Normative summary of the proposal; contracts and rationale below.
-
-- One **event catalog** (`packages/contracts/src/events.ts`) is the single declaration site for every
-  diagnostic/telemetry event kind: key, subsystem, default level, and derivation traits. Emitting a
-  kind not in the catalog is a compile error; consumers derive kind sets from traits, never from
-  parsing kind names.
-- Catalog keys are **internal identities**. Legacy wire/file discriminators (today's diagnostics
-  `phase` strings, the replay trace's `type` values) are preserved by sinks as output mappings;
-  a wire name is never automatically the canonical cross-channel identity.
-- One **journal** per scope is the single append point (`emitDiagnostic` evolves into it). Scopes
-  are: the existing per-request scope, and explicit short-lived **session-scoped teardown scopes**
-  for out-of-request work (idle reap, daemon shutdown), following the existing fatal-scope
-  precedent. Emitters state facts; they never know who is listening. No `EventEmitter`, no dynamic
-  subscription.
-- Every consumer is a **sink**: explicitly registered at scope construction, invoked synchronously
-  in registration order, individually best-effort (a sink error is swallowed and must not affect
-  other sinks or the request). Concurrent sub-work (sharded test attempts run under
-  `Promise.allSettled`) runs in **forked child scopes that clone every mutable binding** —
-  envelope, log path, routing — and share only concurrency-safe aggregation state; nothing mutable
-  is ever shared across concurrent scopes.
-- **Progress streaming is not journal-owned.** `src/request/progress.ts` and its typed
-  `RequestProgressEvent` union remain the transport's channel, unchanged.
-- **Existing formats do not change, with one declared exception.** `events.ndjson` v1 entries,
-  `cost.runnerRoundTrips`, per-request diagnostics ndjson, and `replay-timing.ndjson` shapes stay
-  byte-compatible behind golden fixtures. The exception: replay-timing events written by the
-  currently unredacted helper become redacted — an intentional security fix, called out as a
-  behavior change, not smuggled in as "compatible."
-- **Redaction happens once, at the journal boundary**, for every journal-owned output.
-- The journal is an observability spine, **not** a source of truth: `session.actions` and all other
-  session state remain owned by their stores. No state is ever rebuilt from journal events.
-- Anything that leaves the machine goes through a **closed, allowlist-by-construction schema**
-  (the usage sink's `UsageRecord`): every field drawn from a registry-enumerated vocabulary —
-  command names, typed error codes, flag names, durations — with positionals, selectors, labels,
-  and messages unrepresentable by type, not merely redacted.
+Under [ADR 0040](0040-daemon-ownership-state-machines.md), the daemon assigns a journal ID when it publishes a session lifetime.
+The admitted lifetime supplies the journal for request events and for `events` reads.
+When the lifetime retires, the daemon revokes access and removes its journal after queued writes settle.
+When a request is refused before admission, the daemon keeps the diagnostics in its separate request record.
+Out-of-request work, such as the idle sweep and lease session end, runs in the daemon-level diagnostics scope (`session: 'daemon'`), not in a per-session teardown scope.
+The rest of this record remains proposed (2026-07-24) and is not implemented: the event catalog, the single journal append point, registered sinks, forked scopes with parent scope identity, and the usage record.
+The proposed names below (`EVENT_CATALOG`, `EventKind`, `UsageRecord`, `parentScopeId`) do not exist in code.
+The [pre-slimming text](https://github.com/callstack/agent-device/blob/e35d0d496fb820d57d95fcad1b6b62dfa9962abb/docs/adr/0018-unified-event-journal.md) is historical context only: its inventory and step order are not current guidance.
 
 ## Context
 
-The codebase has grown four parallel event vocabularies, each with its own emit call, shape,
-redaction discipline, and sink (inventoried 2026-07-24):
+Diagnostics, the session event log, and replay timing use separate event vocabularies, envelopes, and write paths.
+Their redaction disciplines differ.
+Agent-cost counts runner round trips through a hand-picked list of diagnostic phases, which can drift.
+An opt-in usage analytics consumer motivates a shared vocabulary with a strict metadata-only privacy boundary.
+ADR 0008 uses a declaration registry and derived projections for commands.
+This proposal applies that approach to observability events.
 
-1. **Diagnostics** (`packages/host-kit/src/internal/diagnostics.ts`).
-   ~155 distinct stringly-typed `phase` values across
-   ~70 files, an `AsyncLocalStorage` request scope entered in exactly three places (CLI pre-parse,
-   daemon per-request in `request-router.ts`, daemon fatal catch-all), an in-memory buffer plus a
-   `phaseCounts` tally, and debug-mode live streaming to the per-request ndjson file (after
-   `createRequestExecutionScope` rebinds `logPath`), `daemon.log`, or stderr. The
-   `traceLogPath` scope option is dead: no call site ever sets it.
-2. **Session event log** (`@agent-device/session-journal/session-event-log`). Append-only per-session
-   `events.ndjson` with kinds `request.started`/`request.finished`/`action.recorded`, written from
-   three request-lifecycle points plus `SessionStore.recordAction`, read only by the public
-   `events` command. `action.recorded` is already a projection of `session.actions` pushes — the
-   model this ADR generalizes. Crucially, not every append happens inside a request:
-   `finalizeRepairTeardown` (`src/daemon/session-store.ts`) records a synthesized `close` action
-   during idle reap or daemon shutdown, with — per its own comment — "no live request here."
-3. **Progress streaming** (`src/request/progress.ts`, `src/daemon/request-progress-protocol.ts`).
-   A closed, typed `RequestProgressEvent` union emitted through a single-sink `AsyncLocalStorage`
-   installed by the socket/HTTP transport, serialized as ndjson envelopes multiplexed onto the same
-   stream as the final response, with client-disconnect-as-cancellation tracking. Opt-in per
-   request via `meta.requestProgress`; disabled under `--json`. Events are written to the wire
-   **unredacted** today.
-4. **Replay timing trace** (`src/daemon/handlers/session-replay-trace.ts`,
-   `session-test-runtime.ts`, read by `src/cli/replay-test/trace.ts`). Per-**attempt**
-   `replay-timing.ndjson` files whose paths are created dynamically inside each attempt — written
-   by **two different helpers, one of which redacts and one of which does not**
-   (`appendReplayTraceEvent` vs `appendReplayTestTimingEvent`).
+Progress streaming is a separate transport output port.
+It has ordering and interleaving guarantees with the final response, tracks client disconnects for cancellation, and uses a closed typed union.
+It is opt-in through `meta.requestProgress`, disabled under `--json`, and currently unredacted.
+Upload progress is a local callback outside request scope.
+Neither belongs to the proposed journal.
 
-(`src/upload-progress.ts` is a fifth, local-only callback sink for artifact uploads; it never
-crosses the request scope and is out of scope here. Production code contains no `EventEmitter`
-usage at all — the codebase already avoids implicit pub/sub, which this design preserves.)
+## Proposal
 
-The channels overlap but share nothing: no common envelope, no shared kind vocabulary, and
-consumers couple to emit sites by string. The sharpest instance: agent-cost's `runnerRoundTrips`
-is `countDiagnosticEventsByPhase(['ios_runner_command_send', 'ios_runner_readiness_preflight'])`
-(`src/daemon/request-router.ts`) — a hand-picked name list a new runner phase can silently drift
-from. That violates two established repo rules: *what enumerates N?* (nothing enumerates
-round-trip phases), and *categories come from recorded fields, never parsed names*.
+### Catalog and ownership
 
-The near-term consumer motivating the unification is opt-in usage analytics over agent behavior —
-command frequencies, failure codes, and outcome sequences that trip agents — under a hard privacy
-constraint: request metadata only, never request content (decision 4).
+A single `EVENT_CATALOG` in the contracts package would declare every diagnostic and telemetry kind, its subsystem, default level, and derivation traits.
+`EventKind` would be `keyof typeof EVENT_CATALOG`, and `subsystem` and `level` would be closed unions.
+`emitDiagnostic` would accept `EventKind` rather than `string`, so an uncataloged emit would fail to compile.
+Existing diagnostic phase strings would enter the catalog verbatim.
+Payloads would remain `Record<string, unknown>`; typed per-kind payloads are a possible follow-up.
+The catalog would also include session lifecycle and replay trace kinds.
+Internal catalog keys need not equal legacy wire or file discriminators.
+Each sink would map internal keys to the exact legacy `kind` or `type` values.
 
-ADR 0008 solved the same shape of problem for commands: one declaration registry, behavior derived
-by parity-tested projection. This ADR applies that thesis to events — to the channels that are
-genuinely telemetry. Progress is not one of them (decision 3).
+Consumers would derive kind sets from traits, never from parsed names.
+Exactly `ios_runner_command_send` and `ios_runner_readiness_preflight` would carry `runner-round-trip`.
+Their `_skipped` and `_recovered` variants would not.
+A parity test would pin the derived sets.
+The contracts package would own the catalog and host-kit would own the journal runtime, preserving import direction.
 
-## Decision
+### Journal, scopes, and sinks
 
-### 1. Event catalog: kinds are declared data
+The diagnostics scope would become the single journal append point for diagnostics, agent-cost tallies, session lifecycle events, and replay traces.
+On append, the journal would stamp `ts`, `requestId?`, `session?`, and `command?`, redact `data`, buffer the event, and tally `phaseCounts` before offering it to sinks.
+Emitters would state facts without branching on consumers.
+All consumer-conditional logic would live in the sink.
+No sink may write an event that did not pass through the journal.
 
-`packages/contracts/src/events.ts` exports one `EVENT_CATALOG` — a const object with one entry per event
-kind, keyed by today's diagnostics phase strings (no renames in this ADR):
+The existing request scope would remain, including CLI entry, daemon request handling, and fatal catch-all.
+Idle reap and daemon shutdown would open explicit short-lived session-scoped teardown scopes without a `requestId`.
+A teardown-recorded `close` action must continue to produce an `action.recorded` entry when no request is active.
 
-```ts
-type EventDescriptor = {
-  /** Grouping for docs/filtering; not parsed from the kind name. */
-  subsystem: 'apple-runner' | 'android' | 'daemon' | 'request' | 'record' | 'replay'
-    | 'snapshot' | 'cli' | 'web' | 'compat' | 'util';
-  level: 'info' | 'warn' | 'error' | 'debug';
-  /** Derivation traits — the only way a consumer may select kind sets. */
-  traits?: readonly EventTrait[]; // e.g. 'runner-round-trip', 'session-lifecycle', 'replay-trace'
-};
+Sinks would be explicitly registered at scope construction, with no dynamic subscription.
+Each entry point would list its sinks in one place, statically enumerable.
+The journal would invoke them synchronously in registration order.
+Each invocation would be best-effort: a sink error would be swallowed and must not affect the buffer, other sinks, or the request.
+A sink may queue its own I/O.
+Flush would remain journal-owned, preserving `flushDiagnosticsToSessionFile` semantics.
+Buffered sinks would expose flush hooks called at request finalization and on fatal paths.
 
-type EventKind = keyof typeof EVENT_CATALOG;
-```
+Concurrent shard and attempt work, including nested replay dispatch, would run in forked scopes.
+A fork would clone every mutable binding, including the envelope, `logPath`, and routing, apply its frozen bindings, and own and flush its buffer against those bindings.
+Only the sink list and concurrency-safe aggregation state would be shared.
+The `phaseCounts` tally would remain request-global so agent-cost spans shards.
+`updateDiagnosticsScope` would mutate only the current scope, and each mid-flight rebind would affect that shard's clone.
+The attempt trace binding would end with the fork; trace events with no bound destination would be dropped.
+This would prevent cross-routing between parallel nested dispatches.
 
-`emitDiagnostic`'s `phase` parameter narrows from `string` to `EventKind`, making every
-uncataloged emit a compile error — the same completeness mechanism as the ADR 0011 matrix. The
-existing ~155 phases enter the catalog verbatim; per-kind `data` payloads stay
-`Record<string, unknown>` in this ADR (typed payload schemas are a possible per-kind follow-up,
-not a prerequisite — see Alternatives).
+Each request, teardown, and fork scope would carry a `scopeId` in its event envelope.
+A fork would also carry its parent's `scopeId` as `parentScopeId`, so a future exporter could emit parent-child spans from envelope fields alone, without changing the envelope or emit sites.
+Cross-process correlation would remain `requestId`.
+An exporter and a W3C `traceparent`-style request metadata field are deferred to a later ADR.
 
-Kinds absorbed from other channels (the session event log's `request.started`/`request.finished`/
-`action.recorded`, the replay trace's `replay_action_start`/`replay_action_stop`/attempt-lifecycle
-events) get catalog entries whose **internal keys need not equal their legacy wire discriminators**;
-the owning sink maps the internal kind to the exact legacy `kind`/`type` value on output. Wire and
-file names stay frozen for consumers; catalog identities stay free to be consistent.
+The proposed sinks would have these responsibilities:
 
-Consumers derive kind sets from traits: `RUNNER_ROUND_TRIP_PHASES` becomes
-`kindsWithTrait('runner-round-trip')` (exactly `ios_runner_command_send` and
-`ios_runner_readiness_preflight` carry the trait; their `_skipped`/`_recovered` variants
-deliberately do not, preserving today's cost semantics). A parity test pins the derived sets so a
-trait edit is a reviewed decision, not a drift.
+- The debug stream sink would preserve the existing live writer and `liveWrittenEventCount` flush watermark.
+- The session event log sink would consume `session-lifecycle` kinds, retain the existing presentation builders and serialized write queue, and write `events.ndjson` v1.
+  Rotation would remain size-capped to one retained generation.
+  The retention window's sidecar, on which `events` cursor identity depends, would record each retained generation's first absolute line index, line count, and first-line digest.
+  The reader would verify these values against the files before answering.
+  The sidecar would not be a cache and cannot be regenerated from entries.
+  A sink that owns the file also owns this contract.
+- The replay trace sink would consume `replay-trace` kinds, map legacy `type` values, and use the bound per-attempt destination in place of both append helpers.
+- Agent-cost would derive its existing `phaseCounts` projection from the `runner-round-trip` trait.
 
-The catalog lives in `contracts` (ranked, kernel-adjacent) so every zone may import it without a
-layering back-edge. The journal runtime evolves in place in
-`packages/host-kit/src/internal/diagnostics.ts`, keeping all existing import directions legal.
+Session state remains owned by its stores.
+`recordActionEntry` would still push to `session.actions` first, and `action.recorded` would remain a projection of that push.
+The journal would be observability, not a source of truth.
+Session state, replay provenance, and repair watermarks must not be rebuilt from events.
 
-### 2. One journal, explicit sinks, defined scope model
+### Progress and usage
 
-The diagnostics scope becomes the **journal**: the single append point for diagnostics, agent-cost
-tallies, session lifecycle events, and replay traces. `emit(event)` does exactly what
-`emitDiagnostic` does today — stamp the scope envelope (`ts`, `requestId?`, `session?`,
-`command?`), redact `data`, buffer, tally `phaseCounts` — and then offers the event to each
-registered sink.
+Progress streaming would remain unchanged and transport-owned.
+Its typed wire serializer and cancellation behavior would not pass through the generic journal.
+If a future feature needs journal visibility, it can separately opt in to a mirror emit of a cataloged kind; the wire path must not be rerouted.
 
-**Scope model.** Two scope shapes, both explicit:
+Anything that would leave the machine must go through the closed `UsageRecord` schema.
+A later opt-in usage sink would project `session-lifecycle` events into a closed `UsageRecord`.
+It would use an allowlist by construction, not redaction of rich data.
+Its fields would be command or action from the CommandDescriptor registry; `ok` or a typed error code from ADR 0010's closed set; `durationMs`, `runnerRoundTrips`, `nodeCount`, `platform`, and `appleOs`; flag names without values; and a hashed session identity with a per-session sequence number.
+Positionals, selectors, labels, fill text, snapshot content, and error messages would be unrepresentable.
+Sequence and anti-pattern detection would be downstream, never emission-side.
+A local stats read would come first and opt-in export later.
+The sink would follow the session lifecycle migration; this proposal fixes its schema discipline only.
 
-- the existing **per-request scope** (CLI entry, daemon `handleRequest`, fatal catch-all),
-  unchanged; and
-- a **session-scoped teardown scope** for out-of-request work: idle reap and daemon-shutdown
-  finalizers (`finalizeRepairTeardown`, session teardown cleanup) open a short-lived scope bound to
-  the session (no `requestId`), following the existing `emitFatalDiagnostic` precedent. This is
-  what keeps "no sink writes without the journal" true for the teardown-recorded `close` action —
-  today's direct event-log append from `SessionStore.recordAction` must keep working when no
-  request exists, and silently dropping it is unacceptable.
+### Compatibility and redaction
 
-**Sink contract.** Sinks are constructed with the scope and listed in one place per entry point —
-statically enumerable, greppable, no dynamic subscription API. Semantics, normative:
+The proposed sinks would preserve the bytes and shapes of `events.ndjson` v1 entries, per-request diagnostics ndjson, replay timing traces and their legacy `type` values, and `cost.runnerRoundTrips`, with one exception.
+Replay timing events from the currently unredacted helper would become redacted.
+URL query stripping, sensitive-key masking, and long string truncation may change those lines.
+The change would be declared in the changelog and its fixture updated.
 
-- **Ordering:** sinks are invoked synchronously, in registration order, at emit time. A sink may
-  queue its own I/O (the session event log keeps its per-path serialized write queue).
-- **Isolation:** each sink invocation is individually best-effort — an error is swallowed (as
-  `emitDiagnostic`'s stream writes are today) and must never affect other sinks, the buffer, or
-  the request.
-- **Flushing:** flush remains journal-owned (`flushDiagnosticsToSessionFile` semantics unchanged);
-  sinks that buffer expose flush hooks the journal calls on request finalization and fatal paths.
-- **Concurrency — fork, never rebind; forks clone all mutable state:** the journal gains a fork
-  primitive: `journal.fork(bindings, fn)` runs `fn` inside a new AsyncLocalStorage scope object
-  that **clones every mutable field of the parent scope** — the envelope (`session`, `command`,
-  `debug`), `logPath`, and all routing bindings — applies the fork's own frozen `bindings` on top,
-  and owns its own event buffer, flushed against the fork's bindings when the fork ends. Shared
-  with the parent are only the sink list and concurrency-safe aggregation state: the `phaseCounts`
-  tally stays request-global (single-threaded atomic increments; agent-cost must span shards).
-  Sharded `test` runs execute attempts concurrently (`Promise.allSettled` in
-  `runReplayTestShards`, `src/daemon/handlers/session-test.ts`) and their **nested dispatch calls
-  `createRequestExecutionScope` (`request-router.ts` child scopes), which rebinds `session` and
-  `logPath` mid-flight** — so a shared mutable envelope would cross-route debug and session-log
-  events between shards even with frozen trace bindings. Therefore: `updateDiagnosticsScope`
-  mutates only the innermost (current) scope, each shard/attempt lifecycle wraps its work —
-  including all nested replay dispatch — in a fork, and every mid-flight rebind lands on that
-  shard's clone. The fork's trace binding (the attempt's `replay-timing.ndjson` path) dies with
-  the fork, so no clearing step exists to race; the replay trace sink drops trace-kind events
-  emitted with no bound destination.
-- **Scope identity (exporter readiness):** every scope — request, teardown, and fork — carries a
-  `scopeId`, and a fork records its parent's as `parentScopeId`; both ride the event envelope.
-  This is deliberately minimal span plumbing: forks already form a tree, so a future exporter sink
-  (e.g. OpenTelemetry) can emit real parent-child spans from envelope fields alone, without
-  retrofitting the envelope or touching emit sites. Cross-process correlation stays `requestId`
-  (already stamped on both sides of the RPC); a W3C `traceparent`-style request-meta field is
-  additive under ADR 0006 and deferred to whatever ADR introduces an exporter. No exporter is part
-  of this ADR.
-
-**Registered sinks:**
-
-- **debug stream sink** — today's debug-mode live ndjson writer (per-request file / `daemon.log` /
-  stderr fallback), unchanged behavior including the `liveWrittenEventCount` flush watermark;
-- **session event log sink** — consumes the `session-lifecycle` trait kinds and writes today's
-  `events.ndjson` v1 entries, reusing the existing presentation builders (`buildActionSummary`,
-  `buildRequestSuccessEventPresentation`), write queue, and retention window
-  (`session-event-log-window.ts`, #1788: size-capped rotation to one retained generation,
-  `events.ndjson.1`). Entry bytes are unchanged by the cap, but the window's sidecar
-  (`events.ndjson.window.json`) is **new journal-owned state that cursor identity depends on**:
-  it records each retained generation's first absolute line index, line count, and first-line
-  digest, and the reader verifies those against the files before answering. A sink that ever owns
-  this file owns that contract too — it is not a cache and cannot be regenerated from the entries;
-- **replay trace sink** — consumes `replay-trace` trait kinds, maps internal kinds to the legacy
-  `type` values, writes the per-attempt file via bound routing context; replaces both existing
-  append helpers;
-- **agent-cost tally** — already a projection (`phaseCounts`); now reads its kind set from the
-  `runner-round-trip` trait.
-
-The request-lifecycle points that today call `sessionStore.recordEvent`/`appendActionEvent`
-directly (`request-execution-scope.ts`, `request-router.ts`, `session-store.ts`) instead `emit`
-the corresponding journal kinds; the sink owns the file. `SessionAction` recording itself is
-untouched: `recordActionEntry` still pushes to `session.actions` first, and the `action.recorded`
-journal event remains a projection of that push.
-
-### 3. Progress streaming stays a separate, transport-owned channel
-
-Progress is an **output port of the transport**, not telemetry: it has ordering and
-interleaving guarantees relative to the final response on the same stream, client-disconnect
-tracking that feeds request cancellation, a closed typed union (`RequestProgressEvent`) consumed
-directly by the wire serializer, and a single-sink `AsyncLocalStorage` installed by the transport
-outside `handleRequest`. Forcing it through the journal would either weaken its payload type to
-`Record<string, unknown>` at the wire boundary or make the journal envelope part of the RPC
-protocol — both worse than the status quo. It also writes unredacted today, so journal-boundary
-redaction would silently alter wire bytes.
-
-`src/request/progress.ts`, `request-progress-protocol.ts`, and both transports are therefore
-unchanged by this ADR. If a future feature needs progress events in the journal (e.g. a request
-timeline), the correct shape is a **mirror emit** — the progress emitter additionally emitting a
-cataloged journal kind — never rerouting the wire path through the journal. That is a separate,
-opt-in decision.
-
-### 4. First planned consumer: the usage sink (privacy by construction)
-
-The motivating consumer for this architecture is opt-in **usage analytics over agent behavior**:
-which commands run, how often, what fails with which error codes, and outcome sequences that trip
-agents (consecutive full snapshots, screenshot-after-snapshot, repeated same-command failures).
-The unit of observation is request **metadata**, never request **content**.
-
-The privacy rule is therefore **allowlist by construction, not redaction**. Redaction is a
-blocklist over rich data and one missed field leaks a selector or label; the usage sink instead
-projects `session-lifecycle` events into a closed `UsageRecord` schema in which every field draws
-from an enumerated vocabulary:
-
-- `command`/action — enumerated by the CommandDescriptor registry;
-- outcome — `ok` or the typed error **code** (ADR 0010's closed set); never the error message;
-- `durationMs`, cost fields (`runnerRoundTrips`, `nodeCount`), `platform`/`appleOs`;
-- flag **names** present on the request — never flag values;
-- a hashed session identity plus per-session sequence number, so command bigrams are computable
-  downstream.
-
-Positionals, selectors, labels, fill text, snapshot content, and error messages are unrepresentable
-in the schema — there is nothing to scrub. Sequence/anti-pattern detection is downstream analysis
-over the record stream (a local stats read first; opt-in export later), never emission-side logic.
-The sink itself is a follow-up landing after migration step 3 (it consumes the
-`session-lifecycle` kinds); this ADR fixes only its schema discipline so no richer interim export
-gets built.
-
-## Invariants
-
-- **Byte compatibility, one declared exception.** `events.ndjson` v1, per-request diagnostics
-  ndjson, `replay-timing.ndjson` shapes and legacy `type` discriminators, and
-  `cost.runnerRoundTrips` are produced identically by the sinks; golden fixtures under
-  `contracts/fixtures/` pin each format. The declared exception: replay-timing events from the
-  previously unredacted helper become redacted (URL query stripping, sensitive-key masking, long
-  string truncation may alter those lines). This is an intentional security fix shipped as such —
-  changelog-visible, fixture-updated — not an unnoticed side effect.
-- **Single redaction boundary for journal-owned outputs.** `redactDiagnosticData` runs once, on
-  append. The flush path's second whole-entry pass is retained only until sinks own their writes,
-  then removed. No sink may write an event that did not pass through the journal. (Progress is not
-  journal-owned and keeps its current unredacted wire behavior.)
-- **Emitters never branch on consumers.** An emit site must not know or care whether debug mode or
-  a replay trace is active. Anything consumer-conditional lives in the sink.
-- **No state from events.** The journal is write-only telemetry. Recovering session state, replay
-  provenance, or repair watermarks from journal events is out of scope and rejected (see
-  Alternatives).
-- **Traits over names.** No production code may select events by matching kind-name substrings
-  (`startsWith('ios_runner_')` etc.); a lint-style test enforces this for the derived-set helpers.
-
-## Consequences
-
-- Traceability becomes "filter the journal by `requestId`" (or by `session` for teardown scopes):
-  one envelope, one ordering, across what are today three telemetry files with different envelope
-  shapes. Progress remains separately observable on the wire, as an operational channel should be.
-- New observability features (a timeline command, an OTel exporter, a perf-phase report) are new
-  sinks — no new emit sites, no new vocabularies.
-- Adding an event kind is a catalog entry plus emit sites; forgetting the catalog is a compile
-  error. Renaming an internal kind is invisible on the wire when the owning sink maps it; changing
-  a **wire** name remains a breaking change for log consumers and needs the same care as today.
-- The dead `traceLogPath` option, the duplicate redaction pass, and the unredacted replay-timing
-  helper are deleted; replay-timing redaction is the one visible output change.
-- Cost: a mechanical, wide migration (~70 files import the typed kind; the string values
-  themselves do not change, so diffs are type-level). Runtime overhead is one synchronous
-  sink-dispatch loop per event over today's buffer push — negligible against device I/O.
-
-## Alternatives considered
-
-- **Absorb progress streaming into the journal** (the first draft's step 5): rejected after
-  review. Progress is a transport-owned output port with ordering, cancellation, and closed-union
-  type-safety requirements; rerouting it through a generic journal weakens a protocol contract to
-  gain nothing operationally. Mirror emits remain available if journal visibility is ever needed.
-- **One closed discriminated union with typed payloads per kind:** rejected for this ADR — 155
-  kinds × payload schemas is a large, low-yield migration, and payload types can be added per-kind
-  incrementally once the catalog exists. The catalog is the enforcement point; payload typing is a
-  follow-up, not a prerequisite. (Progress keeps its typed union precisely because it stays on its
-  own channel.)
-- **`EventEmitter`/pub-sub bus:** rejected. Implicit subscription defeats both goals: deletability
-  (who listens is not statically visible) and traceability (causality disappears into `.on()`).
-  The codebase currently has zero production `EventEmitter` usage; this design keeps it that way.
-- **Event sourcing (rebuild session state from the journal):** rejected. Session state has owners
-  (`SessionStore`, ref frames, repair transactions) with their own invariants and gates; deriving
-  it from telemetry would couple correctness to an observability channel and is a large behavioral
-  rewrite with no user-facing benefit.
-- **A process-global fallback scope instead of explicit teardown scopes:** rejected — an ambient
-  catch-all scope would make "which scope did this event land in" environment-dependent and hide
-  missing-scope bugs; teardown entry points are few and known, so explicit scopes are cheap.
-- **Leave the channels, just type the phases:** considered as a stopping point — step 1 alone
-  fixes the stringly agent-cost coupling — but it leaves the duplicate envelopes, the redaction
-  inconsistency, and three write paths. Kept as the migration's first independently useful step
-  instead.
-- **Merge `upload-progress` and `app-events` in:** rejected. Upload progress is a local
-  byte-counter callback that never crosses the request scope; `src/daemon/app-events.ts` is a deep-link
-  builder for the `trigger-app-event` command, not an event channel.
+Journal-owned outputs would be redacted once at append.
+The second whole-entry flush pass would remain only until sinks own their writes, then be removed.
+Progress would keep its current unredacted wire behavior.
+A wire name change remains a breaking change for log consumers, even though an internal kind rename can be invisible on the wire.
 
 ## Validation required for implementation
 
-- Type-level completeness: an emit with an uncataloged kind fails to compile. Orphan detection
-  (declared-but-never-emitted kinds) is **static**: a source-scan check in the layering-lint style
-  proves every catalog kind has at least one emit reference; runtime observation is explicitly not
-  the mechanism (it conflates untested branches with dead declarations).
-- Golden byte-compatibility fixtures for `events.ndjson`, the per-request diagnostics file, and
-  `replay-timing.ndjson` — the latter's fixture updated once, in the same change that declares the
-  redaction fix.
-- Out-of-request coverage: an idle-reap/shutdown `finalizeRepairTeardown` still lands its
-  synthesized `close` as an `action.recorded` entry in `events.ndjson`, via a teardown scope, with
-  no request active.
-- Retention: the size cap (#1788) is orthogonal to sink ownership but shares the file. A sink
-  migration keeps rotation inside the one serialized write path, keeps the sidecar written before
-  the rename it describes, and keeps reads failing typed
-  (`EVENT_LOG_CURSOR_EXPIRED` / `EVENT_LOG_WINDOW_UNVERIFIED`) rather than answering a cursor it
-  cannot place.
-- Per-attempt routing: a multi-attempt `test` run writes each attempt's trace to its own file with
-  legacy `type` values; trace-kind events emitted with no bound destination are dropped, not
-  misrouted. A **concurrent nested-action regression** runs sharded attempts in parallel — each
-  performing nested dispatch that rebinds `session`/`logPath` via `createRequestExecutionScope` —
-  and proves per-fork isolation across **all three routed outputs**: each `replay-timing.ndjson`,
-  each per-request diagnostics ndjson, and each session's `events.ndjson` plus its retained generation contain only
-  their own shard's events — no cross-writes, no drops — including events emitted after `await` points.
-- Sink isolation: a sink that throws does not affect the buffer, other sinks, or the response;
-  ordering across sinks is registration order.
-- `cost.runnerRoundTrips` parity: the trait-derived set equals the current literal list; the
-  existing `request-router-cost` test keeps passing unchanged.
-- Redaction: a fixture proves a sensitive value emitted in `data` never reaches any journal-owned
-  sink output, including the replay timing trace.
-- Usage schema gate: a type/test check proves every `UsageRecord` field's vocabulary source — a
-  field is either numeric, an enum imported from the owning registry (command names, error codes,
-  flag keys), or a hash — and that no open-string field exists; adding one is a failing gate, not
-  a review comment.
-- Layering: `scripts/layering/check.ts` stays green — catalog in `contracts`, runtime in `host-kit`,
-  no new back-edges.
+- An uncataloged emit must fail to compile.
+  Static source scanning, not runtime observation, must detect catalog kinds with no emit reference.
+- Golden fixtures must pin the existing formats and the declared replay redaction change.
+- Idle reap and shutdown must preserve the out-of-request `close` action through a teardown scope.
+- Rotation must remain in the serialized write path, and the sidecar must be written before the rename it describes.
+  Reads must fail with `EVENT_LOG_CURSOR_EXPIRED` or `EVENT_LOG_WINDOW_UNVERIFIED` when they cannot place a cursor.
+- A multi-attempt `test` run must write each attempt trace to its own file with legacy `type` values.
+  An unbound trace event must be dropped.
+  A concurrent nested-action regression must run sharded attempts in parallel with nested dispatch that rebinds `session` and `logPath`, and prove shard isolation for replay traces, per-request diagnostics, and each session event log including its retained generation, without cross-writes or drops, including for events emitted after `await` points.
+- Tests must verify sink ordering, error isolation, and parity of the runner-round-trip trait with the current literal list.
+- A redaction fixture must prove that sensitive `data` reaches no journal-owned output.
+- Byte-compatibility fixtures must exist before any sink owns a write.
+- The fork primitive must land with its concurrent-shard regression.
+- The replay redaction change must ship in one change with its fixture update and changelog entry.
+- A type or test gate must prove every `UsageRecord` field is numeric, an enum from its owning registry, or a hash, and reject open-string fields.
+- Production code must not select events by kind-name substrings; a lint-style test would enforce this for the derived-set helpers.
+  Layering checks must preserve the contracts and host-kit ownership boundary without back-edges.
 
-## Migration plan
+## Alternatives considered
 
-Each step lands green and independently useful:
+- Absorb progress into the journal: rejected because a generic journal would weaken the payload type or put its envelope into the RPC protocol, and redaction would change unredacted wire behavior.
+  A separate mirror emit remains possible.
+- A closed discriminated union with typed payloads for every kind: rejected for this migration because the large schema conversion has low yield.
+  Payload typing can follow per kind.
+- An `EventEmitter` or pub-sub bus: rejected because implicit subscriptions hide listeners and causality.
+- Event sourcing: rejected because correctness would depend on telemetry and existing state owners have their own invariants.
+- A process-global fallback scope: rejected because it makes scope selection environment-dependent and hides missing-scope bugs.
+- Type phases without unifying channels: rejected as a stopping point and kept as the first migration step, because alone it leaves duplicate envelopes, inconsistent redaction, and three write paths.
+- Merge upload progress or app events: rejected because the former is a local byte-counter callback and the latter is a deep-link builder, not an event channel.
 
-1. **Catalog + typed kinds** — introduce `EVENT_CATALOG`, narrow `emitDiagnostic`'s `phase` to
-   `EventKind`, migrate all emit sites mechanically (string values unchanged), derive
-   `RUNNER_ROUND_TRIP_PHASES` from the `runner-round-trip` trait with a parity test, add the
-   static orphan check. No runtime behavior change.
-2. **Sink seam** — restructure `diagnostics.ts` so the scope owns an explicit sink list with the
-   ordering/isolation/flush contract; move the debug stream and agent-cost tally behind it; delete
-   `traceLogPath`; collapse to a single redaction pass. Byte-compat fixtures land here.
-3. **Session event log as sink + teardown scopes** — request-lifecycle emit points route through
-   the journal; the `events.ndjson` writer becomes a sink; idle-reap/shutdown finalizers open
-   session-scoped teardown scopes so out-of-request `action.recorded` events keep flowing; the
-   `events` command keeps its paging contract, including the typed cursor-expiry and
-   window-verification errors the #1788 retention window added to it.
-4. **Replay trace as sink** — the journal fork primitive lands with its concurrent-shard
-   regression; both trace helpers are replaced by one sink with fork-bound per-attempt routing and
-   legacy `type` mapping; the declared redaction change ships here with its fixture and changelog
-   entry.
+## Consequences
+
+The proposed journal would support request tracing by `requestId` and teardown tracing by `session`, while progress remains observable on the wire.
+New observability consumers could use sinks without new vocabularies or emit sites.
+The migration would remove the duplicate redaction pass and the unredacted replay helper.
+The `traceLogPath` option stays until its callers move to the replay trace sink.
+Replay redaction would be the declared visible output change.
+The migration would be wide and would add one synchronous sink-dispatch loop per event.
+
+The `events` command would retain its paging contract, including typed cursor-expiry and window-verification errors.

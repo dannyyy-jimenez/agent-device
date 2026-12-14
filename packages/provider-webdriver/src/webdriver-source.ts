@@ -1,3 +1,4 @@
+import { androidFieldValue } from '@agent-device/contracts/snapshot';
 import type { RawSnapshotNode } from '@agent-device/kernel/snapshot';
 import { parseBounds } from '@agent-device/kernel/bounds';
 import { AppError } from '@agent-device/kernel/errors';
@@ -122,6 +123,16 @@ function isSourceContainer(xmlNode: XmlNode, platform: WebDriverSourcePlatform):
   return platform === 'ios' && (name === 'hierarchy' || name === 'appiumaut');
 }
 
+/**
+ * The type a source node publishes. UiAutomator2 usually names its tags by class, but a source may
+ * emit a generic tag around a `class` attribute; the class is the Android type either way.
+ * XCUITest names its element type by tag.
+ */
+function publishedType(xmlNode: XmlNode, platform: WebDriverSourcePlatform): string {
+  if (platform !== 'android') return xmlNode.name;
+  return nonEmptyWebDriverAttribute(xmlNode.attributes.class) ?? xmlNode.name;
+}
+
 function appendSourceNode(
   nodes: RawSnapshotNode[],
   xmlNode: XmlNode,
@@ -132,20 +143,13 @@ function appendSourceNode(
 ): number {
   const index = nodes.length;
   const rect = rectFromWebDriverAttributes(xmlNode.attributes);
+  const type = publishedType(xmlNode, platform);
   nodes.push(
-    sourceNodeFromAttributes(
-      index,
-      xmlNode.name,
-      xmlNode.attributes,
-      parentIndex,
-      depth,
-      rect,
-      platform,
-    ),
+    sourceNodeFromAttributes(index, type, xmlNode.attributes, parentIndex, depth, rect, platform),
   );
   if (parentIndex === undefined) {
     sourceRoots.push({
-      type: xmlNode.name,
+      type,
       ...(rect ? { rect } : {}),
       rectStatus: rectStatus(xmlNode.attributes, rect),
     });
@@ -166,14 +170,118 @@ function sourceNodeFromAttributes(
     index,
     type,
     role: roleFromWebDriverType(type, attrs),
-    label: firstWebDriverAttribute(attrs, ['content-desc', 'label', 'text', 'name']),
-    value: nonEmptyWebDriverAttribute(attrs.value),
+    ...labelFacts(attrs, platform),
+    ...(platform === 'android'
+      ? androidValueFacts(type, attrs)
+      : { value: nonEmptyWebDriverAttribute(attrs.value) }),
     identifier: firstWebDriverAttribute(attrs, ['resource-id', 'id', 'accessibility-id', 'name']),
+    ...(platform === 'android' && attrs.package ? { bundleId: attrs.package } : {}),
     rect,
     ...sourceStateFacts(attrs, rect, platform),
+    ...nativeStateFacts(type, attrs, platform),
+    ...optionalFact('heading', parseWebDriverBoolean(attrs.heading)),
+    ...optionalFact(
+      'roleDescription',
+      firstWebDriverAttribute(attrs, ['roleDescription', 'role-description']) ??
+        (platform === 'android' ? androidRoleDescription(attrs.extras) : undefined),
+    ),
     depth,
     parentIndex,
   };
+}
+
+/**
+ * How a node is named. An Android node is labelled by its text and falls back to the content
+ * description only when it has none, as `normalizeAndroidUiHierarchyNode` reads the same
+ * attributes for the native helper; a content description beside visible text travels as
+ * `contentDescription`, and a node labelled by its description carries an empty `text`. A hinted
+ * empty field is labelled by its hint, which is its text. XCUITest names a node by `label`, else
+ * `name`.
+ */
+function labelFacts(
+  attrs: Record<string, string>,
+  platform: WebDriverSourcePlatform,
+): Pick<RawSnapshotNode, 'label' | 'contentDescription' | 'text'> {
+  if (platform === 'ios')
+    return { label: firstWebDriverAttribute(attrs, ['label', 'text', 'name']) };
+  const description = nonEmptyWebDriverAttribute(attrs['content-desc']);
+  const text = nonEmptyWebDriverAttribute(attrs.text);
+  const label = text ?? description;
+  return {
+    label,
+    ...(description !== undefined && description !== label
+      ? { contentDescription: description }
+      : {}),
+    ...(label !== undefined && text === undefined ? { text: '' } : {}),
+  };
+}
+
+function androidValueFacts(
+  type: string,
+  attrs: Record<string, string>,
+): Pick<RawSnapshotNode, 'value' | 'placeholder' | 'hintShowing'> {
+  const hintShowing = parseWebDriverBoolean(
+    attrs['showing-hint'] ?? attrs['hint-showing'] ?? attrs.hintShowing,
+  );
+  return {
+    value: androidFieldValue({
+      type,
+      text: attrs.text,
+      editable:
+        parseWebDriverBoolean(attrs.editable) === true || hasAndroidInputType(attrs['input-type']),
+      password: parseWebDriverBoolean(attrs.password),
+      hintShowing,
+    }),
+    ...optionalFact('placeholder', nonEmptyWebDriverAttribute(attrs.hint)),
+    ...optionalFact('hintShowing', hintShowing),
+  };
+}
+
+function hasAndroidInputType(value: string | undefined): boolean {
+  const inputType = numberFromWebDriverAttribute(value);
+  if (
+    inputType === undefined ||
+    !Number.isInteger(inputType) ||
+    inputType < 0 ||
+    inputType > 0x7fffffff
+  ) {
+    return false;
+  }
+  const inputClass = inputType & 0xf;
+  return inputClass >= 1 && inputClass <= 4;
+}
+
+function optionalFact<Key extends keyof RawSnapshotNode>(
+  key: Key,
+  value: RawSnapshotNode[Key] | undefined,
+): Partial<Pick<RawSnapshotNode, Key>> {
+  return value === undefined ? {} : ({ [key]: value } as Pick<RawSnapshotNode, Key>);
+}
+
+/** Android classes that are checkable when the page source names no `checkable` attribute. */
+const ANDROID_CHECKABLE_CLASS = /(CheckBox|RadioButton|Switch|ToggleButton|CheckedTextView)$/;
+
+function nativeStateFacts(
+  type: string,
+  attrs: Record<string, string>,
+  platform: WebDriverSourcePlatform,
+): Pick<RawSnapshotNode, 'checked' | 'password' | 'editable'> {
+  const raw = {
+    ...optionalFact('password', parseWebDriverBoolean(attrs.password)),
+    ...optionalFact('editable', parseWebDriverBoolean(attrs.editable)),
+  };
+  const checked = parseWebDriverBoolean(attrs.checked);
+  if (platform === 'ios') {
+    return { ...raw, ...optionalFact('checked', checked) };
+  }
+  const checkable = parseWebDriverBoolean(attrs.checkable) ?? ANDROID_CHECKABLE_CLASS.test(type);
+  return { ...raw, ...(checkable && checked !== undefined ? { checked } : {}) };
+}
+
+function androidRoleDescription(extras: string | undefined): string | undefined {
+  const prefix = 'AccessibilityNodeInfo.roleDescription=';
+  const entry = extras?.split(';').find((value) => value.startsWith(prefix));
+  return nonEmptyWebDriverAttribute(entry?.slice(prefix.length));
 }
 
 function sourceStateFacts(

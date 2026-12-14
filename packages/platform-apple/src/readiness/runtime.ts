@@ -1,9 +1,12 @@
+import { BOOT_TIMEOUT_REASON } from '@agent-device/contracts/device-readiness-runtime';
+import type { DeviceBootPerformance } from '@agent-device/contracts/device-boot';
 import type { PlatformRuntimeHost } from '@agent-device/contracts/platform-runtime-operations';
 import { isMacOs, type DeviceInfo } from '@agent-device/kernel/device';
 import { AppError } from '@agent-device/kernel/errors';
+import { requireExecSuccess } from '@agent-device/host-kit/command';
 import { emitRequestProgress } from '@agent-device/host-kit/request';
-import { delegateManagedDeviceReadiness } from '@agent-device/provision-kit/managed-device-scope';
-import { getSimulatorState, simctlArgs } from '../simulator-state.ts';
+import { simctlBootRefusedAlreadyBooted, scopeSimctlArgsForDevice } from '../core/simctl.ts';
+import { getSimulatorState } from '../simulator-state.ts';
 
 /** Readiness reads exactly these host ports; the lifecycle binding composes the same subset. */
 export type AppleReadinessHost = Pick<
@@ -26,6 +29,15 @@ export type AppleReadinessOptions = Readonly<{
    * runner cache in parallel with the boot, which is the whole reason the hook exists.
    */
   onColdBootStart?: () => void;
+  /**
+   * Reports what this call's own boot step did with its boot: `performed: true` when it started the
+   * boot, `already-booted` when the Simulator was up before the call — a fresh Booted listing, a
+   * recent boot observation, or `simctl` refusing the boot — and `no-boot-attempt` for a target this
+   * call readies without a simulator boot: macOS, a physical device, or another kind. #4791: this is
+   * the positive proof `open` needs to own the boot, and it is the only report a boot attempt makes —
+   * an option the caller leaves unset costs it nothing.
+   */
+  onSimulatorBoot?: (performance: DeviceBootPerformance) => void;
 }>;
 
 export async function ensureAppleReady(
@@ -35,25 +47,44 @@ export async function ensureAppleReady(
   options: AppleReadinessOptions = {},
 ): Promise<DeviceInfo> {
   signal.throwIfAborted();
-  if (await delegateManagedDeviceReadiness(device)) return { ...device, booted: true };
-  if (isMacOs(device)) return { ...device, booted: true };
-  if (device.kind === 'device') {
-    await host.deviceReadiness.applePhysical.ensureConnected(device, signal);
+  // #4791: every exit of this function states what its boot step did with this call, so a caller
+  // that needs to know whether it caused the boot never has to read a device snapshot instead.
+  const reportBoot = (performance: DeviceBootPerformance) => options.onSimulatorBoot?.(performance);
+  if (isMacOs(device)) {
+    reportBoot({ performed: false, reason: 'no-boot-attempt' });
     return { ...device, booted: true };
   }
-  if (device.kind !== 'simulator') return { ...device, booted: true };
+  if (device.kind === 'device') {
+    await host.deviceReadiness.applePhysical.ensureConnected(device, signal);
+    reportBoot({ performed: false, reason: 'no-boot-attempt' });
+    return { ...device, booted: true };
+  }
+  if (device.kind !== 'simulator') {
+    reportBoot({ performed: false, reason: 'no-boot-attempt' });
+    return { ...device, booted: true };
+  }
 
   const recentlyObservedBooted = await readRecentBootObservation(host, device);
-  const state = recentlyObservedBooted ? 'Booted' : await simulatorState(host, device, signal);
+  if (recentlyObservedBooted) {
+    host.deviceReadiness.appleAutomation.keepHot(device);
+    reportBoot({ performed: false, reason: 'already-booted' });
+    return { ...device, booted: true };
+  }
+  const state = await simulatorState(host, device, signal);
+  let bootPerformed: DeviceBootPerformance | undefined;
   if (state !== 'Booted') {
     options.onColdBootStart?.();
     host.deviceReadiness.appleAutomation.keepHot(device);
-    await bootSimulator(host, device, signal, options.deadlineAtMs);
+    const startedBoot = await bootSimulator(host, device, signal, options);
     await showSimulator(host, signal);
+    bootPerformed = startedBoot
+      ? { performed: true }
+      : { performed: false, reason: 'already-booted' };
   }
   host.deviceReadiness.appleAutomation.keepHot(device);
   // Publish the fresh observation so the boot checks later in this flow skip their own listing.
   host.deviceReadiness.appleAutomation.markBooted(device);
+  reportBoot(bootPerformed ?? { performed: false, reason: 'already-booted' });
   return { ...device, booted: true };
 }
 
@@ -68,12 +99,14 @@ async function readRecentBootObservation(
   }
 }
 
+/** True when the `simctl boot` this call issued started the boot, false when it was refused as already booted. */
 async function bootSimulator(
   host: AppleReadinessHost,
   device: DeviceInfo,
   signal: AbortSignal,
-  deadlineAtMs = Date.now() + BOOT_TIMEOUT_MS,
-): Promise<void> {
+  options: AppleReadinessOptions,
+): Promise<boolean> {
+  const deadlineAtMs = options.deadlineAtMs ?? Date.now() + BOOT_TIMEOUT_MS;
   let started = false;
   try {
     started = await startSimulatorBoot(host, device, signal, deadlineAtMs);
@@ -86,6 +119,7 @@ async function bootSimulator(
     if (Date.now() >= deadlineAtMs) throw bootDeadlineError(device, error);
     throw error;
   }
+  return started;
 }
 
 /** Issues `simctl boot`; true when this call started the boot, false when it was already booted. */
@@ -98,22 +132,14 @@ async function startSimulatorBoot(
   const boot = await host.appleTools.run(
     {
       tool: 'simctl',
-      args: simctlArgs(device, ['boot', device.id]),
+      args: scopeSimctlArgsForDevice(device, ['boot', device.id]),
       allowFailure: true,
       timeoutMs: remainingBootBudgetMs(deadlineAtMs, device),
     },
     signal,
   );
-  const output = `${boot.stdout}\n${boot.stderr}`.toLowerCase();
-  const alreadyBooted =
-    output.includes('already booted') || output.includes('current state: booted');
-  if (boot.exitCode !== 0 && !alreadyBooted) {
-    throw new AppError('COMMAND_FAILED', 'simctl boot failed', {
-      stdout: boot.stdout,
-      stderr: boot.stderr,
-      exitCode: boot.exitCode,
-    });
-  }
+  const alreadyBooted = simctlBootRefusedAlreadyBooted(`${boot.stdout}\n${boot.stderr}`);
+  if (!alreadyBooted) requireExecSuccess(boot, 'simctl boot failed');
   return !alreadyBooted;
 }
 
@@ -131,30 +157,14 @@ async function waitForSimulatorBoot(
   const status = await host.appleTools.run(
     {
       tool: 'simctl',
-      args: simctlArgs(device, ['bootstatus', device.id, '-b']),
+      args: scopeSimctlArgsForDevice(device, ['bootstatus', device.id, '-b']),
       allowFailure: true,
       timeoutMs: remainingBootBudgetMs(deadlineAtMs, device),
     },
     signal,
   );
-  if (status.exitCode !== 0) {
-    throw new AppError('COMMAND_FAILED', 'simctl bootstatus failed', {
-      stdout: status.stdout,
-      stderr: status.stderr,
-      exitCode: status.exitCode,
-    });
-  }
-  // The confirming listing runs inside the same budget, and a confirmation that lands after the
-  // deadline is still a timeout: the caller's budget is the contract, not the boot's outcome.
-  const state = await getSimulatorState(
-    host.appleTools,
-    device,
-    signal,
-    Math.min(LIST_TIMEOUT_MS, remainingBootBudgetMs(deadlineAtMs, device)),
-  );
-  if (state !== 'Booted') {
-    throw new AppError('COMMAND_FAILED', 'Simulator is still booting', { deviceId: device.id });
-  }
+  requireExecSuccess(status, 'simctl bootstatus failed');
+  signal.throwIfAborted();
   if (Date.now() >= deadlineAtMs) throw bootDeadlineError(device);
 }
 
@@ -169,7 +179,7 @@ function bootDeadlineError(device: DeviceInfo, cause?: unknown): AppError {
     'COMMAND_FAILED',
     'Simulator did not finish booting within the startup budget',
     {
-      reason: 'boot_timeout',
+      reason: BOOT_TIMEOUT_REASON,
       deviceId: device.id,
       hint: 'The Simulator keeps booting in the background; a first boot can take several minutes. Retry once it is up, or pass a larger --timeout.',
     },
@@ -187,13 +197,17 @@ async function simulatorState(
 
 async function showSimulator(host: AppleReadinessHost, signal: AbortSignal): Promise<void> {
   await host.commands.run(
-    { executable: 'open', args: ['-a', 'Simulator'], allowFailure: true, timeoutMs: 10_000 },
+    { executable: 'open', args: ['-g', '-a', 'Simulator'], allowFailure: true, timeoutMs: 10_000 },
     signal,
   );
 }
 
 function scheduleSimulatorShutdown(host: AppleReadinessHost, device: DeviceInfo): void {
   void host.appleTools
-    .run({ tool: 'simctl', args: simctlArgs(device, ['shutdown', device.id]), allowFailure: true })
+    .run({
+      tool: 'simctl',
+      args: scopeSimctlArgsForDevice(device, ['shutdown', device.id]),
+      allowFailure: true,
+    })
     .catch(() => {});
 }

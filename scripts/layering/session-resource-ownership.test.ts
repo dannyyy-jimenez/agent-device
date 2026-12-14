@@ -12,33 +12,62 @@ test('session resources are constructed only by their durable domain owners', ()
   assert.deepEqual(
     summaries([
       [
-        'src/daemon/handlers/planted.ts',
+        'packages/daemon/src/sessions/handlers/planted.ts',
         `sessionStore.set(name, {
           ...session,
           appLog: log,
           appLogFailure: failure,
           audioProbe: audio,
           perfCapture: perf,
+          screenRecording: recording,
         });`,
       ],
       [
-        'src/daemon/app-log-session-resource.ts',
-        `sessionStore.set(name, { ...session, appLog: log, appLogFailure: undefined });`,
+        'packages/daemon/src/resources/app-log-session-resource.ts',
+        `sessionStore.update(ref, { appLog: log, appLogFailure: undefined });`,
       ],
       [
-        'src/daemon/audio-probe-session-resource.ts',
+        'packages/daemon/src/core/session-capture-binding.ts',
+        `sessionStore.update(ref, { audioProbe: audio });
+         sessionStore.update(ref, { perfCapture: perf });
+         sessionStore.update(ref, { screenRecording: recording });`,
+      ],
+      [
+        'packages/daemon/src/screen-recording-session-binding.ts',
+        `sessionStore.publish(address, { ...draft, screenRecording });`,
+      ],
+      [
+        'packages/capture-kit/src/capture-admission/audio-probe-session-resource.ts',
         `sessionStore.set(name, { ...session, audioProbe: audio });`,
       ],
       [
-        'src/daemon/perf-capture-session-resource.ts',
+        'packages/capture-kit/src/capture-admission/perf-capture-session-resource.ts',
         `sessionStore.set(name, { ...session, perfCapture: perf });`,
       ],
     ]),
     [
-      'src/daemon/handlers/planted.ts: session appLog record constructed outside its owner',
-      'src/daemon/handlers/planted.ts: session appLogFailure record constructed outside its owner',
-      'src/daemon/handlers/planted.ts: session audioProbe record constructed outside its owner',
-      'src/daemon/handlers/planted.ts: session perfCapture record constructed outside its owner',
+      'packages/daemon/src/sessions/handlers/planted.ts: session appLog record constructed outside its owner',
+      'packages/daemon/src/sessions/handlers/planted.ts: session appLogFailure record constructed outside its owner',
+      'packages/daemon/src/sessions/handlers/planted.ts: session audioProbe record constructed outside its owner',
+      'packages/daemon/src/sessions/handlers/planted.ts: session perfCapture record constructed outside its owner',
+      'packages/daemon/src/sessions/handlers/planted.ts: session screenRecording record constructed outside its owner',
+      'packages/daemon/src/screen-recording-session-binding.ts: session screenRecording record constructed outside its owner',
+      'packages/capture-kit/src/capture-admission/audio-probe-session-resource.ts: session audioProbe record constructed outside its owner',
+      'packages/capture-kit/src/capture-admission/perf-capture-session-resource.ts: session perfCapture record constructed outside its owner',
+    ],
+  );
+});
+
+test('the capture-admission owners sit inside the scan, so a field planted there is caught too', () => {
+  assert.deepEqual(
+    summaries([
+      [
+        'packages/capture-kit/src/capture-admission/durable-capture-resource.ts',
+        `sessionStore.set(name, { ...session, perfCapture: perf });`,
+      ],
+    ]),
+    [
+      'packages/capture-kit/src/capture-admission/durable-capture-resource.ts: session perfCapture record constructed outside its owner',
     ],
   );
 });
@@ -47,12 +76,17 @@ test('teardown app-log discriminants are policy input rather than session constr
   assert.deepEqual(
     summaries([
       [
-        'src/daemon/session-teardown.ts',
+        'packages/daemon/src/sessions/session-teardown.ts',
         `teardownSessionResources({ appLog: 'run' });
          teardownSessionResources({ appLog: 'already-settled' });`,
       ],
-      ['src/daemon/handlers/planted.ts', `teardownSessionResources({ appLog: 'skip' });`],
+      [
+        'packages/daemon/src/sessions/handlers/planted.ts',
+        `teardownSessionResources({ appLog: 'skip' });`,
+      ],
     ]),
-    ['src/daemon/handlers/planted.ts: session appLog record constructed outside its owner'],
+    [
+      'packages/daemon/src/sessions/handlers/planted.ts: session appLog record constructed outside its owner',
+    ],
   );
 });

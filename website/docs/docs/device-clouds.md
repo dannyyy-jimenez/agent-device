@@ -1,23 +1,179 @@
 ---
-title: Device Clouds & Farms
-description: Choose a hosted device provider for agent and CI workflows.
+title: Device clouds
+description: Book a hosted simulator through DeviceRouter, or choose a device cloud account for agent and CI workflows.
 ---
 
-# Device Clouds & Farms
+Use a device cloud or farm when an agent needs to drive a hosted mobile device without an interactive login. Book one through [DeviceRouter](#devicerouter), or bring your own account with a provider below.
 
-Use a device cloud or farm when an agent needs to automate a hosted mobile device without interactive login. Pick the provider that owns the devices and credentials you use:
+## DeviceRouter
 
-- [BrowserStack](/docs/browserstack): Android and iOS App Automate sessions over WebDriver.
-- [AWS Device Farm](/docs/aws-device-farm): Android and iOS remote-access sessions through AWS.
-- [Limrun](/docs/limrun): direct iOS simulator and Android emulator instances.
+[DeviceRouter by Callstack](https://agent-device.dev/router) is a hosted router for iOS and Android devices. Run `agent-device connect cloud`, and the router picks a provider by price, availability and capabilities. Narrow the pick with `--device`, `--os` and `--needs`. DeviceRouter is in paid Early Access: [join the waitlist](https://agent-device.dev/router) and wait for approval. It is for business use only.
 
-All three integrations run through the local `agent-device` daemon. `connect` checks the credentials and configuration, then saves non-secret connection state. It does not allocate a device. BrowserStack and AWS Device Farm allocate a hosted session on `open`. Limrun allocates an instance on the first device command, such as `install` or `open`.
+Today the router picks from these providers:
 
-For each provider, the standard lifecycle is:
+| Provider | Platforms | Needs |
+| --- | --- | --- |
+| [Expo Simulators](#expo-simulators) | iOS and Android | Works out of the box |
+| Limrun | iOS and Android | `@agent-device/router` |
+| Revyl | iOS and Android | `@agent-device/router` |
+| ADC | Android, including Android TV | `@agent-device/router` |
+| run.cloud | iOS and Android | `@agent-device/router` |
+| Your own device pool, through Simlock | The devices in your pool | An explicit `--vendor` |
+
+All DeviceRouter devices are virtual: simulators and emulators. There are no physical devices yet. Expo Simulators and Simlock pools need no plugin. Capabilities differ by provider:
+
+| Provider | Platform | Capabilities |
+| --- | --- | --- |
+| Expo Simulators | iOS | `app-install`, `viewer`, `startup-app-url`, `expo-go`, `metro-tunnel` |
+| Expo Simulators | Android | `app-install`, `viewer`, `startup-app-url`, `expo-go`, `google-play-services` |
+| Limrun | iOS | `app-install`, `viewer`, `startup-app-url` |
+| Limrun | Android | `app-install`, `viewer`, `startup-app-url`, `adb`, `metro-tunnel` |
+| Revyl | iOS and Android | `app-install`; no viewer and no start-time app URL |
+| ADC | Android phones and Android TV | `app-install`, `adb`, `viewer` |
+| run.cloud | iOS and Android | `viewer` |
+
+Use `--needs` with these names to require a capability, for example `--needs adb,viewer`. A Simlock pool declares its own capabilities.
+
+The router offers 30 device profiles: 21 iOS and 9 Android, covering iPhone 15 to 18 Pro Max, iPads, Apple Watch, Pixels and Android TV. Out of the box `connect cloud` routes to providers agent-device supports natively (Expo Simulators). `@agent-device/router` adds the Limrun, Revyl, ADC and run.cloud plugins in one step. The plugins from this repository match your agent-device release, and the run.cloud plugin is pinned to a release the maintainers vetted. To install run.cloud on its own, use `agent-device plugins add @run-cloud/agent-device`, which picks the vetted release. Do not use `npm install @run-cloud/agent-device`: it does not register the plugin with agent-device.
+
+`connect cloud` installs `@agent-device/router` and keeps its vendor plugins installed. When one of them is missing, it installs them after sign-in and prints one progress line on stderr. A vendor you already installed keeps its version. Removing a single vendor is not supported: the next `connect cloud` installs it again. If the install fails, for example offline or without npm, `connect cloud` prints the command to run on stderr and books from the providers it already has. Copy that command as printed: a source build adds a release tag to it. The JSON output does not change.
+
+```bash
+npm install -g agent-device@latest
+agent-device auth login
+agent-device connect cloud --platform ios --max-minutes 10 --max-usd 0.50 --session quickstart
+agent-device snapshot -i --session quickstart
+agent-device disconnect --session quickstart
+```
+
+`--max-minutes` limits how long a session runs, and `--max-usd` caps what it can charge. Always run `disconnect`: a session that isn't disconnected bills until its time limit. A session settles on a confirmed `disconnect`; an unconfirmed stop can leave it running until the router's sweep or its deadline ends it, and the charge stays capped by the session's hold. For CI, put an API key (`dr_live_…`) from the dashboard in `AGENT_DEVICE_CLOUD_API_KEY` instead of running `auth login`.
+
+Each session costs the provider's list price per minute, with no markup. Prepaid balance. [See pricing](https://agent-device.dev/router). For every `connect cloud` option and failure reason, see [Rent a cloud device](/docs/commands#rent-a-cloud-device).
+
+### Metro hot reload
+
+Metro hot reload runs through the `metro-tunnel` capability:
+
+- **Limrun Android:** verified live with a development client and Metro over `adb reverse`.
+- **Expo Simulators iOS:** verified live. Run the app in Expo Go and start Metro with `expo start --tunnel`.
+- **Limrun iOS:** not offered.
+- **Expo Simulators Android:** not offered.
+
+## Bring your own account
+
+Pick the provider whose account and devices you use:
+
+- [BrowserStack](/docs/browserstack): Android and iOS App Automate sessions over WebDriver. Install the `@agent-device/browserstack` plugin first.
+- [AWS Device Farm](/docs/aws-device-farm): Android and iOS remote-access sessions through AWS. Install the `@agent-device/aws-device-farm` plugin first.
+- [TestMu AI](/docs/testmu): Android emulator, iOS simulator, and real-device sessions over WebDriver.
+- [Limrun](/docs/limrun): direct iOS simulator and Android emulator instances. Install the `@agent-device/limrun` plugin first.
+- [Revyl](/docs/revyl): iOS simulators and Android emulators rented from Revyl's execution API.
+
+## Compare providers
+
+| | BrowserStack | AWS Device Farm | TestMu AI | Limrun | Revyl |
+| --- | --- | --- | --- | --- | --- |
+| Devices | Android and iOS real devices | Android and iOS real devices | Android emulators and iOS simulators by default; real devices with `--provider-device-type real` | Android emulators and iOS simulators | Android emulators and iOS simulators |
+| Ships as | The `@agent-device/browserstack` plugin | The `@agent-device/aws-device-farm` plugin; needs the AWS CLI | The `@agent-device/testmu` plugin | The `@agent-device/limrun` plugin | The `@agent-device/revyl` plugin |
+| Credentials | `BROWSERSTACK_USERNAME`, `BROWSERSTACK_ACCESS_KEY` | The AWS CLI credential chain, such as `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | `LT_USERNAME`, `LT_ACCESS_KEY` | `LIMRUN_API_KEY` (optional `LIMRUN_REGION`), or `LIM_*_INSTANCE_*` for an existing instance | `REVYL_API_KEY` (optional `REVYL_API_URL` for another Revyl backend) |
+| Device allocated on | `open` | `open` | `open` | First device command, such as `install` or `open` | First device command, such as `open` |
+| App source | `--provider-app`: `bs://` reference, HTTP(S) URL, or local path | `--aws-app-arn` upload ARN; no install after allocation | `--provider-app`: `lt://` reference, HTTP(S) URL, or local path | `install <id> <path-or-url>`, or `open <asset-name>` for an uploaded asset | `--provider-app`: a public HTTPS URL only, installed when the device starts |
+| Artifacts after `close` | Video, Appium and device logs, dashboard and public links | Video and log files, once AWS finalizes them | Video, Appium, device, network, and command logs, screenshots, dashboard link | None | None |
+| Port reverse | No; use BrowserStack Local | No | No | Android over ADB; not on iOS | No; publish the app server at a public URL |
+| Live `network dump` | No; the provider owns the network path | No; the provider owns the network path | No; the provider owns the network path | Yes | No; the provider owns the network path |
+
+## Shared workflow
+
+Every provider on this page runs through the local `agent-device` daemon. `connect` checks your credentials and configuration, then saves non-secret connection state; it does not allocate a device. BrowserStack, AWS Device Farm, and TestMu AI allocate a hosted session on `open`. Limrun allocates an instance on the first device command, such as `install` or `open`. Revyl allocates a device on the first device command, usually `open`.
+
+A hosted session from `agent-device connect cloud` works differently: the hosted broker allocates the device during `connect`, and `connect` succeeds only after the device answers a readiness check. The next command uses that device without another wait. See [Rent a cloud device](/docs/commands#rent-a-cloud-device) for the budget, progress, and failure reasons.
+
+Every provider follows the same steps:
 
 1. Put provider credentials in CI secrets or another non-interactive credential source.
-2. Run `agent-device connect <provider>` with the provider selectors.
-3. Follow the printed next command to install or open the app.
-4. Run normal device commands, then `agent-device close` and `agent-device disconnect`.
+2. Set `AGENT_DEVICE_SESSION` to a name for this agent or CI job.
+3. Run `agent-device connect <provider>` with the provider selectors.
+4. Follow the printed next command to install or open the app.
+5. Run normal device commands, then `agent-device close` and `agent-device disconnect`.
 
-Each provider guide covers its connection selectors, client configuration, MCP setup, artifacts, and troubleshooting. Generated remote profiles are safe to store as non-secret configuration. They may include app IDs, ARNs, device names, OS versions, and labels, but never provider API keys or AWS secret keys.
+Every command on a provider connection that takes a session must name it, with `AGENT_DEVICE_SESSION`, `--session <name>`, or a `session` in your config. A command that names none fails with `INVALID_ARGS` and `details.reason: "REMOTE_SESSION_REQUIRED"`, before it leases anything, instead of using the connection that another agent or job on the same machine saved last. This includes `connect` itself.
+
+Each provider accepts only its own provider flags (`--provider-*` and `--aws-*`). A flag the provider does not use fails with `INVALID_ARGS` naming the flag, whether you pass it to `connect`, `client.leases.allocate()`, or a remote-config profile, so no setting is silently dropped.
+
+The generated remote profiles are safe to store as non-secret configuration. They can include app IDs, ARNs, device names, OS versions, and labels, but never provider API keys, access keys, or AWS secret keys.
+
+## Use a provider only through MCP
+
+Run `agent-device connect <provider>` in the same effective state directory before you start `agent-device mcp`. MCP exposes device commands such as `open`, `snapshot`, `close`, and `artifacts`, but not provider `connect` or `disconnect`.
+
+## Change credentials while the daemon runs
+
+A running daemon keeps the BrowserStack, TestMu AI, Limrun, and Revyl credentials it started with. If your shell holds different ones, the first command that allocates a device, such as `open`, refuses before it creates a session. Run `agent-device daemon stop` with the same `--state-dir`, then rerun the command. A shell that sets none of the provider's variables uses the daemon's credentials.
+
+AWS Device Farm reads the AWS CLI credential chain instead, so this check does not apply to it.
+
+## Fill text on hosted WebDriver sessions
+
+On BrowserStack, AWS Device Farm, and TestMu AI, `fill` replaces existing text after it confirms which element received focus. It clears and sends replacement text to that same element. An empty replacement clears the field without sending keys. If clearing fails, no replacement text is sent.
+
+Use `snapshot -i` to confirm the target. If the driver does not support the `/element/active` route, `fill` refuses before tapping. Keyboard visibility alone cannot identify the element to clear. `type` remains append-only. Use `press <target>` followed by `type <text>` only when you want to append text without confirming where it lands.
+
+## Retrieve artifacts after close
+
+After `close`, run `agent-device artifacts --json` to check for the artifacts your provider makes available (see [Compare providers](#compare-providers)). To look up an earlier session, pass its provider session ID:
+
+```bash
+agent-device artifacts <provider-session-id> --provider <provider> --json
+```
+
+Providers finalize video and log URLs after the session ends. If the lookup reports artifacts as pending right after `close`, retry it a little later.
+
+## NoMac
+
+[NoMac](https://nomac.app) runs hosted iPhone and iPad simulators. Its provider is the [`@nomac/agent-device`](https://github.com/NoMac-app/agent-device-plugin) plugin, which NoMac maintains. Install the plugin, then connect with a NoMac API key:
+
+```bash
+agent-device plugins add @nomac/agent-device
+export NOMAC_API_KEY=...
+export AGENT_DEVICE_SESSION=checkout-ios
+agent-device connect nomac
+```
+
+For the devices, app installation, and supported commands, see the plugin's [README](https://github.com/NoMac-app/agent-device-plugin#readme). Report plugin problems in [its repository](https://github.com/NoMac-app/agent-device-plugin/issues).
+
+## run.cloud
+
+[run.cloud](https://run.cloud) runs hosted iOS simulators and Android emulators. Its provider is the [`@run-cloud/agent-device`](https://github.com/newly-app/run-cloud-agent-device) plugin, which run.cloud maintains. Install the plugin, then connect with a run.cloud API key:
+
+```bash
+agent-device plugins add @run-cloud/agent-device
+export RUN_CLOUD_API_KEY=...
+export AGENT_DEVICE_SESSION=checkout-ios
+agent-device connect runcloud --platform ios
+```
+
+Use `--platform android` for an Android emulator. For the devices, app installation, and supported commands, see the plugin's [README](https://github.com/newly-app/run-cloud-agent-device#readme). Report plugin problems in [its repository](https://github.com/newly-app/run-cloud-agent-device/issues).
+
+## Mobilebox
+
+[Mobilebox](https://mobilebox.dev) runs cloud Android phones. Its provider is the [`mobilebox`](https://github.com/mobilebox-dev/mobilebox/tree/main/packages/agent-device) package's plugin (`mobilebox/agent-device`), which Mobilebox maintains. Install the plugin, then connect with a Mobilebox API key:
+
+```bash
+agent-device plugins add mobilebox
+export MOBILEBOX_API_KEY=...
+export AGENT_DEVICE_SESSION=checkout-android
+agent-device connect mobilebox
+```
+
+For the devices, app installation, and supported commands, see the plugin's [README](https://github.com/mobilebox-dev/mobilebox/tree/main/packages/agent-device#readme). Report plugin problems in [its repository](https://github.com/mobilebox-dev/mobilebox/issues).
+
+## Expo Simulators
+
+[Expo Simulators](https://docs.expo.dev/preview/simulators/introduction/) runs Android Emulators and iOS Simulators on EAS. It is not a provider you connect with your own Expo account: `agent-device connect` reaches it only through [DeviceRouter](#devicerouter). Separately, an Expo Simulators session provisions its own `agent-device` daemon, and you run the same commands inside the session through `eas simulator:exec`:
+
+```bash
+eas simulator:exec npx agent-device@latest open com.example.app --platform ios
+eas simulator:exec npx agent-device@latest snapshot -i
+```
+
+Expo Simulators is a limited-access preview. For session setup, see Expo's [agent-device guide](https://docs.expo.dev/agents/agent-device/) and [Drive the device](https://docs.expo.dev/preview/simulators/how-to/drive-the-device/).

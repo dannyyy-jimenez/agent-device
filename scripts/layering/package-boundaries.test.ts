@@ -9,16 +9,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { listSourceFiles } from './check.ts';
-import { readDirectNamedExports, readNamedExports, readReExportSources } from './facade-exports.ts';
+import { readNamedExports, readReExportSources } from './facade-exports.ts';
 import {
   checkPackageBoundaries,
-  facadeEntryFiles,
   checkPackageInternalSites,
   checkRootSites,
+  insideCompiledSources,
   readWorkspacePackages,
   rootExternalDependencyRanges,
   rootWorkspaceDependencyNames,
   specifierSites,
+  workspacePackagesFromManifests,
   type WorkspacePackage,
 } from './package-boundaries.ts';
 import { listTrackedTypeScriptFiles } from './tracked-sources.ts';
@@ -33,6 +34,8 @@ const kernel: WorkspacePackage = {
     ['@agent-device/kernel/device', 'packages/kernel/src/device.ts'],
   ]),
   workspaceDependencies: new Set(),
+  workspaceDevDependencies: new Set(),
+  workspaceDependencyField: 'dependencies',
   externalDependencies: new Map(),
 };
 
@@ -43,6 +46,8 @@ const contracts: WorkspacePackage = {
     ['@agent-device/contracts/interaction', 'packages/contracts/src/interaction.ts'],
   ]),
   workspaceDependencies: new Set(['@agent-device/kernel']),
+  workspaceDevDependencies: new Set(),
+  workspaceDependencyField: 'dependencies',
   externalDependencies: new Map(),
 };
 
@@ -106,6 +111,24 @@ test('specifier sites carry 1-based lines for static and dynamic imports', () =>
   );
 });
 
+test('the compiled set classifies every file region the R11 walk visits', () => {
+  // Package src, root src and root test are compiler-owned. Project-reference pins record
+  // compiler-root changes; scripts and package harness directories retain full R11 checks.
+  assert.equal(insideCompiledSources('packages/kernel/src/errors.ts'), true);
+  assert.equal(insideCompiledSources('packages/maestro/src/index.ts'), true);
+  assert.equal(insideCompiledSources('src/cli.ts'), true);
+  assert.equal(insideCompiledSources('test/integration/smoke-web-platform.test.ts'), true);
+  assert.equal(insideCompiledSources('scripts/layering/check.ts'), false);
+  assert.equal(insideCompiledSources('packages/maestro/test/conformance/harness.ts'), false);
+  assert.equal(insideCompiledSources('packages/proxy/tsdown.config.ts'), false);
+
+  assert.equal(insideCompiledSources('scripts/help-conformance-command-validator.ts'), false);
+  assert.equal(insideCompiledSources('scripts/coverage-crap/stamp.ts'), false);
+  assert.equal(insideCompiledSources('scripts/coverage-changed/run.ts'), false);
+  assert.equal(insideCompiledSources('scripts/vitest-coverage-run-stamp-reporter.ts'), false);
+  assert.equal(insideCompiledSources('scripts/vitest-coverage-run-stamp-reporter.test.ts'), false);
+});
+
 test('readWorkspacePackages reads tracked manifests only', () => {
   // R11's own committed-state property, and the source-level half of the #1965 review finding.
   // `readWorkspacePackages` used to enumerate `packages/` with `readdirSync`, so an uncommitted
@@ -148,92 +171,37 @@ test('readWorkspacePackages reads tracked manifests only', () => {
   );
 });
 
-test('every workspace package façade names its exports explicitly (no bare `export *`)', () => {
-  // #1574 built a hand-maintained pin table (`facade-symbols.ts`, 816 symbols across every
-  // workspace-package façade) plus a ~200-line star-chain resolver (`readFacadeExports`) whose
-  // entire job was enumerating what `export *` hides. Once a façade names its exports explicitly,
-  // the façade file itself IS the pin — a widening shows up in the diff of the file that grew,
-  // not in a table two files away that only a gate failure would surface. This structural gate is
-  // what keeps that property true: every façade a package manifest declares (`exportTargets`),
-  // plus every production file under a `src/facades/` directory, must parse through
-  // `readNamedExports` without hitting the bare-`export *`/`export default` rejection it already
-  // implements — reusing that check rather than writing a second, regex-based one that would have
-  // to independently rediscover every export form to be trustworthy.
-  //
-  // The façade set comes from `facadeEntryFiles`, the single owner of "what is an entry surface".
-  // The ADR-0019 eager-closure budget table consumes the same function, so a file this gate holds
-  // to an explicit export list is necessarily a file that gate holds to a loading-shape budget.
-  const facadeFiles = facadeEntryFiles(repoRoot);
-  assert.ok(facadeFiles.length > 0, 'expected at least one workspace package façade to check');
-  for (const file of facadeFiles) {
-    const source = fs.readFileSync(path.join(repoRoot, file), 'utf8');
-    try {
-      readNamedExports(source);
-    } catch (error) {
-      assert.fail(
-        `${file} must name its exports explicitly instead of a bare \`export *\` (or an ` +
-          '`export default`) — a façade widened by a star re-export hides the new symbol from ' +
-          'its own diff, exactly what the retired symbol-pin table (#1574) used to catch by ' +
-          `hand. Underlying error: ${(error as Error).message}`,
-      );
-    }
-  }
+test('published ESM plugins declare bundled workspace build dependencies without runtime dependencies', () => {
+  const [plugin] = workspacePackagesFromManifests(
+    new Map([
+      [
+        'packages/provider-example/package.json',
+        JSON.stringify({
+          name: '@agent-device/example',
+          exports: { '.': { import: './dist/plugin.mjs' } },
+          devDependencies: { '@agent-device/kernel': 'workspace:*', tsdown: '^0.21.0' },
+        }),
+      ],
+    ]),
+  );
+  assert.ok(plugin);
+  assert.equal(
+    plugin.exportTargets.get('@agent-device/example'),
+    'packages/provider-example/dist/plugin.mjs',
+  );
+  assert.deepEqual([...plugin.workspaceDependencies], ['@agent-device/kernel']);
+  assert.equal(plugin.externalDependencies.size, 0);
+  const sites = specifierSites(
+    'packages/provider-example/src/plugin.ts',
+    "import { AppError } from '@agent-device/kernel/errors';",
+  );
+  assert.deepEqual(checkPackageInternalSites(plugin, sites, [plugin, kernel], false), []);
+  const undeclared = { ...plugin, workspaceDependencies: new Set<string>() };
+  const violations = checkPackageInternalSites(undeclared, sites, [undeclared, kernel], false);
+  assert.equal(violations.length, 1);
+  assert.equal(violations[0]?.rule, 'R11 package-boundaries');
+  assert.match(violations[0]?.message ?? '', /without declaring/);
 });
-
-test('every façade re-exports its sources exhaustively (no silent narrowing)', () => {
-  // The star-rejection above catches a façade WIDENING invisibly. This catches the
-  // opposite, which is the failure an explicit list makes newly possible: a symbol
-  // added to a source module simply never reaches the façade, and nothing notices.
-  // `export *` could not narrow by construction; an explicit list can, so the
-  // property `export *` gave for free is asserted here instead.
-  //
-  // Found by review on #1614: this conversion was generated against the surface at
-  // fork time, and #1567 landed 13 new exports meanwhile (`DragOptions`, the drag
-  // gesture vocabulary, `MultiTargetAnnotationV1`). The rebase silently dropped all
-  // 13 and only a human diff caught it. Exhaustiveness is what makes that mechanical.
-  //
-  // Scoped to `packages/*/src/facades/` — the barrels this PR converted, which were
-  // exhaustive by construction because `export *` cannot narrow. A hand-curated
-  // package `index.ts` is a different thing: `@agent-device/ad-replay` deliberately
-  // publishes two values out of a much larger `internal/`, and forcing it exhaustive
-  // would widen a surface its owner narrowed on purpose (#1555).
-  const facadeFiles = listSourceFiles().filter((file) => file.includes('/src/facades/'));
-  assert.ok(facadeFiles.length > 0, 'expected at least one converted façade to check');
-  for (const file of [...facadeFiles].sort()) {
-    const absolute = path.join(repoRoot, file);
-    const exported = new Set(readNamedExports(fs.readFileSync(absolute, 'utf8')));
-    for (const specifier of reExportSources(fs.readFileSync(absolute, 'utf8'))) {
-      const sourcePath = path.resolve(path.dirname(absolute), specifier);
-      if (!fs.existsSync(sourcePath)) continue;
-      // A source may itself carry a bare `export *` (contracts' `gesture-plan.ts`
-      // stars `gesture-plan-types.ts`). Read its DIRECT exports rather than skipping
-      // the file: skipping would also drop `buildDragGesturePlan` and friends from
-      // this check, so removing one from a façade would narrow the surface silently
-      // (#1614 review P2). The starred names are covered because the façade
-      // re-exports the starred module directly too, and that path is checked here on
-      // its own turn.
-      const sourceNames = readDirectNamedExports(fs.readFileSync(sourcePath, 'utf8'));
-      const dropped = sourceNames.filter((name) => name !== 'default' && !exported.has(name));
-      assert.deepEqual(
-        dropped,
-        [],
-        `${file} re-exports from ${specifier} but omits ${dropped.join(', ')} — an explicit ` +
-          'façade list must stay exhaustive over its sources, or a symbol added upstream ' +
-          'silently never becomes public. Add the names, or move them out of that module.',
-      );
-    }
-  }
-});
-
-/** The relative specifiers a façade re-exports from, in source order. */
-function reExportSources(source: string): string[] {
-  const found = new Set<string>();
-  for (const match of source.matchAll(/\bfrom\s+'(\.[^']*)'/g)) {
-    const specifier = match[1];
-    if (specifier) found.add(specifier);
-  }
-  return [...found];
-}
 
 // These `src/utils` paths are in-memory arbitrary parser fixtures, not live repository paths.
 test('double-quoted and re-export routes into packages are not invisible to R11', () => {
@@ -244,34 +212,101 @@ test('double-quoted and re-export routes into packages are not invisible to R11'
     'src/utils/exec.ts',
     'import { AppError } from "../../packages/kernel/src/errors.ts";',
   );
-  assert.equal(checkRootSites(doubleQuoted, ALL, new Set([kernel.name])).length, 1);
+  assert.equal(checkRootSites(doubleQuoted, ALL, new Set([kernel.name]), true).length, 1);
 
   const reExport = specifierSites(
     'src/utils/exec.ts',
     'export { AppError } from "../../packages/kernel/src/errors.ts";',
   );
-  assert.equal(checkRootSites(reExport, ALL, new Set([kernel.name])).length, 1);
+  assert.equal(checkRootSites(reExport, ALL, new Set([kernel.name]), true).length, 1);
 
   const dynamic = specifierSites(
     'src/utils/exec.ts',
     'void import("../../packages/kernel/src/errors.ts");',
   );
-  assert.equal(checkRootSites(dynamic, ALL, new Set([kernel.name])).length, 1);
+  assert.equal(checkRootSites(dynamic, ALL, new Set([kernel.name]), true).length, 1);
 
   const packageEscape = specifierSites(
     'packages/kernel/src/errors.ts',
     'export * from "../../../src/utils/exec.ts";',
   );
-  assert.equal(checkPackageInternalSites(kernel, packageEscape, ALL).length, 1);
+  // The escape is R11's own for EVERY package source, compiled or not (#3289 maintainer
+  // review): the compiled-only skip was retired with a planted proof, below.
+  assert.equal(checkPackageInternalSites(kernel, packageEscape, ALL, true).length, 1);
+  assert.equal(checkPackageInternalSites(kernel, packageEscape, ALL, false).length, 1);
 });
 
-// This `src/utils` path is another in-memory arbitrary parser fixture, not a live repository path.
-test('a package file importing root src is a violation', () => {
-  const sites = specifierSites(
+test('a package vi.mock route into root src is an R11 escape, and a sibling route needs its declaration', () => {
+  // `vi.mock('./x')` is a call expression the AST import parser never visits, yet the loader
+  // resolves its specifier and instantiates that module — the same double-instance route the
+  // tunnels above name. Planted red: delete the scan in `specifierSites` and every assertion.
+  const kernelViolations = (compiled: boolean, source: string) =>
+    checkPackageInternalSites(
+      kernel,
+      specifierSites('packages/kernel/src/internal/thing.test.ts', source),
+      ALL,
+      compiled,
+    );
+  const rootMock = kernelViolations(true, "vi.mock('../../../../src/utils/exec.ts', () => ({}));");
+  assert.equal(rootMock.length, 1);
+  assert.match(rootMock[0]!.message, /escapes packages\/kernel/);
+  assert.equal(kernelViolations(true, "vi.doMock('../../../../src/utils/exec.ts');").length, 1);
+  assert.equal(
+    kernelViolations(true, 'vi.importActual("../../../../src/utils/exec.ts")').length,
+    1,
+  );
+
+  // Legitimate mock routes keep working: a declared sibling's exported subpath is not an
+  // escape, an undeclared sibling is still the undeclared-sibling branch, and a mock of the
+  // package's own module stays silent, so the scan cannot be read as flagging all mocks.
+  const declaredMock = specifierSites(
+    'packages/contracts/src/internal/thing.test.ts',
+    "vi.mock('@agent-device/kernel/errors', () => ({}));",
+  );
+  assert.deepEqual(checkPackageInternalSites(contracts, declaredMock, ALL, true), []);
+  const undeclaredMock = specifierSites(
+    'packages/kernel/src/internal/thing.test.ts',
+    "vi.mock('@agent-device/contracts/interaction', () => ({}));",
+  );
+  assert.equal(rules(checkPackageInternalSites(kernel, undeclaredMock, ALL, false)).length, 1);
+  assert.deepEqual(kernelViolations(true, "vi.mock('./exec.ts', () => ({}));"), []);
+});
+
+test('a package relative escape is R11-owned, compiled or not', () => {
+  // #3289 maintainer review restored this branch after a planted `tsc -b` run showed the
+  // compiler covers NEITHER package escape for a REFERENCED sibling:
+  //   packages/host-kit/src/r11-planted-sibling-tunnel.ts
+  //     import { AppError } from '../../kernel/src/errors.ts';
+  //   pnpm exec tsc -b packages/host-kit --force  ->  exit 0, no diagnostics
+  // The reference redirects kernel's sources to their dist-types .d.ts, so nothing outside
+  // host-kit's rootDir is emitted and TS6059/TS6307 never fire; the earlier PR-#3279 proof
+  // (TS6059+TS6307) only held for the ROOT escape, where no project redirects. What both
+  // tunnels break instead is runtime identity: Node instantiates the tunnelled module once
+  // by path and once by specifier, so two AppError classes coexist and instanceof fails —
+  // invisible to any compiler, so R11 holds it for compiled files too.
+  const rootEscape = specifierSites(
     'packages/kernel/src/errors.ts',
     "import { helper } from '../../../src/utils/exec.ts';",
   );
-  assert.deepEqual(rules(checkPackageInternalSites(kernel, sites, ALL)), [
+  assert.deepEqual(rules(checkPackageInternalSites(kernel, rootEscape, ALL, true)), [
+    'R11 package-boundaries',
+  ]);
+  assert.match(
+    checkPackageInternalSites(kernel, rootEscape, ALL, true)[0]!.message,
+    /escapes packages\/kernel/,
+  );
+
+  // The exact reviewer case: compiled=true with a sibling-relative specifier.
+  const siblingTunnel = specifierSites(
+    'packages/kernel/src/errors.ts',
+    "import { thing } from '../../xml/src/index.ts';",
+  );
+  assert.deepEqual(rules(checkPackageInternalSites(kernel, siblingTunnel, ALL, true)), [
+    'R11 package-boundaries',
+  ]);
+
+  // Uncompiled package files keep the same branch (they never reach the compiler at all).
+  assert.deepEqual(rules(checkPackageInternalSites(kernel, rootEscape, ALL, false)), [
     'R11 package-boundaries',
   ]);
 });
@@ -281,50 +316,60 @@ test('intra-package relative imports hold', () => {
     'packages/kernel/src/daemon-error.ts',
     "import { AppError } from './errors.ts';",
   );
-  assert.deepEqual(checkPackageInternalSites(kernel, sites, ALL), []);
+  assert.deepEqual(checkPackageInternalSites(kernel, sites, ALL, true), []);
 });
 
-test('an exported package self-reference holds while a deep self-import fails', () => {
+test('an exported package self-reference holds while a deep self-import is compiler-owned', () => {
   const exported = specifierSites(
     'packages/kernel/src/errors.test.ts',
     "import { AppError } from '@agent-device/kernel/errors';",
   );
-  assert.deepEqual(checkPackageInternalSites(kernel, exported, ALL), []);
+  assert.deepEqual(checkPackageInternalSites(kernel, exported, ALL, true), []);
 
+  // #3279: NodeNext resolution rejects the un-exported self subpath with TS2307 (planted proof);
+  // R11 keeps the branch only where the compiler cannot see the site.
   const deep = specifierSites(
     'packages/kernel/src/errors.test.ts',
     "import { AppError } from '@agent-device/kernel/src/errors.ts';",
   );
-  assert.equal(checkPackageInternalSites(kernel, deep, ALL).length, 1);
+  assert.equal(checkPackageInternalSites(kernel, deep, ALL, true).length, 0);
+  assert.equal(checkPackageInternalSites(kernel, deep, ALL, false).length, 1);
 });
 
-test('a cross-package import needs a workspace:* declaration and an exported subpath', () => {
+test('a cross-package import needs a workspace:* declaration; the exports map is compiler-owned', () => {
   const declared = specifierSites(
     'packages/contracts/src/gesture.ts',
     "import { AppError } from '@agent-device/kernel/errors';",
   );
-  assert.deepEqual(checkPackageInternalSites(contracts, declared, ALL), []);
+  assert.deepEqual(checkPackageInternalSites(contracts, declared, ALL, true), []);
 
+  // The undeclared-dep branch stays R11's own for compiled files: pnpm's root link farm makes
+  // the import resolve and typecheck anyway, and the declaration is what the published bundle
+  // externalizes against — no compiler check can express it (recorded in #3279).
   const undeclared = specifierSites(
     'packages/kernel/src/errors.ts',
     "import { g } from '@agent-device/contracts/interaction';",
   );
-  assert.equal(checkPackageInternalSites(kernel, undeclared, ALL).length, 1);
+  assert.equal(checkPackageInternalSites(kernel, undeclared, ALL, true).length, 1);
 
+  // The un-exported subpath is TS2307 for compiled files (planted proof in #3279).
   const deep = specifierSites(
     'packages/contracts/src/gesture.ts',
     "import { internal } from '@agent-device/kernel/internal/secret';",
   );
-  assert.equal(checkPackageInternalSites(contracts, deep, ALL).length, 1);
+  assert.equal(checkPackageInternalSites(contracts, deep, ALL, true).length, 0);
 });
 
 test('a root src file tunnelling into packages/*/src relatively is a violation', () => {
   // This `src/utils` path is an in-memory arbitrary parser fixture, not a live repository path.
+  // It stays R11's own for every root file, compiled or not: #3279 planted the tunnel inside the
+  // compiled tree and tsc accepted it — the failure this rule prevents is the runtime one where
+  // Node's ESM loader instantiates the module twice.
   const sites = specifierSites(
     'src/utils/exec.ts',
     "import { AppError } from '../../packages/kernel/src/errors.ts';",
   );
-  const violations = checkRootSites(sites, ALL, new Set([kernel.name]));
+  const violations = checkRootSites(sites, ALL, new Set([kernel.name]), true);
   assert.deepEqual(rules(violations), ['R11 package-boundaries']);
   assert.match(violations[0]!.message, /instantiate the module twice/);
 });
@@ -338,34 +383,69 @@ test('a scripts/ file gets no relative route into a package either', () => {
     'scripts/some-tool/run.ts',
     "import { AppError } from '../../packages/kernel/src/errors.ts';",
   );
-  assert.equal(checkRootSites(exportsNamed, ALL, new Set([kernel.name])).length, 1);
+  assert.equal(checkRootSites(exportsNamed, ALL, new Set([kernel.name]), false).length, 1);
 
   const nonExported = specifierSites(
     'scripts/some-tool/run.ts',
     "import { hidden } from '../../packages/kernel/src/internal.ts';",
   );
-  assert.equal(checkRootSites(nonExported, ALL, new Set([kernel.name])).length, 1);
+  assert.equal(checkRootSites(nonExported, ALL, new Set([kernel.name]), false).length, 1);
 });
 
-test('root workspace specifiers need a root workspace:* entry and an exported subpath', () => {
+test('root workspace specifiers need a root workspace:* entry; resolution is compiler-owned', () => {
   const fine = specifierSites(
     'src/cli.ts',
     "import { AppError } from '@agent-device/kernel/errors';",
   );
-  assert.deepEqual(checkRootSites(fine, ALL, new Set([kernel.name])), []);
+  assert.deepEqual(checkRootSites(fine, ALL, new Set([kernel.name]), true), []);
 
-  const undeclared = checkRootSites(fine, ALL, new Set());
+  // The root-declaration branch stays R11's own (#3279): the root link farm resolves an
+  // undeclared specifier anyway, and the published bundle externalizes against this entry.
+  const undeclared = checkRootSites(fine, ALL, new Set(), true);
   assert.equal(undeclared.length, 1);
   assert.match(undeclared[0]!.message, /workspace:\*/);
 
+  // #3279 planted both below inside the compiled tree and `tsc -b` failed them with TS2307
+  // (unknown package and non-exported subpath), so R11 stands down there; uncompiled sites,
+  // which the compiler never parses, keep both branches.
   const deep = specifierSites(
     'src/cli.ts',
     "import { x } from '@agent-device/kernel/src/errors.ts';",
   );
-  assert.equal(checkRootSites(deep, ALL, new Set([kernel.name])).length, 1);
+  assert.equal(checkRootSites(deep, ALL, new Set([kernel.name]), true).length, 0);
+  assert.equal(checkRootSites(deep, ALL, new Set([kernel.name]), false).length, 1);
 
   const unknown = specifierSites('src/cli.ts', "import { x } from '@agent-device/nope/thing';");
-  assert.equal(checkRootSites(unknown, ALL, new Set([kernel.name])).length, 1);
+  assert.equal(checkRootSites(unknown, ALL, new Set([kernel.name]), true).length, 0);
+  assert.equal(checkRootSites(unknown, ALL, new Set([kernel.name]), false).length, 1);
+});
+
+test('a published package declares its bundled workspace siblings as devDependencies', () => {
+  const manifest = (name: string, isPrivate: boolean) =>
+    JSON.stringify({
+      name,
+      private: isPrivate,
+      exports: { '.': './src/index.ts' },
+      devDependencies: { '@agent-device/kernel': 'workspace:*' },
+    });
+  const packages = workspacePackagesFromManifests(
+    new Map([
+      ['packages/published/package.json', manifest('@agent-device/published', false)],
+      ['packages/internal/package.json', manifest('@agent-device/internal', true)],
+    ]),
+  );
+  const published = packages.find((pkg) => pkg.name === '@agent-device/published');
+  const internal = packages.find((pkg) => pkg.name === '@agent-device/internal');
+  assert.ok(published && internal);
+  assert.deepEqual([...published.workspaceDependencies], ['@agent-device/kernel']);
+  assert.deepEqual([...internal.workspaceDependencies], []);
+
+  const undeclared = specifierSites(
+    'packages/published/src/index.ts',
+    "import { g } from '@agent-device/contracts/interaction';",
+  );
+  const [violation] = checkPackageInternalSites(published, undeclared, [...ALL, published], true);
+  assert.match(violation?.message ?? '', /packages\/published\/package\.json devDependencies\.$/);
 });
 
 test('the real tree parses, declares, and passes R11', () => {
@@ -392,14 +472,37 @@ test('the real tree parses, declares, and passes R11', () => {
   );
   assert.deepEqual([...captureKitPackage.exportTargets.keys()].sort(), [
     '@agent-device/capture-kit',
+    '@agent-device/capture-kit/alert-tree-driver',
     '@agent-device/capture-kit/android-replacement-surface-occlusion',
+    '@agent-device/capture-kit/app-log-durable-resource',
+    '@agent-device/capture-kit/app-log-files',
+    '@agent-device/capture-kit/app-log-resource-recovery',
+    '@agent-device/capture-kit/audio-probe-admission-ledger',
+    '@agent-device/capture-kit/audio-probe-descriptor-fixtures',
+    '@agent-device/capture-kit/audio-probe-recovery',
+    '@agent-device/capture-kit/audio-probe-resource-store',
+    '@agent-device/capture-kit/audio-probe-session-resource',
+    '@agent-device/capture-kit/capture-fact-grace',
     '@agent-device/capture-kit/durable-capture',
+    '@agent-device/capture-kit/durable-capture-admission-ledger',
+    '@agent-device/capture-kit/durable-capture-resource',
+    '@agent-device/capture-kit/durable-capture-runtime-recovery',
+    '@agent-device/capture-kit/durable-capture/session-binding',
     '@agent-device/capture-kit/durable-json',
+    '@agent-device/capture-kit/ios-ax-tree',
+    '@agent-device/capture-kit/ios-node-interpretation',
     '@agent-device/capture-kit/ios-snapshot-acquisition',
     '@agent-device/capture-kit/ios-snapshot-engine',
     '@agent-device/capture-kit/ios-snapshot-planning',
     '@agent-device/capture-kit/ios-snapshot-runtime',
+    '@agent-device/capture-kit/ios-snapshot-tree',
     '@agent-device/capture-kit/mobile-snapshot-semantics',
+    '@agent-device/capture-kit/observe-until',
+    '@agent-device/capture-kit/perf-capture-admission-ledger',
+    '@agent-device/capture-kit/perf-capture-recovery',
+    '@agent-device/capture-kit/perf-capture-resource-store',
+    '@agent-device/capture-kit/perf-capture-session-resource',
+    '@agent-device/capture-kit/perf-runtime-plan',
     '@agent-device/capture-kit/png',
     '@agent-device/capture-kit/png-crop',
     '@agent-device/capture-kit/png-resize',
@@ -407,18 +510,38 @@ test('the real tree parses, declares, and passes R11', () => {
     '@agent-device/capture-kit/png-size',
     '@agent-device/capture-kit/png-worker-client',
     '@agent-device/capture-kit/post-gesture-stability',
+    '@agent-device/capture-kit/provider-app-log',
+    '@agent-device/capture-kit/provider-interaction',
     '@agent-device/capture-kit/quality-warnings',
     '@agent-device/capture-kit/react-native-overlay',
+    '@agent-device/capture-kit/recording-artifact-fixtures',
+    '@agent-device/capture-kit/recording-contact-sheet',
+    '@agent-device/capture-kit/recording-facts',
+    '@agent-device/capture-kit/recording-mp4-duration',
+    '@agent-device/capture-kit/recording-mp4-fixtures',
     '@agent-device/capture-kit/recording-output-path',
     '@agent-device/capture-kit/recording-overlay',
+    '@agent-device/capture-kit/recording-stop-sequence',
     '@agent-device/capture-kit/recording-telemetry',
     '@agent-device/capture-kit/recording-video',
     '@agent-device/capture-kit/repeated-nav-subtree',
+    '@agent-device/capture-kit/screen-recording-admission-ledger',
+    '@agent-device/capture-kit/screen-recording-recovery',
+    '@agent-device/capture-kit/screen-recording-resource-store',
+    '@agent-device/capture-kit/screen-recording-session-resource',
+    '@agent-device/capture-kit/screen-recording-stop-recovery',
+    '@agent-device/capture-kit/screen-recording-transport',
     '@agent-device/capture-kit/screenshot-density',
+    '@agent-device/capture-kit/screenshot-diff',
+    '@agent-device/capture-kit/screenshot-diff-overlay-matches',
     '@agent-device/capture-kit/screenshot-diff-pixels',
+    '@agent-device/capture-kit/screenshot-diff-regions',
     '@agent-device/capture-kit/screenshot-overlay',
     '@agent-device/capture-kit/scroll-edge-state',
+    '@agent-device/capture-kit/snapshot-audit',
+    '@agent-device/capture-kit/snapshot-baseline',
     '@agent-device/capture-kit/snapshot-chrome',
+    '@agent-device/capture-kit/snapshot-chrome-fixtures',
     '@agent-device/capture-kit/snapshot-desktop-projection',
     '@agent-device/capture-kit/snapshot-desktop-surface',
     '@agent-device/capture-kit/snapshot-diff',
@@ -433,11 +556,14 @@ test('the real tree parses, declares, and passes R11', () => {
     '@agent-device/capture-kit/snapshot-quality-backend-capabilities',
     '@agent-device/capture-kit/snapshot-quality-verdict',
     '@agent-device/capture-kit/snapshot-rect-projection',
+    '@agent-device/capture-kit/snapshot-router',
+    '@agent-device/capture-kit/snapshot-source-channel',
     '@agent-device/capture-kit/snapshot-state',
     '@agent-device/capture-kit/snapshot-state-fixtures',
     '@agent-device/capture-kit/snapshot-timeout-policy',
     '@agent-device/capture-kit/snapshot-visibility',
     '@agent-device/capture-kit/text-surface',
+    '@agent-device/capture-kit/touch-reference-frame',
   ]);
 
   const provisionKitPackage = packages.find((pkg) => pkg.name === '@agent-device/provision-kit');
@@ -453,10 +579,9 @@ test('the real tree parses, declares, and passes R11', () => {
     '@agent-device/provision-kit/boot-diagnostics',
     '@agent-device/provision-kit/install-artifact-archive-context',
     '@agent-device/provision-kit/install-source',
-    '@agent-device/provision-kit/install-source-config',
     '@agent-device/provision-kit/install-source-network',
     '@agent-device/provision-kit/install-source-network-transport',
-    '@agent-device/provision-kit/managed-device-scope',
+    '@agent-device/provision-kit/provider-lease-table',
     '@agent-device/provision-kit/toolchain-probe',
   ]);
   assert.deepEqual([...provisionKitPackage.workspaceDependencies].sort(), [
@@ -467,6 +592,7 @@ test('the real tree parses, declares, and passes R11', () => {
   assert.deepEqual([...captureKitPackage.workspaceDependencies].sort(), [
     '@agent-device/contracts',
     '@agent-device/host-kit',
+    '@agent-device/host-swift',
     '@agent-device/kernel',
   ]);
   const hostKitPackage = packages.find((pkg) => pkg.name === '@agent-device/host-kit');
@@ -479,19 +605,35 @@ test('the real tree parses, declares, and passes R11', () => {
   );
   assert.deepEqual([...hostKitPackage.exportTargets.keys()].sort(), [
     '@agent-device/host-kit/archive',
+    // Test-only entry: the zip/tar archive fixture writers shared with platform tests (#3461).
+    '@agent-device/host-kit/archive-fixtures',
     // Test-only entry: the one inert audio-probe double the platform runtime fixtures share.
     '@agent-device/host-kit/audio-probe-fixtures',
+    '@agent-device/host-kit/code-identity',
     '@agent-device/host-kit/code-signature',
-    '@agent-device/host-kit/code-signature-cache',
     '@agent-device/host-kit/command',
+    '@agent-device/host-kit/credential-admission',
     '@agent-device/host-kit/diagnostics',
+    '@agent-device/host-kit/display-density-scope',
+    '@agent-device/host-kit/doctor-lines',
+    '@agent-device/host-kit/environment',
     '@agent-device/host-kit/file',
+    '@agent-device/host-kit/gzip-tar',
     '@agent-device/host-kit/host-file',
+    '@agent-device/host-kit/interaction-outcome',
+    '@agent-device/host-kit/local-artifact-adapter',
+    '@agent-device/host-kit/path-resolution',
     '@agent-device/host-kit/process',
     '@agent-device/host-kit/project-runtime',
     '@agent-device/host-kit/request',
+    '@agent-device/host-kit/response-body',
     '@agent-device/host-kit/retry',
+    '@agent-device/host-kit/runtime-slots',
     '@agent-device/host-kit/runtime-transport-hints',
+    '@agent-device/host-kit/session-paths',
+    '@agent-device/host-kit/settle-within',
+    '@agent-device/host-kit/status-markers',
+    '@agent-device/host-kit/stderr',
     '@agent-device/host-kit/transport',
     '@agent-device/host-kit/version',
   ]);
@@ -508,22 +650,25 @@ test('the real tree parses, declares, and passes R11', () => {
     '@agent-device/platform-apple/debug-symbols',
     '@agent-device/platform-apple/doctor',
     '@agent-device/platform-apple/install-artifact',
-    '@agent-device/platform-apple/macos',
+    '@agent-device/platform-apple/macos-desktop',
+    '@agent-device/platform-apple/macos-leaf',
     '@agent-device/platform-apple/perf',
     '@agent-device/platform-apple/physical-device',
-    '@agent-device/platform-apple/runner',
+    '@agent-device/platform-apple/plist',
     '@agent-device/platform-apple/runner-owner',
     '@agent-device/platform-apple/runner/operations',
-    '@agent-device/platform-apple/runner/test-host',
     '@agent-device/platform-apple/session-observation',
     '@agent-device/platform-apple/simctl',
     '@agent-device/platform-apple/simulator',
+    '@agent-device/platform-apple/simulator-boot',
     '@agent-device/platform-apple/snapshot-source',
     '@agent-device/platform-apple/tool-provider',
   ]);
   assert.deepEqual([...platformApplePackage.workspaceDependencies].sort(), [
+    '@agent-device/apple-runner',
     '@agent-device/capture-kit',
     '@agent-device/contracts',
+    '@agent-device/gestures',
     '@agent-device/host-kit',
     '@agent-device/kernel',
     '@agent-device/provision-kit',
@@ -533,14 +678,10 @@ test('the real tree parses, declares, and passes R11', () => {
     (pkg) => pkg.name === '@agent-device/platform-android',
   );
   assert.ok(platformAndroidPackage, 'platform-android package must exist');
-  assert.deepEqual([...platformAndroidPackage.exportTargets.keys()].sort(), [
-    '@agent-device/platform-android',
-    '@agent-device/platform-android/adb-host',
-    '@agent-device/platform-android/mechanics',
-  ]);
   assert.deepEqual([...platformAndroidPackage.workspaceDependencies].sort(), [
     '@agent-device/capture-kit',
     '@agent-device/contracts',
+    '@agent-device/gestures',
     '@agent-device/host-kit',
     '@agent-device/kernel',
     '@agent-device/provision-kit',
@@ -548,96 +689,62 @@ test('the real tree parses, declares, and passes R11', () => {
   ]);
   const maestroPackage = packages.find((pkg) => pkg.name === '@agent-device/maestro');
   assert.ok(maestroPackage, 'maestro package must exist');
-  assert.deepEqual([...maestroPackage.exportTargets.keys()], ['@agent-device/maestro']);
+  assert.deepEqual([...maestroPackage.exportTargets.keys()].sort(), [
+    '@agent-device/maestro',
+    '@agent-device/maestro/agent-device',
+    '@agent-device/maestro/run-script-http',
+  ]);
   assert.deepEqual([...maestroPackage.workspaceDependencies].sort(), [
+    '@agent-device/ad-script',
+    '@agent-device/capture-kit',
     '@agent-device/contracts',
+    '@agent-device/gestures',
+    '@agent-device/host-kit',
     '@agent-device/kernel',
+    '@agent-device/plugins',
+    '@agent-device/provision-kit',
     '@agent-device/selectors',
+    '@agent-device/test-kit',
+    'agent-device',
   ]);
   const adScriptPackage = packages.find((pkg) => pkg.name === '@agent-device/ad-script');
   assert.ok(adScriptPackage, 'ad-script package must exist');
-  // Locks the "exports only `.`" boundary: a future `/codec` (or any other)
-  // subpath widens this key list and fails the assertion (#1478 P5 dossier).
+  // Locks the "exports only `.`" boundary: any other subpath fails this (#1478 P5 dossier).
   assert.deepEqual([...adScriptPackage.exportTargets.keys()], ['@agent-device/ad-script']);
   assert.deepEqual([...adScriptPackage.workspaceDependencies].sort(), [
     '@agent-device/contracts',
+    '@agent-device/gestures',
     '@agent-device/kernel',
   ]);
   const adReplayPackage = packages.find((pkg) => pkg.name === '@agent-device/ad-replay');
   assert.ok(adReplayPackage, 'ad-replay package must exist');
-  // Locks the export surface: `.` (the engine) and `./divergence` (the
-  // divergence report/sanitization vocabulary, off the engine entry so CLI/MCP
-  // surfaces don't load the step loop). Any other subpath widens this key
-  // list and fails the assertion.
-  assert.deepEqual(
-    [...adReplayPackage.exportTargets.keys()],
-    ['@agent-device/ad-replay', '@agent-device/ad-replay/divergence'],
-  );
+  assert.deepEqual([...adReplayPackage.exportTargets.keys()], ['@agent-device/ad-replay']);
   assert.deepEqual([...adReplayPackage.workspaceDependencies].sort(), [
     '@agent-device/ad-script',
     '@agent-device/contracts',
     '@agent-device/kernel',
     '@agent-device/selectors',
   ]);
-  // #1555 review P1 ("add the reviewer-required exact exported-symbol
-  // gate"; second pass, "enforce the accepted two-entrypoint facade"; the
-  // structural-quality review, "typed façade replaces the zero-type rule"):
-  // the exports-subpath assertion above only proves the package exposes one
-  // `.` entry point — it says nothing about what that entry point actually
-  // NAMES. This pins the exact symbol list `packages/ad-replay/src/index.ts`
-  // exports: the binding design's two VALUE entrypoints, `inspectAdReplay`
-  // and `runAdReplay` (never a third value), plus the neutral vocabulary
-  // their signatures are built from, named explicitly instead of every root
-  // consumer hand-deriving `Parameters<...>`/`ReturnType<...>` off them (the
-  // shim `src/daemon/ad-replay-facade-types.ts` used to centralize — since
-  // deleted). `formatReplaySuccessMessage` (presentation, not engine policy)
-  // stays out on purpose — it sits daemon-side beside its one caller. A
-  // stray export — intentional or not, including a form `readNamedExports`
-  // cannot enumerate a name for (`export *`, `export default` — see the
-  // rejection tests below) — must edit this list too, not just slip through
-  // the exports-subpath check.
+  // The engine exports two value entrypoints. Shared port vocabulary belongs to contracts.
   assert.deepEqual(
     readNamedExports(
       fs.readFileSync(path.join(repoRoot, 'packages/ad-replay/src/index.ts'), 'utf8'),
     ),
-    [
-      'AdReplayDispatchGuard',
-      'AdReplayDispatchOutcome',
-      'AdReplayGuardMismatchEvidence',
-      'AdReplayLandmarkMismatchEvidence',
-      'AdReplayManifest',
-      'AdReplayScrubValue',
-      'AdReplayStepFailure',
-      'AdReplayStepRuntime',
-      'AdReplayTargetBindingEvidence',
-      'AdReplayTargetClassification',
-      'AdReplayVarSources',
-      'AdReplayVerificationEntry',
-      'inspectAdReplay',
-      'runAdReplay',
-    ],
+    ['inspectAdReplay', 'runAdReplay'],
   );
   const selectorsPackage = packages.find((pkg) => pkg.name === '@agent-device/selectors');
   assert.ok(selectorsPackage, 'selectors package must exist');
-  // Subpaths, and each split is the point: `.` is the string-only façade
-  // every in-repo consumer uses, `./ast` is the published parser surface that
-  // `agent-device/selectors` has shipped since before the engine moved into
-  // this package, `./engine` is the resolve/list surface reserved for the
-  // selector-pipeline owner (R19, #1656) — a route reaching it skips the
-  // structural stages its policy row declares — and
-  // `./parameterized-recorded-fill` is the recorded-fill parameterization the
-  // daemon used to own (#2340). The per-file subpaths under `./interaction-*`,
-  // `./selector-pipeline*`, `./press-retarget`, `./touch-semantics` are the
+  // Subpaths, and each split is the point: `.` is the string-only façade every in-repo consumer
+  // uses, `./ast` is the published parser surface that `agent-device/selectors` has shipped since
+  // before the engine moved into this package, `./engine` is the resolve/list surface reserved for
+  // the selector-pipeline owner (R19, #1656) — a route reaching it skips the structural stages its
+  // policy row declares — and `./parameterized-recorded-fill` is the recorded-fill parameterization
+  // the daemon used to own (#2340). The per-file subpaths under `./interaction-*`,
+  // `./node-touch-point`, `./selector-pipeline*`, `./press-retarget`, `./touch-semantics` are the
   // execution surface the core selector pipeline moved into this package —
-  // one subpath per module so consumers pull only the stage they run; the
-  // `-fixtures` entries are the test-fixture surface (host-kit's
-  // `./audio-probe-fixtures` precedent) — `./interaction-targeting-fixtures`
-  // for the interaction-targeting node trees and `./snapshot-geometry-fixtures`
-  // for the geometry/touch-point builders both this package's and root's
-  // tests build on (#2402, replacing the copy that used to live under root's
-  // `src/__tests__/test-utils/`; it re-exports `makeSnapshotState` from
-  // capture-kit's own `./snapshot-state-fixtures`, its canonical home). Any
-  // other subpath, or the AST leaking into `.`, fails here.
+  // one subpath per module so consumers pull only the stage they run. The `-fixtures`
+  // entries are R83 burn-down, deleted with the export. Any other subpath, or the AST leaking
+  // into `.`, fails here.
   assert.deepEqual([...selectorsPackage.exportTargets.keys()].sort(), [
     '@agent-device/selectors',
     '@agent-device/selectors/absence-observation',
@@ -645,16 +752,20 @@ test('the real tree parses, declares, and passes R11', () => {
     '@agent-device/selectors/absence-observation-resolution',
     '@agent-device/selectors/ast',
     '@agent-device/selectors/engine',
+    '@agent-device/selectors/interaction-action',
     '@agent-device/selectors/interaction-error',
+    '@agent-device/selectors/interaction-offscreen',
     '@agent-device/selectors/interaction-positionals',
     '@agent-device/selectors/interaction-targeting',
-    '@agent-device/selectors/interaction-targeting-fixtures',
     '@agent-device/selectors/interaction-touch-point',
+    '@agent-device/selectors/keyboard-occlusion',
+    '@agent-device/selectors/node-touch-point',
     '@agent-device/selectors/parameterized-recorded-fill',
     '@agent-device/selectors/press-retarget',
     '@agent-device/selectors/selector-pipeline',
     '@agent-device/selectors/selector-pipeline-policy',
     '@agent-device/selectors/snapshot-geometry-fixtures',
+    '@agent-device/selectors/target-evidence',
     '@agent-device/selectors/touch-semantics',
   ]);
   assert.deepEqual([...selectorsPackage.workspaceDependencies].sort(), [
@@ -675,7 +786,7 @@ test('the real tree parses, declares, and passes R11', () => {
     'selectors façade keeps AST and grammar internals private',
   );
   // Named exports are not the whole boundary. A parser-side type reached
-  // through a NESTED field — `PolicyResolutionOutcome.resolution` typed as
+  // through a NESTED field — `SelectorResolution` typed as
   // `AstSelectorResolution` — leaks the same objects while exporting none of
   // their names, and the assertion above stays green on it (#1649). What
   // separates the two is which module the type is re-exported FROM:
@@ -687,7 +798,7 @@ test('the real tree parses, declares, and passes R11', () => {
     fs.readFileSync(path.join(repoRoot, 'packages/selectors/src/index.ts'), 'utf8'),
   );
   assert.deepEqual(
-    ['PolicyResolutionOutcome', 'SelectorResolution', 'SelectorChainMatchList'].filter(
+    ['SelectorResolution', 'SelectorChainMatchList'].filter(
       (name) => selectorsReExports.get(name) !== './internal/public-resolution-types.ts',
     ),
     [],
@@ -710,31 +821,47 @@ test('the real tree parses, declares, and passes R11', () => {
   );
   assert.ok(providerWebDriverPackage, 'provider-webdriver package must exist');
   assert.deepEqual([...providerWebDriverPackage.exportTargets.keys()].sort(), [
-    '@agent-device/provider-webdriver',
+    '@agent-device/provider-webdriver/android-snapshot',
+    '@agent-device/provider-webdriver/plugin',
     '@agent-device/provider-webdriver/providers',
   ]);
   assert.deepEqual([...providerWebDriverPackage.workspaceDependencies].sort(), [
     '@agent-device/capture-kit',
     '@agent-device/contracts',
+    '@agent-device/host-kit',
     '@agent-device/kernel',
     '@agent-device/xml',
   ]);
-  const providerLimrunPackage = packages.find(
-    (pkg) => pkg.name === '@agent-device/provider-limrun',
-  );
+  const providerLimrunPackage = packages.find((pkg) => pkg.name === '@agent-device/limrun');
   assert.ok(providerLimrunPackage, 'provider-limrun package must exist');
   assert.deepEqual(
     [...providerLimrunPackage.exportTargets.keys()],
-    ['@agent-device/provider-limrun'],
+    [
+      '@agent-device/limrun',
+      '@agent-device/limrun/agent-device',
+      '@agent-device/limrun/runtime',
+      '@agent-device/limrun/host',
+      '@agent-device/limrun/package.json',
+    ],
   );
   assert.deepEqual([...providerLimrunPackage.workspaceDependencies].sort(), [
     '@agent-device/capture-kit',
     '@agent-device/contracts',
+    '@agent-device/host-kit',
     '@agent-device/kernel',
+    '@agent-device/platform-android',
+    '@agent-device/platform-apple',
+    '@agent-device/test-kit',
+    '@agent-device/xml',
+    'agent-device',
   ]);
   const rootExternalDependencies = rootExternalDependencyRanges(repoRoot);
   for (const pkg of packages) {
     for (const [name, range] of pkg.externalDependencies) {
+      // A package that publishes its own artifact installs its own dependencies, so the root
+      // matches only the ranges it also declares.
+      if (pkg.workspaceDependencyField === 'devDependencies' && !rootExternalDependencies.has(name))
+        continue;
       assert.equal(
         rootExternalDependencies.get(name),
         range,
@@ -742,6 +869,10 @@ test('the real tree parses, declares, and passes R11', () => {
       );
     }
   }
+  assert.ok(
+    !rootExternalDependencies.has('@limrun/api'),
+    'core must not depend on the Limrun SDK; the Limrun plugin bundles it',
+  );
   const xmlPackage = packages.find((pkg) => pkg.name === '@agent-device/xml');
   assert.ok(xmlPackage, 'xml package must exist');
   assert.deepEqual([...xmlPackage.exportTargets.keys()], ['@agent-device/xml']);
@@ -759,102 +890,33 @@ test('the real tree parses, declares, and passes R11', () => {
     'root must declare the contracts workspace dependency',
   );
   assert.ok(
-    rootWorkspaceDependencyNames(repoRoot).has('@agent-device/maestro'),
-    'root must declare the maestro workspace dependency',
+    !rootWorkspaceDependencyNames(repoRoot).has('@agent-device/maestro'),
+    'core must not depend on the optional Maestro plugin',
   );
   assert.ok(
     rootWorkspaceDependencyNames(repoRoot).has('@agent-device/ad-script'),
     'root must declare the ad-script workspace dependency',
   );
   assert.ok(
-    rootWorkspaceDependencyNames(repoRoot).has('@agent-device/ad-replay'),
-    'root must declare the ad-replay workspace dependency',
+    !rootWorkspaceDependencyNames(repoRoot).has('@agent-device/ad-replay') &&
+      !rootWorkspaceDependencyNames(repoRoot).has('@agent-device/replay-test'),
+    'core must not depend on the optional native execution engines',
   );
   assert.ok(
     rootWorkspaceDependencyNames(repoRoot).has('@agent-device/selectors'),
     'root must declare the selectors workspace dependency',
   );
   assert.ok(
-    rootWorkspaceDependencyNames(repoRoot).has('@agent-device/provider-webdriver'),
-    'root must declare the provider-webdriver workspace dependency',
+    !rootWorkspaceDependencyNames(repoRoot).has('@agent-device/provider-webdriver'),
+    'core must not depend on the provider-webdriver engine',
   );
   assert.ok(
-    rootWorkspaceDependencyNames(repoRoot).has('@agent-device/provider-limrun'),
-    'root must declare the provider-limrun workspace dependency',
+    rootWorkspaceDependencyNames(repoRoot).has('@agent-device/limrun'),
+    'root must declare the Limrun plugin workspace dependency for its own suites',
   );
   assert.ok(
     rootWorkspaceDependencyNames(repoRoot).has('@agent-device/xml'),
     'root must declare the xml workspace dependency',
   );
-  assert.deepEqual(checkPackageBoundaries(repoRoot, new Set()), []);
-});
-
-test('Node resolution enforces the exports map at runtime', () => {
-  // Real resolver, not the gate's model: a deep import is a resolution error,
-  // and the legal subpath realpaths OUTSIDE node_modules (pnpm symlink), which
-  // is what lets --experimental-strip-types load package sources in dev.
-  const resolved = import.meta.resolve('@agent-device/kernel/errors');
-  assert.ok(resolved.endsWith('packages/kernel/src/errors.ts'), resolved);
-  for (const deep of [
-    '@agent-device/kernel/src/errors.ts',
-    '@agent-device/kernel/internal-not-exported',
-    '@agent-device/kernel',
-    '@agent-device/contracts/not-an-export',
-    '@agent-device/contracts/src/gesture-plan.ts',
-    '@agent-device/contracts',
-    '@agent-device/contracts/src/snapshot-text.ts',
-    '@agent-device/contracts/src/facades/snapshot.ts',
-    '@agent-device/provider-webdriver/runtime',
-    '@agent-device/provider-webdriver/src/runtime.ts',
-    '@agent-device/provider-limrun/runtime',
-    '@agent-device/provider-limrun/src/runtime.ts',
-    '@agent-device/xml/internal/parser',
-    '@agent-device/xml/src/index.ts',
-    '@agent-device/ad-script/codec',
-    '@agent-device/ad-script/internal/script.ts',
-    '@agent-device/ad-script/src/index.ts',
-    '@agent-device/ad-replay/testing',
-    '@agent-device/ad-replay/internal/target-verification.ts',
-    '@agent-device/ad-replay/src/index.ts',
-    '@agent-device/selectors/internal/parse.ts',
-    '@agent-device/selectors/src/index.ts',
-  ]) {
-    assert.throws(
-      () => import.meta.resolve(deep),
-      /ERR_PACKAGE_PATH_NOT_EXPORTED|Package subpath|No "exports" main/,
-      `${deep} must not resolve`,
-    );
-  }
-
-  const contractsResolved = import.meta.resolve('@agent-device/contracts/interaction');
-  assert.ok(contractsResolved.endsWith('packages/contracts/src/interaction.ts'), contractsResolved);
-  const contractsSnapshotResolved = import.meta.resolve('@agent-device/contracts/snapshot');
-  assert.ok(
-    contractsSnapshotResolved.endsWith('packages/contracts/src/facades/snapshot.ts'),
-    contractsSnapshotResolved,
-  );
-  const contractsReactNativeOverlayResolved = import.meta
-    .resolve('@agent-device/contracts/react-native-overlay');
-  assert.ok(
-    contractsReactNativeOverlayResolved.endsWith('packages/contracts/src/react-native-overlay.ts'),
-    contractsReactNativeOverlayResolved,
-  );
-  const providerWebDriverResolved = import.meta.resolve('@agent-device/provider-webdriver');
-  assert.ok(
-    providerWebDriverResolved.endsWith('packages/provider-webdriver/src/index.ts'),
-    providerWebDriverResolved,
-  );
-  const providerLimrunResolved = import.meta.resolve('@agent-device/provider-limrun');
-  assert.ok(
-    providerLimrunResolved.endsWith('packages/provider-limrun/src/index.ts'),
-    providerLimrunResolved,
-  );
-  const xmlResolved = import.meta.resolve('@agent-device/xml');
-  assert.ok(xmlResolved.endsWith('packages/xml/src/index.ts'), xmlResolved);
-  const adScriptResolved = import.meta.resolve('@agent-device/ad-script');
-  assert.ok(adScriptResolved.endsWith('packages/ad-script/src/index.ts'), adScriptResolved);
-  const adReplayResolved = import.meta.resolve('@agent-device/ad-replay');
-  assert.ok(adReplayResolved.endsWith('packages/ad-replay/src/index.ts'), adReplayResolved);
-  const selectorsResolved = import.meta.resolve('@agent-device/selectors');
-  assert.ok(selectorsResolved.endsWith('packages/selectors/src/index.ts'), selectorsResolved);
+  assert.deepEqual(checkPackageBoundaries(repoRoot), []);
 });

@@ -6,6 +6,7 @@ import { hostFixture } from './logs/runtime.fixtures.ts';
 export function platformRuntimeHostFixture(): PlatformRuntimeHost {
   return {
     ...hostFixture().host,
+    hostEnvironment: { env: process.env, cwd: process.cwd() },
     appLogs: {
       readRecent: async () => ({
         path: '/sessions/one/app.log',
@@ -25,7 +26,7 @@ export function platformRuntimeHostFixture(): PlatformRuntimeHost {
       },
       androidEmulator: {
         discover: async () => [],
-        launch: () => 1,
+        launch: async () => 1,
         terminate: async () => {},
       },
     },
@@ -44,7 +45,7 @@ export function platformRuntimeHostFixture(): PlatformRuntimeHost {
       stopRunnerSession: async () => {},
       hasLiveRunnerSession: async () => false,
       releaseSpeculativeRunner: async () => false,
-      scheduleRunnerIdleStop: () => {},
+      releaseRunnerOnClose: async () => {},
       prepareRunner: async () => ({ runner: {}, connectMs: 0, healthCheckMs: 0 }),
       applyRuntimeHints: async () => {},
       clearRuntimeHints: async () => {},
@@ -59,6 +60,10 @@ export function platformRuntimeHostFixture(): PlatformRuntimeHost {
         availability: async () => ({ available: true }),
         runRunner: async () => ({}),
         startSimulator: async () => {
+          throw new Error('unused');
+        },
+        physicalDeviceRecorder: async () => 'runner',
+        startUsbCapture: async () => {
           throw new Error('unused');
         },
         inspectProcess: async () => 'missing',

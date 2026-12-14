@@ -17,6 +17,7 @@ const device: DeviceInfo = {
   booted: true,
 };
 
+const INVENTORY = 'package:com.example.app\npackage:com.android.shell\n';
 const run = vi.fn();
 const dispose = vi.fn(async () => {});
 
@@ -38,6 +39,7 @@ function hostFixture(options: { bundletool?: boolean; bundletoolJar?: string } =
             executable: 'adb-install',
             args: [packagePath],
             replace: options.replace,
+            timeoutMs: options.timeoutMs,
           },
           signal,
         ),
@@ -72,9 +74,24 @@ test('constructs a signal-bound adb install in the Android package', async () =>
       executable: 'adb-install',
       args: ['/tmp/app.apk'],
       replace: true,
+      timeoutMs: 120_000,
     }),
     signal,
   );
+});
+
+test('the package inventory diff alone resolves nothing for a reinstall', async () => {
+  // The closest negative to install-artifact.test.ts's reinstall proof: the inventory is
+  // identical before and after, so the diff sees no new package and resolves nothing.
+  run.mockResolvedValue({ stdout: INVENTORY, stderr: '', exitCode: 0 });
+  const host = hostFixture();
+  const signal = new AbortController().signal;
+  await expect(
+    installAndroidArtifact(host, device, '/tmp/app.apk', undefined, signal),
+  ).resolves.toBeUndefined();
+  // The APK must really be reinstalled; the inventories resolve nothing even without it.
+  expect(run).toHaveBeenCalledWith(expect.objectContaining({ executable: 'adb-install' }), signal);
+  expect(run.mock.calls.filter(([request]) => request.executable === 'adb')).toHaveLength(2);
 });
 
 test('owns bundletool command construction and temporary output cleanup', async () => {
@@ -83,9 +100,14 @@ test('owns bundletool command construction and temporary output cleanup', async 
 
   await installAndroidArtifact(host, device, '/tmp/app.aab', 'com.example.app', signal);
 
-  expect(run.mock.calls.map(([request]) => request.args[0])).toEqual([
-    'build-apks',
-    'install-apks',
+  expect(
+    run.mock.calls.map(([request]) => ({
+      command: request.args[0],
+      timeoutMs: request.timeoutMs,
+    })),
+  ).toEqual([
+    { command: 'build-apks', timeoutMs: 120_000 },
+    { command: 'install-apks', timeoutMs: 120_000 },
   ]);
   expect(run.mock.calls.every(([, actualSignal]) => actualSignal === signal)).toBe(true);
   expect(dispose).toHaveBeenCalledOnce();
@@ -114,6 +136,7 @@ test('preserves missing-package uninstall and typed push extras', async () => {
   expect(run).toHaveBeenLastCalledWith(
     expect.objectContaining({
       args: expect.arrayContaining(['--es', 'title', 'Hello', '--ez', 'enabled', 'true']),
+      timeoutMs: 15_000,
     }),
     signal,
   );

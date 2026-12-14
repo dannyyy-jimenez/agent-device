@@ -13,10 +13,10 @@ import {
 } from './session-test-discovery.ts';
 import { runReplayTestAttempt } from './session-test-runtime.ts';
 import type {
+  ReplayTestShardContext,
   ReplayTestAttemptOutcome,
   ReplayTestExecutionDependencies,
-} from './session-test-types.ts';
-import type { ReplayTestShardContext } from './session-test-sharding.ts';
+} from '@agent-device/contracts/replay-test-execution';
 
 type ReplayTestCaseResult = Extract<ReplaySuiteTestResult, { status: 'passed' | 'failed' }>;
 type ReplayTestAttemptFailure = NonNullable<
@@ -142,7 +142,7 @@ async function runSingleReplayTestAttempt(
     attemptIndex,
   );
   const attemptArtifactsDir = path.join(context.testArtifactsDir, `attempt-${attempt}`);
-  prepareReplayTestAttemptArtifacts(entry.path, attemptArtifactsDir);
+  prepareReplayTestAttemptArtifacts(entry.path, attemptArtifactsDir, entry.sourceText);
   const attemptRequestId = buildReplayTestAttemptRequestId({
     requestId,
     suiteInvocationId,
@@ -267,6 +267,7 @@ function shouldStopReplayTestAttempts(
     outcome.status === 'passed' ||
     params.isCanceled() ||
     outcome.infrastructure ||
+    (outcome.status === 'failed' && outcome.stopRetries === true) ||
     attemptIndex >= params.retries
   );
 }
@@ -388,13 +389,21 @@ function buildReplayTestFailedResult(
     attempts: outcome.attempts,
     artifactsDir: context.testArtifactsDir,
     error,
-    ...(attemptOutcome?.status === 'failed' && attemptOutcome.infrastructure
-      ? { infrastructure: true as const }
-      : {}),
+    ...replayTestFailedAttemptFields(attemptOutcome),
+    ...replayTestShardResultMetadata(shard),
+  };
+}
+
+function replayTestFailedAttemptFields(
+  attemptOutcome: ReplayTestCaseOutcome['finalOutcome'],
+): Pick<ReplaySuiteTestFailed, 'warnings' | 'infrastructure' | 'snapshotDiagnostics'> {
+  const failed = attemptOutcome?.status === 'failed' ? attemptOutcome : undefined;
+  return {
+    ...(failed && failed.warnings.length > 0 ? { warnings: [...failed.warnings] } : {}),
+    ...(failed?.infrastructure ? { infrastructure: true as const } : {}),
     ...(attemptOutcome?.snapshotDiagnostics
       ? { snapshotDiagnostics: attemptOutcome.snapshotDiagnostics }
       : {}),
-    ...replayTestShardResultMetadata(shard),
   };
 }
 

@@ -5,9 +5,9 @@ export { makeSnapshotState } from '@agent-device/capture-kit/snapshot-state-fixt
 
 /**
  * Run budget for every property in the unit suite. Properties share the unit
- * slow-test budget (2.5s per file, see docs/agents/testing.md), so the count is
+ * slow-test budget (2.5s per test, scripts/vitest-slow-test-reporter.ts), so the count is
  * bounded here rather than per call site — raise it in one place, and only with
- * a measured file duration.
+ * a measured test duration.
  */
 export const PROPERTY_RUNS = 100;
 
@@ -22,6 +22,20 @@ export const scrollingContainerTypeArb = fc.constantFrom(
   'android.widget.ListView',
   'androidx.recyclerview.widget.RecyclerView',
 );
+
+export const pixelRectArb: fc.Arbitrary<Rect> = fc.record({
+  x: fc.integer({ min: -4000, max: 4000 }),
+  y: fc.integer({ min: -4000, max: 4000 }),
+  width: fc.integer({ min: 1, max: 8000 }),
+  height: fc.integer({ min: 1, max: 8000 }),
+});
+
+export const finiteRectArb: fc.Arbitrary<Rect> = fc.record({
+  x: fc.double({ noNaN: true, noDefaultInfinity: true }),
+  y: fc.double({ noNaN: true, noDefaultInfinity: true }),
+  width: fc.double({ min: 0, noNaN: true, noDefaultInfinity: true }),
+  height: fc.double({ min: 0, noNaN: true, noDefaultInfinity: true }),
+});
 
 export const distinctRectPairArb: fc.Arbitrary<{ ancestor: Rect; target: Rect }> = fc
   .record({

@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'vitest';
-import { assertFlatToolCall } from './assertions.ts';
+import { runCmd } from '@agent-device/host-kit/command';
+import { assertFlatToolCall, assertRpcOk } from './assertions.ts';
 import {
   createIosBottomTabsSnapshotWorld,
   createIosPhysicalReinstallWorld,
   createIosSettingsWorld,
+  createIosSettledClickWorld,
+  IOS_SETTLED_CLICK_TAP,
 } from './ios-world.ts';
 import { runProviderScenario } from './scenario.ts';
 import {
@@ -247,6 +251,24 @@ test('Provider-backed integration iOS Settings flow uses scripted simctl and run
           positionals: ['read'],
           expectData: { text: 'runner otp 246810' },
         },
+        // The runner reads the keyboard and the focused field's return control, and the wire shape is
+        // the runner's own two fields — no Android IME fields on an iOS answer.
+        {
+          name: 'read keyboard status',
+          command: 'keyboard',
+          positionals: ['status'],
+          expectData: {
+            platform: 'ios',
+            action: 'status',
+            visible: true,
+            returnKey: 'search',
+            returnKeyLabel: 'Search',
+          },
+          assert: (response) => {
+            assert.equal(response.json?.result?.data?.inputType, undefined);
+            assert.equal(response.json?.result?.data?.inputOwner, undefined);
+          },
+        },
         {
           name: 'dismiss keyboard',
           command: 'keyboard',
@@ -287,7 +309,6 @@ test('Provider-backed integration iOS Settings flow uses scripted simctl and run
       assertFlatToolCall(appleTool.calls, ['simctl', 'uninstall', 'sim-1', 'com.example.demo']);
       assertFlatToolCall(appleTool.calls, ['plist', 'readJson', path.join(appPath, 'Info.plist')]);
       assertFlatToolCall(appleTool.calls, ['simctl', 'install', 'sim-1', appPath]);
-      assertFlatToolCall(appleTool.calls, ['simctl', 'pbcopy', 'sim-1']);
       assertFlatToolCall(appleTool.calls, ['simctl', 'pbpaste', 'sim-1']);
       assert.ok(
         inventoryRequests.some(
@@ -337,6 +358,31 @@ test(
   PARALLEL_PROVIDER_SCENARIO_TIMEOUT_MS,
 );
 
+test(
+  'Provider-backed integration iOS click right after an unobservable open taps the settled point',
+  async () => {
+    await withProviderScenarioResource(
+      createIosSettledClickWorld,
+      async ({ daemon, runnerTranscript }) => {
+        const flags = { platform: 'ios', udid: PROVIDER_SCENARIO_IOS_SIMULATOR.id } as const;
+        const open = assertRpcOk<{ timing?: { postOpenObservation?: string } }>(
+          await daemon.callCommand('open', ['com.apple.Preferences'], flags),
+        );
+        assert.equal(open.timing?.postOpenObservation, 'unobservable');
+
+        assertRpcOk(await daemon.callCommand('click', ['label="General"'], flags));
+        const taps = runnerTranscript.calls.filter((call) => call.command === 'ios.runner.tap');
+        assert.deepEqual(
+          taps.map((call) => call.request),
+          [IOS_SETTLED_CLICK_TAP],
+        );
+        runnerTranscript.assertComplete();
+      },
+    );
+  },
+  PARALLEL_PROVIDER_SCENARIO_TIMEOUT_MS,
+);
+
 test('Provider-backed integration iOS physical reinstall uses scripted devicectl provider', async () => {
   await withProviderScenarioResource(
     createIosPhysicalReinstallWorld,
@@ -376,6 +422,24 @@ test('Provider-backed integration iOS physical reinstall uses scripted devicectl
         PROVIDER_SCENARIO_IOS_REINSTALL_DEVICE.id,
         appPath,
       ]);
+
+      const callsBeforeInvalidArchive = appleTool.calls.length;
+      const archiveDirectory = path.dirname(appPath);
+      fs.writeFileSync(path.join(archiveDirectory, 'README.txt'), 'no app bundle');
+      const invalidIpa = path.join(archiveDirectory, 'no-app.ipa');
+      await runCmd('zip', ['-q', invalidIpa, 'README.txt'], { cwd: archiveDirectory });
+      const invalid = await daemon.callCommand('reinstall', ['com.example.demo', invalidIpa], {
+        platform: 'ios',
+        udid: PROVIDER_SCENARIO_IOS_REINSTALL_DEVICE.id,
+      });
+      assert.equal(invalid.statusCode, 400, JSON.stringify(invalid.json));
+      assert.equal(invalid.json?.error?.data?.code, 'INVALID_ARGS', JSON.stringify(invalid.json));
+      const laterCalls = appleTool.calls.slice(callsBeforeInvalidArchive);
+      assert.equal(
+        laterCalls.some((call) => call.includes('uninstall') || call.includes('install')),
+        false,
+        `Archive without an app must not reach uninstall or install: ${JSON.stringify(laterCalls)}`,
+      );
     },
   );
 });

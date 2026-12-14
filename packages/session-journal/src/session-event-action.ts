@@ -3,7 +3,12 @@ import { CLICK_BUTTONS } from '@agent-device/contracts/click-button';
 import { SWIPE_PATTERNS } from '@agent-device/contracts/scroll-gesture';
 import { RECORDING_SCOPE_VALUES } from '@agent-device/contracts/recording';
 import { SESSION_SURFACES, type SessionAction } from '@agent-device/contracts/session';
-import { DEVICE_TARGETS, PLATFORM_SELECTORS, PUBLIC_PLATFORMS } from '@agent-device/kernel/device';
+import {
+  BOOT_PICK_POLICIES,
+  DEVICE_TARGETS,
+  PLATFORM_SELECTORS,
+  PUBLIC_PLATFORMS,
+} from '@agent-device/kernel/device';
 import { INTERNAL_COMMANDS, PUBLIC_COMMANDS } from '@agent-device/command-registry/catalog';
 import { commandSupportsSettleObservation } from '@agent-device/command-registry/registry';
 import {
@@ -89,7 +94,7 @@ function buildIdentityActionDetails(action: SessionAction): Record<string, unkno
 function buildObservationActionDetails(action: SessionAction): Record<string, unknown> {
   const result = action.result ?? {};
   if (action.command === PUBLIC_COMMANDS.snapshot) {
-    return Array.isArray(result.nodes) ? { nodeCount: result.nodes.length } : {};
+    return compactDetails({ nodeCount: readNumber(result.nodeCount) });
   }
   if (
     action.command !== PUBLIC_COMMANDS.wait &&
@@ -349,6 +354,7 @@ const SAFE_ACTION_FLAG_SPECS: Record<string, SafeFlagSpec> = {
   },
   [PUBLIC_COMMANDS.boot]: {
     booleans: [{ source: 'headless' }],
+    enums: [{ source: 'pick', values: BOOT_PICK_POLICIES }],
   },
   [PUBLIC_COMMANDS.close]: {
     booleans: [{ source: 'shutdown' }],
@@ -356,7 +362,7 @@ const SAFE_ACTION_FLAG_SPECS: Record<string, SafeFlagSpec> = {
 };
 
 function buildSafeActionFlags(action: SessionAction): Record<string, unknown> | undefined {
-  const flags = (action.flags ?? {}) as Record<string, unknown>;
+  const flags = action.flags as Record<string, unknown>;
   const safeFlags: Record<string, unknown> = {};
   const commandFlagSpec = Object.hasOwn(SAFE_ACTION_FLAG_SPECS, action.command)
     ? SAFE_ACTION_FLAG_SPECS[action.command]

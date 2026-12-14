@@ -1,9 +1,11 @@
 import type { DeviceInfo } from '@agent-device/kernel/device';
-import { AppError } from '@agent-device/kernel/errors';
+import { AppError, discloseDispatchAfterSteps } from '@agent-device/kernel/errors';
 import type { Point } from '@agent-device/kernel/snapshot';
+import type { ElementTextTarget } from './element-text-target.ts';
 import {
   localInteractorSource,
   providerInteractorSource,
+  requireInteractorMethod,
   type LocalInteractorOperationResolver,
   type ProviderInteractorOperationResolver,
 } from './interactor-operation-binding.ts';
@@ -42,6 +44,7 @@ export type FillPointInput = TouchExecutionInput &
     text: string;
     delayMs: number;
     allowNonHittableCoordinateFallback: boolean;
+    target?: ElementTextTarget;
   }>;
 export type FillRefInput = TouchExecutionInput &
   Readonly<{ ref: string; text: string; delayMs: number }>;
@@ -115,7 +118,7 @@ export function touchRuntimeOperationFacts(
 }
 
 /** Both hover legs answer with the same redirection to longpress when they are refused. */
-function withHoverRefusalHint(fact: RuntimeOperationFact): RuntimeOperationFact {
+export function withHoverRefusalHint(fact: RuntimeOperationFact): RuntimeOperationFact {
   return fact.available
     ? fact
     : Object.freeze({ ...fact, hint: fact.hint ?? HOVER_UNAVAILABLE_HINT });
@@ -136,6 +139,8 @@ function bindTouch(
     return await resolveInteractor(runnerContext(input, signal));
   };
   const tapPoint = async (input: TapPointInput) => {
+    signal.throwIfAborted();
+    requireAdmittedHold(input.options, facts.longPressPoint);
     const interactor = await interactorFor(input);
     if (input.options.button !== 'primary' && interactor.alternateClick) {
       return await interactor.alternateClick(input.point, input.options.button);
@@ -147,18 +152,17 @@ function bindTouch(
   };
   const hoverPoint = async (input: HoverPointInput) => {
     const interactor = await interactorFor(input);
-    if (!interactor.hover) {
-      throw new AppError(
-        'UNSUPPORTED_OPERATION',
-        'Bound runtime advertised hover without an interactor.',
-      );
-    }
-    return await interactor.hover(input.point.x, input.point.y);
+    return await requireInteractorMethod(interactor.hover, 'hoverPoint').call(
+      interactor,
+      input.point.x,
+      input.point.y,
+    );
   };
   const fillPoint = async (input: FillPointInput) => {
     const interactor = await interactorFor(input);
     return await interactor.fill(input.point.x, input.point.y, input.text, input.delayMs, {
       allowNonHittableCoordinateFallback: input.allowNonHittableCoordinateFallback,
+      ...(input.target ? { target: input.target } : {}),
     });
   };
   return Object.freeze({
@@ -167,8 +171,10 @@ function bindTouch(
       ? {
           tapRef: async (input: TapRefInput) => {
             const interactor = await interactorFor(input);
-            if (interactor.tapRef) return await interactor.tapRef(input.ref);
-            return missingAdvertisedOperation('tapRef');
+            return await requireInteractorMethod(interactor.tapRef, 'tapRef').call(
+              interactor,
+              input.ref,
+            );
           },
         }
       : {}),
@@ -185,8 +191,10 @@ function bindTouch(
       ? {
           hoverRef: async (input: HoverRefInput) => {
             const interactor = await interactorFor(input);
-            if (interactor.hoverRef) return await interactor.hoverRef(input.ref);
-            return missingAdvertisedOperation('hoverRef');
+            return await requireInteractorMethod(interactor.hoverRef, 'hoverRef').call(
+              interactor,
+              input.ref,
+            );
           },
         }
       : {}),
@@ -195,9 +203,12 @@ function bindTouch(
       ? {
           fillRef: async (input: FillRefInput) => {
             const interactor = await interactorFor(input);
-            if (interactor.fillRef)
-              return await interactor.fillRef(input.ref, input.text, input.delayMs);
-            return missingAdvertisedOperation('fillRef');
+            return await requireInteractorMethod(interactor.fillRef, 'fillRef').call(
+              interactor,
+              input.ref,
+              input.text,
+              input.delayMs,
+            );
           },
         }
       : {}),
@@ -205,20 +216,43 @@ function bindTouch(
       ? {
           tapElementSelector: async (input: TapElementSelectorInput) => {
             const interactor = await interactorFor(input);
-            if (interactor.tapElementSelector)
-              return await interactor.tapElementSelector(input.selector);
-            return missingAdvertisedOperation('tapElementSelector');
+            return await requireInteractorMethod(
+              interactor.tapElementSelector,
+              'tapElementSelector',
+            ).call(interactor, input.selector);
           },
         }
       : {}),
   });
 }
 
-function missingAdvertisedOperation(name: string): never {
-  throw new AppError(
-    'UNSUPPORTED_OPERATION',
-    `Bound runtime advertised ${name} without an interactor.`,
-  );
+/**
+ * Two shapes of a point press ask for more than the shared series can compose. A hold is a capability
+ * an owner states with its `longPressPoint` cell, so `press --hold` is refused by the same fact that
+ * refuses `longpress`, carrying the owner's reason and hint.
+ */
+function requireAdmittedHold(options: PressPointOptions, fact: RuntimeOperationFact): void {
+  if (options.holdMs <= 0 || fact.available) return;
+  throw new AppError('UNSUPPORTED_OPERATION', 'press-and-hold is not supported by this runtime.', {
+    reason: fact.reason,
+    ...(fact.hint === undefined ? {} : { hint: fact.hint }),
+  });
+}
+
+/**
+ * A fused double-click is the one press shape no fact can state: facts speak per operation, and no
+ * command names a double-tap operation. The interactor member is the owner's only claim, so an absent
+ * one is a capability it declines — where an absent alert member is an ownership bug, because the
+ * alert leg's operation was admitted and this shape never was.
+ */
+function requireDoubleTapMechanic(interactor: Interactor): NonNullable<Interactor['doubleTap']> {
+  if (interactor.doubleTap) return interactor.doubleTap;
+  throw new AppError('UNSUPPORTED_OPERATION', 'double-tap is not supported by this runtime.', {
+    // Checked against the PLATFORM_RUNTIME_REASONS row type: a value import of platform-runtime.ts
+    // would grow this module's eager closure.
+    reason: 'owner-capability-missing' satisfies RuntimeOperationUnavailability['reason'],
+    hint: 'This runtime drives single presses; use --count to repeat them.',
+  });
 }
 
 async function executeGenericPress(
@@ -233,20 +267,35 @@ async function executeGenericPress(
       `Bound runtime does not implement ${options.button} click.`,
     );
   }
+  const doubleTap = options.doubleTap ? requireDoubleTapMechanic(interactor) : undefined;
   let first: Record<string, unknown> | void = undefined;
-  for (let index = 0; index < options.count; index += 1) {
-    const [dx, dy] = pressJitter(index, options.jitterPx);
-    const result = options.doubleTap
-      ? await interactor.doubleTap(point.x + dx, point.y + dy)
-      : options.holdMs > 0
-        ? await interactor.longPress(point.x + dx, point.y + dy, options.holdMs)
-        : await interactor.tap(point.x + dx, point.y + dy);
-    first ??= result;
-    if (index < options.count - 1 && options.intervalMs > 0) {
-      await pause(options.intervalMs);
+  let dispatchedPresses = 0;
+  try {
+    for (let index = 0; index < options.count; index += 1) {
+      const [dx, dy] = pressJitter(index, options.jitterPx);
+      const result = await pressOnce(interactor, doubleTap, point.x + dx, point.y + dy, options);
+      dispatchedPresses += 1;
+      first ??= result;
+      if (index < options.count - 1 && options.intervalMs > 0) {
+        await pause(options.intervalMs);
+      }
     }
+  } catch (error) {
+    throw discloseDispatchAfterSteps(error, dispatchedPresses);
   }
   return first;
+}
+
+async function pressOnce(
+  interactor: Interactor,
+  doubleTap: NonNullable<Interactor['doubleTap']> | undefined,
+  x: number,
+  y: number,
+  options: PressPointOptions,
+): Promise<Record<string, unknown> | void> {
+  if (doubleTap) return await doubleTap.call(interactor, x, y);
+  if (options.holdMs > 0) return await interactor.longPress(x, y, options.holdMs);
+  return await interactor.tap(x, y);
 }
 
 const PRESS_JITTER = [

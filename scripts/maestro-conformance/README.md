@@ -97,10 +97,10 @@ failure, not a pass.
   teeth (`invalid/`). To add a flow: drop the `.yaml` in, add a note to `NOTES`
   in `build-manifest.mjs`, and regenerate.
 - [`fixtures/`](./fixtures) — the generated, checked-in layer-1/layer-2 captures.
-- `packages/maestro/src/internal/conformance-normalize.ts` and
-  `conformance-selector-projection.ts` — package-private canonical projection and selector model.
-- `packages/maestro/test/conformance/` — the deterministic verifier, declared divergences,
-  package-private harness, shared fixture seal, and layer-3 differential scenarios. Keeping this
+- `packages/maestro/test/conformance/` — the canonical projection and selector model
+  (`conformance-normalize.ts`, `conformance-selector-projection.ts`), deterministic verifier,
+  declared divergences, package-private harness, shared fixture seal, and layer-3 differential
+  scenarios. Keeping this
   code under package tests prevents parser/canonicalization tooling from widening the production
   facade; regeneration imports the same package-owned seal implementation.
 - [`regenerate.mjs`](./regenerate.mjs) — SHA-verifies the jars, rebuilds the
@@ -147,7 +147,11 @@ Runs scheduled on the `conformance-differential` workflow, and on demand via
 
 The workflow builds and installs the fixture app, verifies its bundle id, pins
 the Maestro CLI to the same version as layers 1-2, and passes `--maestro` so the
-flow routes through the compat engine.
+flow routes through the compat engine. The pin check runs
+[`verify-cli-version.mjs`](./verify-cli-version.mjs): it fails unless
+`maestro --version` exits 0 and its last semver in stdout equals the pin, and it keeps the
+probe's exit, stdout and stderr as bounded diagnostics so a failure names its cause
+(#4455).
 
 The built `.app` is **cached** (keyed on the app's sources, its dependency graph,
 the iOS runtime, and the Xcode version), because building it costs ~22 minutes

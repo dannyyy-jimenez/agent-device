@@ -1,23 +1,23 @@
 import path from 'node:path';
+import type { PlatformHost } from 'agent-device/plugins';
+import type { EnvMap } from '@agent-device/kernel/source-value';
 import { uniqueStrings } from '@agent-device/kernel/collections';
-import { emitDiagnostic } from '@agent-device/host-kit/diagnostics';
 import { hostFileStatSync, readHostDirectorySync } from '@agent-device/host-kit/host-file';
-import {
-  hostEnvironment,
-  type OwnedProcessRecordStore,
-  reapOwnedProcessRecordsAtStartup,
-} from '@agent-device/host-kit/process';
+import type { OwnedProcessRecordStore } from '@agent-device/host-kit/process';
+import type { DiagnosticEventInput } from '@agent-device/host-kit/diagnostics';
 
+import { agentBrowserFleetOf } from './agent-browser-fleet.ts';
 import type { AgentBrowserToolStatus } from './agent-browser-tool.ts';
+import {
+  MANAGED_WEB_BROWSER_PROCESS_PURPOSE,
+  managedWebBrowserProcessRecordIsDead,
+} from './agent-browser-process-record.ts';
 import type { AgentBrowserProcessSummary } from './agent-browser-process-record.ts';
 export {
   agentBrowserChromeLaunchMarker,
   appendAgentDeviceChromeArgs,
   inspectManagedAgentBrowserProcesses,
-  matchAgentBrowserChromeProcess,
-  recordManagedAgentBrowserProcesses,
   summarizeAgentBrowserProcesses,
-  summarizeManagedAgentBrowserProcesses,
 } from './agent-browser-process-record.ts';
 export type { AgentBrowserProcessSummary } from './agent-browser-process-record.ts';
 
@@ -39,8 +39,16 @@ export type AgentBrowserCleanupResult = AgentBrowserProcessSummary & {
 };
 
 export type AgentBrowserCleanupOptions = {
+  /** The caller's host: its environment carries the idle-timeout overrides. */
+  env: Readonly<EnvMap>;
+  /** Where the reap is reported: the host the plugin was set up with. */
+  emitDiagnostic(event: DiagnosticEventInput): void;
+  /** The host that reads and stops the recorded processes: the plugin was set up with it. */
+  processes: PlatformHost['processes'];
   openWebSessionNames?: readonly string[];
   ownedProcessRecords?: OwnedProcessRecordStore;
+  /** Only the caller's pending open is excluded when checking this session for browser ownership. */
+  startingSession?: string;
 };
 
 const providerStartupCleanupAttempts = new Map<string, number>();
@@ -56,7 +64,7 @@ export function resolveAgentBrowserIdleTimeoutMs(env: NodeJS.ProcessEnv): number
 export async function cleanupManagedAgentBrowserOrphans(
   status: AgentBrowserToolStatus,
   reason: 'daemon-startup' | 'provider-startup',
-  options: AgentBrowserCleanupOptions = {},
+  options: AgentBrowserCleanupOptions,
 ): Promise<AgentBrowserCleanupResult> {
   const openWebSessionNames = uniqueStrings(
     (options.openWebSessionNames ?? []).filter((value) => value.length > 0),
@@ -65,46 +73,62 @@ export async function cleanupManagedAgentBrowserOrphans(
     return skippedCleanupResult('open-web-session', { openWebSessionNames });
   }
 
-  const idleTimeoutMs = resolveAgentBrowserIdleTimeoutMs(hostEnvironment());
+  const idleTimeoutMs = resolveAgentBrowserIdleTimeoutMs(options.env);
   const latestActivityMs = readLatestManagedBrowserActivityMs(status);
   if (latestActivityMs !== undefined && Date.now() - latestActivityMs < idleTimeoutMs) {
     return skippedCleanupResult('recent-browser-activity', { idleTimeoutMs, latestActivityMs });
   }
   const store = options.ownedProcessRecords;
   if (!store) return emptyCleanupResult();
-  const reaped = await reapOwnedProcessRecordsAtStartup(store, {
-    openWebSessionNames,
-    purposes: ['managed-web-browser'],
-    termTimeoutMs: WEB_BROWSER_REAP_TERM_TIMEOUT_MS,
-    killTimeoutMs: WEB_BROWSER_REAP_KILL_TIMEOUT_MS,
-  });
-  const signalPids = [...reaped.terminatedPids];
-  if (reaped.inspected > 0) {
-    emitDiagnostic({
-      level: 'warn',
-      phase: 'web_agent_browser_orphan_cleanup',
-      data: {
-        reason,
-        count: reaped.inspected,
-        pids: [...reaped.inspectedPids],
-        signalPids,
-        ownershipLostPids: [...reaped.ownershipLostPids],
-        stateDir: status.stateDir,
-        installDir: status.installDir,
-      },
+  const fleet = agentBrowserFleetOf(store);
+  return await fleet.updateRecord(async () => {
+    if (
+      fleet.sessions().length > 0 &&
+      (await managedWebBrowserProcessRecordIsDead(store, options.processes))
+    ) {
+      fleet.evictLaunched();
+    }
+    const fleetSessions = fleet.sessions(options.startingSession);
+    if (fleetSessions.length > 0) {
+      return skippedCleanupResult('open-web-session', { openWebSessionNames: [...fleetSessions] });
+    }
+    // The host reaps: it owns the record store, and the identity reads and signals the stop makes
+    // have to answer for the request's environment and exec trace, not the plugin bundle's.
+    const reaped = await options.processes.reapOwnedRecords(store, {
+      openWebSessionNames,
+      purposes: [MANAGED_WEB_BROWSER_PROCESS_PURPOSE],
+      termTimeoutMs: WEB_BROWSER_REAP_TERM_TIMEOUT_MS,
+      killTimeoutMs: WEB_BROWSER_REAP_KILL_TIMEOUT_MS,
     });
-  }
-  return {
-    count: reaped.inspected,
-    pids: [...reaped.inspectedPids],
-    processes: [],
-    signalPids,
-  };
+    const signalPids = [...reaped.terminatedPids];
+    if (reaped.inspected > 0) {
+      options.emitDiagnostic({
+        level: 'warn',
+        phase: 'web_agent_browser_orphan_cleanup',
+        data: {
+          reason,
+          count: reaped.inspected,
+          pids: [...reaped.inspectedPids],
+          signalPids,
+          unconfirmedPids: [...reaped.unconfirmedPids],
+          survivedPids: [...reaped.survivedPids],
+          stateDir: status.stateDir,
+          installDir: status.installDir,
+        },
+      });
+    }
+    return {
+      count: reaped.inspected,
+      pids: [...reaped.inspectedPids],
+      processes: [],
+      signalPids,
+    };
+  });
 }
 
 export async function cleanupManagedAgentBrowserOrphansForProviderStartup(
   status: AgentBrowserToolStatus,
-  options: AgentBrowserCleanupOptions = {},
+  options: AgentBrowserCleanupOptions,
 ): Promise<AgentBrowserCleanupResult | undefined> {
   const now = Date.now();
   const key = path.resolve(status.stateDir);

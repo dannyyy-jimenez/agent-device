@@ -1,87 +1,51 @@
 // The typed-flags request from contracts/, not the daemon's server-side refinement: these
 // descriptors read `command`, `positionals` and `flags` and never touch `internal`.
-import type { DispatchedCommand } from '@agent-device/contracts/command';
-import type {
-  RuntimeUseStep,
-  RuntimeUseStepSelector,
-} from '@agent-device/contracts/command-platform-execution';
-import type { RefFrameEffect } from '@agent-device/contracts/replay';
+import type { CommandFlags, DispatchedCommand } from '@agent-device/contracts/command';
+import type { DispatchDisclosure } from '@agent-device/kernel/errors';
+import type { RuntimeUseStepSelector } from '@agent-device/contracts/command-platform-execution';
+import { checkFindArgs, isReadOnlyFindAction } from '@agent-device/selectors';
 import {
-  checkFindArgs,
-  isReadOnlyFindAction,
-  parseFindArgs,
-  type FindAction,
-} from '@agent-device/selectors';
-import { resolveWaitBudgetMs } from './wait-positionals.ts';
+  findRecordingEffect,
+  HOST_PLATFORM_EXECUTION,
+  NO_PLATFORM_EXECUTION,
+  readDeclaredPlatformExecution,
+  resolveDeferredProviderAppCatalogLeaseAdmissionExemption,
+} from './descriptor-request-policy.ts';
+import { DEFAULT_TIMEOUT_POLICY } from './timeout-policy.ts';
 import {
-  DEFAULT_TIMEOUT_POLICY,
-  INSTALL_REQUEST_TIMEOUT_MS,
-  LEASE_ALLOCATE_REQUEST_TIMEOUT_MS,
-  PREPARE_REQUEST_TIMEOUT_MS,
-} from './timeout-policy.ts';
-import { resolvePostActionObservationSupport } from './post-action-observation.ts';
+  ADMISSION_AND_LOCK_EXEMPT,
+  REQUEST_EXECUTION_EXEMPT,
+  allowAnyDeviceSessionless,
+  ownerFilesEnabled,
+  type RawCommandDescriptor,
+} from './descriptor-traits.ts';
+import {
+  LEASE_ALLOCATE_TIMEOUT_POLICY,
+  LEASE_TIMEOUT_POLICY,
+  PRESERVE_DAEMON_TIMEOUT_POLICY,
+} from './descriptor-timeout-policies.ts';
+import { SESSION_OPERATION_COMMAND_DESCRIPTORS } from './descriptors/session-operations.ts';
+import { DEVICE_OPERATION_COMMAND_DESCRIPTORS } from './descriptors/device-operations.ts';
+import { LOCAL_CLI_COMMAND_DESCRIPTORS } from './descriptors/local-cli.ts';
 import type { PostActionObservationSupport } from './post-action-observation.ts';
-import type { DaemonCommandDescriptor } from './daemon-command-descriptor.ts';
-import {
-  deployAppUse,
-  readyMaterializeAndDeployAppUse,
-  readySendPushNotificationUse,
-} from '@agent-device/contracts/app-deployment-runtime-plan';
-import {
-  closeApplicationRuntimePlanUses,
-  openApplicationRuntimePlanUses,
-  prepareAppleRunnerRuntimeUse,
-  runtimeCommandRuntimePlanUses,
-} from '@agent-device/contracts/application-lifecycle-runtime-plan';
-import { appLogRuntimePlanUses } from '@agent-device/contracts/logs-runtime-plan';
-import { audioRuntimePlanUses } from '@agent-device/contracts/audio-runtime-plan';
-import { networkDumpUse } from '@agent-device/contracts/network-runtime-plan';
 import { inventoryUse } from '@agent-device/contracts/platform-module';
 import {
-  alertRuntimePlanUses,
-  appEventRuntimeUse,
   appStateRuntimeUses,
-  appSwitcherRuntimeUse,
   appsRuntimeUse,
-  backRuntimeUse,
-  clickRuntimeUses,
-  clipboardRuntimePlanUses,
-  deviceBootRuntimeUses,
-  fillRuntimeUses,
   findRuntimeIntent,
   findRuntimePlanUses,
-  focusRuntimeUse,
-  gestureRuntimePlanUses,
-  gestureViewportRuntimeUse,
-  homeRuntimeUse,
-  hoverRuntimeUses,
-  keyboardRuntimePlanUses,
-  longPressRuntimeUses,
-  orientationRuntimeUse,
-  perfRuntimePlanUses,
-  pressRuntimeUses,
   resolveSelectorCaptureRuntimePlan,
   resolveSnapshotRuntimePlan,
-  screenshotRuntimePlanUses,
-  scrollRuntimePlanUses,
-  selectorCaptureRuntimePlanUses,
-  selectorTextCaptureRuntimePlanUses,
-  settingsRuntimeUse,
-  shutdownTargetUse,
   snapshotRuntimePlanUses,
-  swipeRuntimePlanUses,
-  tapPointUse,
-  tvRemoteRuntimeUse,
-  typeTextRuntimeUse,
-  viewportRuntimeUse,
-  waitSelectorCaptureRuntimePlanUses,
+  auditRuntimePlanUses,
+  deviceBootRuntimeUses,
+  shutdownTargetUse,
 } from '@agent-device/contracts/platform-runtime-operations';
 import { assertRecordRuntimeExecution } from '@agent-device/contracts/record-runtime-execution';
-import { screenRecordingRuntimePlanUses } from '@agent-device/contracts/screen-recording-runtime-plan';
-import { readDeclaredPlatformExecution } from './platform-execution-entry.ts';
 import type {
   CommandCatalogGroup,
   CommandDescriptor,
+  CompositeResourceTrait,
   CommandFrameworkTier,
   DeviceClaimPolicy,
   RecordingEffect,
@@ -89,16 +53,6 @@ import type {
   CommandTimeoutPolicy,
   TargetIdentityVerification,
 } from './types.ts';
-
-// `platformExecution` stays REQUIRED here (ADR 0019 §6): a raw descriptor that omits it
-// is a compile error, and {@link readDeclaredPlatformExecution} is the matching runtime gate.
-type RawCommandDescriptorShape<T> = T extends CommandDescriptor
-  ? Omit<T, 'mcpExposed'> & {
-      mcpExposed?: boolean;
-      ownerFiles?: readonly [string, ...string[]];
-    }
-  : never;
-type RawCommandDescriptor = RawCommandDescriptorShape<CommandDescriptor>;
 
 type RawCommandCatalogGroup<T> = T extends { catalog: { group: infer Group } } ? Group : never;
 
@@ -132,7 +86,7 @@ export type DescriptorCatalogRecord<Group extends CommandCatalogGroup> = {
 
 /**
  * The literal union of every command whose `daemon.route` is `'session'`.
- * Drives `SESSION_COMMAND_HANDLER_IMPLS` in `src/daemon/handlers/session.ts`: adding a
+ * Drives `SESSION_COMMAND_HANDLER_IMPLS` in `packages/daemon/src/sessions/handlers/session.ts`: adding a
  * session-routed descriptor without a matching handler table entry is a compile error rather
  * than a runtime routing gap caught only by `expectHandlerResponse`.
  */
@@ -146,301 +100,13 @@ export type DescriptorSessionRouteCommandName =
       : never
     : never;
 
-/**
- * The literal union of every command the daemon routes. A command that never reaches a
- * daemon route cannot be the target of a request, so this is the type a caller building
- * one must name — an unregistered or CLI-only target is a compile error rather than a
- * string the receiver rejects at runtime.
- */
-export type DescriptorDaemonRouteCommandName =
-  Extract<(typeof commandDescriptors)[number], { daemon: object }> extends infer Descriptor
-    ? Descriptor extends { name: infer Name extends string }
-      ? Name
-      : never
-    : never;
-
 // ---------------------------------------------------------------------------
-// Daemon request-policy trait bundles — copied VERBATIM from
-// src/daemon/daemon-command-registry.ts (DAEMON_COMMAND_DESCRIPTORS).
-// ---------------------------------------------------------------------------
-
-const ADMISSION_AND_LOCK_EXEMPT = {
-  leaseAdmissionExempt: true,
-  sessionExecutionLockExempt: true,
-} as const;
-
-const REQUEST_EXECUTION_EXEMPT = {
-  leaseAdmissionExempt: true,
-  sessionExecutionLockExempt: true,
-  selectorValidationExempt: true,
-} as const;
-
-const allowAnyDeviceSessionless = (): boolean => true;
-
-const isRecordingStartRequest = (req: DispatchedCommand): boolean =>
-  (req.positionals?.[0] ?? '').toLowerCase() === 'start';
-
-const isShardedTestRequest = (req: DispatchedCommand): boolean =>
-  req.command === 'test' &&
-  (typeof req.flags?.shardAll === 'number' || typeof req.flags?.shardSplit === 'number');
-
-// #2016: a plain `close` (no app-target positional) has nothing to close via
-// flags, so it's the only close shape eligible for the sessionless
-// no-lease-anywhere admission bypass in request-admission.ts. `close <app>`
-// resolves its device straight from flags when there's no session and must
-// stay behind full lease/tenant admission.
-const resolvePlainCloseLeaseAdmissionExemption = (
-  req: DispatchedCommand,
-): { kind: 'unconditional' } | undefined =>
-  (req.positionals?.length ?? 0) === 0 ? { kind: 'unconditional' } : undefined;
-
-const resolveDeferredProviderAppCatalogLeaseAdmissionExemption: NonNullable<
-  DaemonCommandDescriptor['sessionlessLeaseAdmissionExemption']
-> = (req) => {
-  const provider = req.flags?.leaseProvider;
-  return req.flags?.leaseId === undefined &&
-    typeof provider === 'string' &&
-    (req.flags?.platform === 'android' || req.flags?.platform === 'ios')
-    ? { kind: 'provider-app-catalog', provider }
-    : undefined;
-};
-
-// ADR 0014 request-sensitive ref-frame resolvers. The action is the leading
-// positional (see keyboard/alert daemon writers in src/commands/system/index.ts
-// and src/commands/capture/alert.ts). Only the read-only status probes preserve
-// the frame; every mutating subaction crosses a device side effect.
-//
-// keyboard actions are status/get/dismiss/enter/return (src/commands/system/
-// runtime/system.ts): status/get inspect, while dismiss hides the keyboard and
-// enter/return dispatch a real return key. Anything other than a read is
-// classified may-invalidate (the honest superset for unknown subactions).
-const KEYBOARD_READ_ONLY_ACTIONS = new Set(['status', 'get']);
-const keyboardRefFrameEffect = (req: DispatchedCommand): RefFrameEffect =>
-  readOnlySubactionRefFrameEffect(req, KEYBOARD_READ_ONLY_ACTIONS, 'status');
-
-// alert actions are get/wait/accept/dismiss: get/wait read, accept/dismiss act.
-const ALERT_READ_ONLY_ACTIONS = new Set(['get', 'wait']);
-const alertRefFrameEffect = (req: DispatchedCommand): RefFrameEffect =>
-  readOnlySubactionRefFrameEffect(req, ALERT_READ_ONLY_ACTIONS, 'get');
-
-const keyboardRecordingEffect = (req: DispatchedCommand): RecordingEffect =>
-  readOnlySubactionRecordingEffect(req, KEYBOARD_READ_ONLY_ACTIONS, 'status');
-
-const alertRecordingEffect = (req: DispatchedCommand): RecordingEffect =>
-  readOnlySubactionRecordingEffect(req, ALERT_READ_ONLY_ACTIONS, 'get');
-
-const findRecordingEffect = (req: DispatchedCommand): RecordingEffect => {
-  try {
-    return isReadOnlyFindAction(parseFindArgs(req.positionals ?? []).action)
-      ? 'observes-app'
-      : 'mutates-app';
-  } catch {
-    // Invalid requests never record, but classify the unknown shape conservatively.
-    return 'mutates-app';
-  }
-};
-
-const clipboardRecordingEffect = (req: DispatchedCommand): RecordingEffect =>
-  readOnlySubactionRecordingEffect(req, new Set(['read']), '');
-
-function readOnlySubactionRefFrameEffect(
-  req: DispatchedCommand,
-  readOnlyActions: ReadonlySet<string>,
-  defaultAction: string,
-): RefFrameEffect {
-  return readOnlyActions.has((req.positionals?.[0] ?? defaultAction).toLowerCase())
-    ? 'preserve'
-    : 'may-invalidate';
-}
-
-function readOnlySubactionRecordingEffect(
-  req: DispatchedCommand,
-  readOnlyActions: ReadonlySet<string>,
-  defaultAction: string,
-): RecordingEffect {
-  return readOnlyActions.has((req.positionals?.[0] ?? defaultAction).toLowerCase())
-    ? 'observes-app'
-    : 'mutates-app';
-}
-
-const NO_PLATFORM_EXECUTION = { kind: 'none' } as const;
-// Host-scoped platform work (ADR 0019): the descriptor consumes a neutral typed host service and
-// binds no device runtime of its own.
-const HOST_PLATFORM_EXECUTION = { kind: 'host' } as const;
-
-/**
- * The daemon/recording traits every generic-route mutating command shares. The legacy execution
- * pair it was split from (`dispatch`/`capability`) is gone: `scroll` was its last consumer, and
- * R53 migrated it, so every generic-route mutating command now spreads this alone.
- */
-const GENERIC_MUTATING_COMMAND_TRAITS = {
-  recordsSessionAction: true,
-  recordingEffect: 'mutates-app',
-  deviceClaimPolicy: 'require-owner',
-  daemon: {
-    route: 'generic',
-    refFrameEffect: 'may-invalidate',
-    androidBlockingDialogGuard: true,
-  },
-  timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-  batchable: true,
-} as const satisfies Pick<
-  Extract<CommandDescriptor, { recordsSessionAction: true }>,
-  | 'recordsSessionAction'
-  | 'recordingEffect'
-  | 'deviceClaimPolicy'
-  | 'daemon'
-  | 'timeoutPolicy'
-  | 'batchable'
->;
-
-// click/fill/press/longpress differ only in their timeout budget and response
-// shaping: same owner file, same pre-dispatch target identity, same interaction
-// route and dialog guard, same device buckets, and the same session-bound claim
-// policy. Sharing that here is what keeps them from drifting apart one field at
-// a time.
-const TARGETED_TOUCH_INTERACTION_TRAITS = {
-  targetIdentityVerification: 'pre-dispatch',
-  catalog: { group: 'public' },
-  recordsSessionAction: true,
-  recordingEffect: 'mutates-app',
-  deviceClaimPolicy: 'require-owner',
-  daemon: {
-    route: 'interaction',
-    refFrameEffect: 'may-invalidate',
-    androidBlockingDialogGuard: true,
-  },
-} as const satisfies Pick<
-  Extract<CommandDescriptor, { recordsSessionAction: true }>,
-  | 'targetIdentityVerification'
-  | 'catalog'
-  | 'recordsSessionAction'
-  | 'recordingEffect'
-  | 'deviceClaimPolicy'
-  | 'daemon'
->;
-
-// ---------------------------------------------------------------------------
-// Timeout policies — descriptor-owned request-envelope budget source and
-// on-timeout daemon policy (ADR 0008). This replaces the two deleted client
-// hand lists (`isExplicitTimeoutCommand` in daemon-client.ts and
-// `DAEMON_PRESERVING_TIMEOUT_COMMANDS` in daemon-client-timeout.ts) plus the
-// per-command envelope branches of `resolveDaemonRequestTimeoutMs`.
-// ---------------------------------------------------------------------------
-
-// Read-only capture commands that can block in platform accessibility bridges
-// while the app is crashed or never idle share snapshot's failure mode. Keep the
-// daemon/session alive on their timeouts so callers can still collect
-// screenshot/perf/log evidence and close the session after the runner abort
-// path has been triggered — resetting the daemon here turned one timed-out wait
-// into a lost session for every session the daemon owned.
-const PRESERVE_DAEMON_TIMEOUT_POLICY: CommandTimeoutPolicy = {
-  ...DEFAULT_TIMEOUT_POLICY,
-  onTimeout: 'preserve-daemon',
-};
-
-// Installs run long device subprocesses; their envelope stays above the longest
-// platform install subprocess timeout (see INSTALL_REQUEST_TIMEOUT_MS).
-const INSTALL_TIMEOUT_POLICY: CommandTimeoutPolicy = {
-  ...DEFAULT_TIMEOUT_POLICY,
-  envelopeMs: INSTALL_REQUEST_TIMEOUT_MS,
-};
-
-// Lease-route commands act on billed cloud sessions the daemon owns; resetting
-// the daemon on a client timeout would SIGKILL it mid-create/mid-release and
-// orphan them all (#1774). Allocation also gets an envelope sized for remote
-// device allocation (see LEASE_ALLOCATION_BUDGET_MS).
-const LEASE_TIMEOUT_POLICY: CommandTimeoutPolicy = {
-  ...DEFAULT_TIMEOUT_POLICY,
-  onTimeout: 'preserve-daemon',
-};
-const LEASE_ALLOCATE_TIMEOUT_POLICY: CommandTimeoutPolicy = {
-  ...LEASE_TIMEOUT_POLICY,
-  envelopeMs: LEASE_ALLOCATE_REQUEST_TIMEOUT_MS,
-};
-
-const DEFAULT_SETTLE_TIMEOUT_MS = 10_000;
-
-// Settle-capable interaction commands also resolve their target through the
-// same platform accessibility capture as snapshot/find (#1105): a hung capture
-// is their dominant timeout mode, so on top of the --settle flag-sourced
-// widening envelope above, keep the daemon (and sessions) alive on timeout too.
-const SETTLE_FLAG_PRESERVE_DAEMON_TIMEOUT_POLICY: CommandTimeoutPolicy = {
-  ...DEFAULT_TIMEOUT_POLICY,
-  // --settle (#1101) makes --timeout bound the SETTLE wait, not the whole
-  // request. Widen the envelope by the settle budget so selector/action
-  // overhead still has room before the post-action wait.
-  budget: {
-    source: 'flag',
-    envelope: 'widen',
-    defaultBudgetMs: DEFAULT_SETTLE_TIMEOUT_MS,
-  },
-  onTimeout: 'preserve-daemon',
-};
-
-const TOUCH_INTERACTION_RESPONSE_DATA_TRANSFORM = {
-  fields: {
-    count: { defaultValue: 1, omitDefault: true },
-    intervalMs: { defaultValue: 0, omitDefault: true },
-    holdMs: { defaultValue: 0, omitDefault: true },
-    jitterPx: { defaultValue: 0, omitDefault: true },
-    doubleTap: { defaultValue: false, omitDefault: true },
-  },
-} as const satisfies CommandResponseDataTransform;
-
-const FILL_INTERACTION_RESPONSE_DATA_TRANSFORM = {
-  fields: {
-    delayMs: { defaultValue: 0 },
-  },
-} as const satisfies CommandResponseDataTransform;
-
-/**
- * A settle-capable command spends its `--timeout` on the post-action wait, so
- * the envelope has to widen by that budget wherever the trait is declared —
- * interaction route or generic route (#1638). `withoutObservation` is the
- * policy the command would carry if the trait were dropped, so removing a
- * trait restores the command's own envelope instead of silently leaving it on
- * the settle one.
- */
-function postActionObservationTimeoutPolicy(
-  command: string,
-  withoutObservation: CommandTimeoutPolicy,
-): CommandTimeoutPolicy {
-  return resolvePostActionObservationSupport(command) !== undefined
-    ? SETTLE_FLAG_PRESERVE_DAEMON_TIMEOUT_POLICY
-    : withoutObservation;
-}
-
-function postActionObservation(command: string): PostActionObservationSupport {
-  const support = resolvePostActionObservationSupport(command);
-  if (support === undefined) {
-    throw new Error(`Missing post-action observation descriptor support for ${command}`);
-  }
-  return support;
-}
-
-// ---------------------------------------------------------------------------
-// The additive single source. Each entry carries the command identity facets
-// plus whichever daemon, capability, batch, MCP, timeout, observation, and
+// The command declaration root (ADR 0008). Each entry carries the command identity
+// facets plus whichever daemon, batch, MCP, timeout, observation, and
 // platform-dispatch traits that command owns. Public catalog identity and the
-// non-public dispatch aliases now live here too; leaf views derive from this
+// non-public dispatch aliases live here too; every view derives from this
 // array rather than recreating command-name sets.
 // ---------------------------------------------------------------------------
-
-const ownerFilesEnabled = typeof __OWNER_FILES__ === 'undefined' || __OWNER_FILES__;
-
-const DEPLOY_APP_COMMAND_DESCRIPTOR = {
-  deviceClaimPolicy: 'transient-exclusive',
-  ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/management/install.ts'] as const } : {}),
-  catalog: { group: 'public' },
-  frameworkTier: 'extended',
-  recordsSessionAction: true,
-  recordingEffect: 'mutates-app',
-  daemon: { route: 'session', refFrameEffect: 'may-invalidate' },
-  platformExecution: { kind: 'device-runtime', use: deployAppUse },
-  timeoutPolicy: INSTALL_TIMEOUT_POLICY,
-  batchable: true,
-} as const;
 
 /**
  * Plan-time selectors for the commands whose declared alternatives differ in what they execute.
@@ -462,29 +128,28 @@ export const selectSnapshotStepUses: RuntimeUseStepSelector = (step) => {
  * (fail closed), including a step whose positionals are not there to parse.
  */
 export const selectFindStepUses: RuntimeUseStepSelector = (step) => {
-  const action = findStepAction(step);
-  if (action === undefined || !plansOwnLeg(action)) return findRuntimePlanUses;
+  const checked =
+    step.positionals === undefined ? undefined : checkFindArgs(step.positionals, step.flags);
+  const action = checked?.ok ? checked.parsed.action : undefined;
+  if (
+    action === undefined ||
+    !(isReadOnlyFindAction(action) || action === 'focus' || action === 'type')
+  ) {
+    return findRuntimePlanUses;
+  }
   const intent = findRuntimeIntent(action);
   return [true, false].map(
     (hasActiveApp) => resolveSelectorCaptureRuntimePlan({ hasActiveApp, intent }).use,
   );
 };
 
-function plansOwnLeg(action: FindAction['kind']): boolean {
-  return isReadOnlyFindAction(action) || action === 'focus' || action === 'type';
-}
-
-function findStepAction(step: RuntimeUseStep): FindAction['kind'] | undefined {
-  if (step.positionals === undefined) return undefined;
-  const checked = checkFindArgs(step.positionals, step.flags);
-  return checked.ok ? checked.parsed.action : undefined;
-}
-
 export const RAW_COMMAND_DESCRIPTORS = [
   {
     name: 'human_control',
     deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/daemon/handlers/human-control.ts'] as const } : {}),
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/daemon/src/sessions/handlers/human-control.ts'] as const }
+      : {}),
     catalog: { group: 'internal', key: 'humanControl' },
     recordsSessionAction: false,
     daemon: {
@@ -502,12 +167,15 @@ export const RAW_COMMAND_DESCRIPTORS = [
   {
     name: 'lease_allocate',
     deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/daemon/handlers/lease.ts'] as const } : {}),
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/daemon/src/sessions/handlers/lease.ts'] as const }
+      : {}),
     catalog: { group: 'internal', key: 'leaseAllocate' },
     recordsSessionAction: false,
     daemon: {
       route: 'lease',
       refFrameEffect: 'preserve',
+      ignoresSessionLease: true,
       ...ADMISSION_AND_LOCK_EXEMPT,
     },
     timeoutPolicy: LEASE_ALLOCATE_TIMEOUT_POLICY,
@@ -517,13 +185,17 @@ export const RAW_COMMAND_DESCRIPTORS = [
   {
     name: 'lease_heartbeat',
     deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/daemon/handlers/lease.ts'] as const } : {}),
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/daemon/src/sessions/handlers/lease.ts'] as const }
+      : {}),
     catalog: { group: 'internal', key: 'leaseHeartbeat' },
     recordsSessionAction: false,
     daemon: {
       route: 'lease',
       refFrameEffect: 'preserve',
+      ignoresSessionLease: true,
       ...ADMISSION_AND_LOCK_EXEMPT,
+      appLease: 'allowed',
     },
     timeoutPolicy: LEASE_TIMEOUT_POLICY,
     batchable: false,
@@ -532,13 +204,17 @@ export const RAW_COMMAND_DESCRIPTORS = [
   {
     name: 'lease_release',
     deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/daemon/handlers/lease.ts'] as const } : {}),
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/daemon/src/sessions/handlers/lease.ts'] as const }
+      : {}),
     catalog: { group: 'internal', key: 'leaseRelease' },
     recordsSessionAction: false,
     daemon: {
       route: 'lease',
       refFrameEffect: 'preserve',
+      ignoresSessionLease: true,
       ...ADMISSION_AND_LOCK_EXEMPT,
+      appLease: 'allowed',
     },
     timeoutPolicy: LEASE_TIMEOUT_POLICY,
     batchable: false,
@@ -547,13 +223,16 @@ export const RAW_COMMAND_DESCRIPTORS = [
   {
     name: 'artifacts',
     deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/management/artifacts.ts'] as const } : {}),
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/command-surface/src/management/artifacts.ts'] as const }
+      : {}),
     catalog: { group: 'public' },
     frameworkTier: 'extended',
     recordsSessionAction: false,
     daemon: {
       route: 'lease',
       refFrameEffect: 'preserve',
+      detachedFromSessionDevice: () => true,
       ...ADMISSION_AND_LOCK_EXEMPT,
     },
     timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
@@ -566,13 +245,18 @@ export const RAW_COMMAND_DESCRIPTORS = [
     name: 'session_list',
     deviceClaimPolicy: 'none',
     ...(ownerFilesEnabled
-      ? { ownerFiles: ['src/daemon/session-lifecycle/internal/inventory.ts'] as const }
+      ? {
+          ownerFiles: [
+            'packages/daemon/src/sessions/session-lifecycle/internal/inventory.ts',
+          ] as const,
+        }
       : {}),
     catalog: { group: 'internal', key: 'sessionList' },
     recordsSessionAction: false,
     daemon: {
       route: 'session',
       refFrameEffect: 'preserve',
+      ignoresSessionLease: true,
       sessionKind: 'inventory',
       ...REQUEST_EXECUTION_EXEMPT,
     },
@@ -584,7 +268,11 @@ export const RAW_COMMAND_DESCRIPTORS = [
     name: 'session_save_script',
     deviceClaimPolicy: 'none',
     ...(ownerFilesEnabled
-      ? { ownerFiles: ['src/daemon/handlers/session-script-publication.ts'] as const }
+      ? {
+          ownerFiles: [
+            'packages/daemon/src/sessions/handlers/session-script-publication.ts',
+          ] as const,
+        }
       : {}),
     catalog: { group: 'internal', key: 'sessionSaveScript' },
     recordsSessionAction: false,
@@ -600,29 +288,36 @@ export const RAW_COMMAND_DESCRIPTORS = [
   {
     name: 'devices',
     deviceClaimPolicy: 'observe',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/management/device.ts'] as const } : {}),
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/command-surface/src/management/device.ts'] as const }
+      : {}),
     catalog: { group: 'public' },
     frameworkTier: 'extended',
     recordsSessionAction: false,
     daemon: {
       route: 'session',
       refFrameEffect: 'preserve',
+      ignoresSessionLease: true,
       sessionKind: 'inventory',
       lockPolicySelectorOverride: true,
       ...REQUEST_EXECUTION_EXEMPT,
     },
     timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
     batchable: true,
+    compositeResource: 'none',
     platformExecution: { kind: 'inventory', use: inventoryUse },
   },
   {
     name: 'capabilities',
     deviceClaimPolicy: 'observe',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/management/device.ts'] as const } : {}),
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/command-surface/src/management/device.ts'] as const }
+      : {}),
     catalog: { group: 'public' },
     frameworkTier: 'extended',
     recordsSessionAction: false,
     daemon: {
+      androidAvdSelection: 'include-stopped',
       route: 'session',
       refFrameEffect: 'preserve',
       sessionKind: 'inventory',
@@ -632,6 +327,7 @@ export const RAW_COMMAND_DESCRIPTORS = [
     },
     timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
     batchable: true,
+    compositeResource: 'none',
     // R63: `capabilities` executes nothing on a device. It reads one side-effect-free facts
     // inspection and projects each command's own declared uses against it, so it has no platform
     // execution path of its own to migrate — which is what `none` states. It is deliberately last
@@ -642,7 +338,9 @@ export const RAW_COMMAND_DESCRIPTORS = [
   {
     name: 'doctor',
     deviceClaimPolicy: 'observe',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/management/doctor.ts'] as const } : {}),
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/command-surface/src/management/doctor.ts'] as const }
+      : {}),
     catalog: { group: 'public' },
     frameworkTier: 'extended',
     recordsSessionAction: false,
@@ -652,20 +350,25 @@ export const RAW_COMMAND_DESCRIPTORS = [
       sessionKind: 'inventory',
       lockPolicySelectorOverride: true,
       allowSessionlessDefaultDevice: allowAnyDeviceSessionless,
+      detachedFromSessionDevice: (req) => req.flags?.remote === true,
       ...REQUEST_EXECUTION_EXEMPT,
     },
     timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
     batchable: true,
+    compositeResource: 'none',
     platformExecution: HOST_PLATFORM_EXECUTION,
   },
   {
     name: 'apps',
     deviceClaimPolicy: 'observe',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/management/app.ts'] as const } : {}),
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/command-surface/src/management/app.ts'] as const }
+      : {}),
     catalog: { group: 'public' },
     frameworkTier: 'extended',
     recordsSessionAction: false,
     daemon: {
+      androidAvdSelection: 'include-stopped',
       route: 'session',
       refFrameEffect: 'preserve',
       sessionKind: 'inventory',
@@ -676,31 +379,41 @@ export const RAW_COMMAND_DESCRIPTORS = [
     platformExecution: { kind: 'device-runtime', uses: [appsRuntimeUse] as const },
     timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
     batchable: true,
+    compositeResource: 'none',
   },
   {
     name: 'boot',
     deviceClaimPolicy: 'transient-exclusive',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/management/device.ts'] as const } : {}),
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/command-surface/src/management/device.ts'] as const }
+      : {}),
     catalog: { group: 'public' },
     frameworkTier: 'extended',
     recordsSessionAction: false,
     daemon: {
+      androidAvdSelection: 'include-stopped',
       route: 'session',
       refFrameEffect: 'may-invalidate',
       sessionKind: 'state',
     },
     platformExecution: { kind: 'device-runtime', uses: deviceBootRuntimeUses },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
+    // --timeout is a startup budget: it reaches the device boot wait, same as open/prepare
+    // (#2325). A first boot can outlast the fixed 90s envelope (#3004).
+    timeoutPolicy: { ...DEFAULT_TIMEOUT_POLICY, budget: { source: 'flag', envelope: 'margin' } },
     batchable: true,
+    compositeResource: 'none',
   },
   {
     name: 'shutdown',
     deviceClaimPolicy: 'transient-exclusive',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/management/device.ts'] as const } : {}),
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/command-surface/src/management/device.ts'] as const }
+      : {}),
     catalog: { group: 'public' },
     frameworkTier: 'extended',
     recordsSessionAction: false,
     daemon: {
+      androidAvdSelection: 'include-stopped',
       route: 'session',
       refFrameEffect: 'may-invalidate',
       sessionKind: 'state',
@@ -708,11 +421,14 @@ export const RAW_COMMAND_DESCRIPTORS = [
     platformExecution: { kind: 'device-runtime', use: shutdownTargetUse },
     timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
     batchable: true,
+    compositeResource: 'none',
   },
   {
     name: 'appstate',
     deviceClaimPolicy: 'observe',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/system/index.ts'] as const } : {}),
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/command-surface/src/system/appstate.ts'] as const }
+      : {}),
     catalog: { group: 'public', key: 'appState' },
     frameworkTier: 'extended',
     recordsSessionAction: false,
@@ -724,350 +440,32 @@ export const RAW_COMMAND_DESCRIPTORS = [
     platformExecution: { kind: 'device-runtime', uses: appStateRuntimeUses },
     timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
     batchable: true,
+    compositeResource: 'none',
   },
-  {
-    name: 'perf',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/perf/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    recordsSessionAction: true,
-    recordingEffect: 'observes-app',
-    daemon: {
-      route: 'session',
-      refFrameEffect: 'preserve',
-      sessionKind: 'observability',
-    },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: perfRuntimePlanUses },
-  },
-  {
-    name: 'logs',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/observability/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    recordsSessionAction: false,
-    daemon: {
-      route: 'session',
-      refFrameEffect: 'preserve',
-      sessionKind: 'observability',
-    },
-    platformExecution: { kind: 'device-runtime', uses: appLogRuntimePlanUses },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-  },
-  {
-    name: 'events',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/observability/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    recordsSessionAction: false,
-    daemon: {
-      route: 'session',
-      refFrameEffect: 'preserve',
-      sessionKind: 'observability',
-      allowInvalidRecording: true,
-      ...REQUEST_EXECUTION_EXEMPT,
-    },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    // Wave 6 residue: `events` flushes and reads the session's own event log. It touches no
-    // device at all, so it has no platform execution path to migrate.
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'network',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/observability/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    recordsSessionAction: false,
-    daemon: {
-      route: 'session',
-      refFrameEffect: 'preserve',
-      sessionKind: 'observability',
-    },
-    platformExecution: { kind: 'device-runtime', use: networkDumpUse },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-  },
-  {
-    name: 'audio',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/observability/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    recordsSessionAction: false,
-    daemon: {
-      route: 'session',
-      refFrameEffect: 'preserve',
-      sessionKind: 'observability',
-    },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: audioRuntimePlanUses },
-  },
-  {
-    name: 'replay',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/replay/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    recordsSessionAction: false,
-    daemon: {
-      route: 'session',
-      refFrameEffect: 'delegated',
-      sessionKind: 'replay',
-      skipSessionlessProviderDevice: isShardedTestRequest,
-      saveScriptFlagOwner: true,
-    },
-    // Replay durations are script-dependent; --timeout bounds the envelope.
-    timeoutPolicy: { ...DEFAULT_TIMEOUT_POLICY, budget: { source: 'flag' } },
-    batchable: false,
-    // Every native and Maestro action re-enters the daemon request pipeline under the delegated
-    // command descriptor. Maestro viewport reads do the same through `runtime gesture-viewport`,
-    // so replay owns orchestration but no platform execution of its own.
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'test',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/replay/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    recordsSessionAction: false,
-    daemon: {
-      route: 'session',
-      refFrameEffect: 'delegated',
-      sessionKind: 'replay',
-      skipSessionlessProviderDevice: isShardedTestRequest,
-    },
-    // Test runs stream per-scenario progress and are budgeted downstream; no
-    // client envelope at all.
-    timeoutPolicy: { ...DEFAULT_TIMEOUT_POLICY, envelopeMs: 'unbounded' },
-    batchable: true,
-    // Test is suite orchestration over replay attempts; each attempt delegates its admitted
-    // operations, including Maestro viewport acquisition, to their own descriptors.
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'runtime',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled
-      ? {
-          ownerFiles: [
-            'src/daemon/handlers/session-runtime-command.ts',
-            'src/daemon/handlers/session-runtime-port-reverse.ts',
-          ] as const,
-        }
-      : {}),
-    catalog: { group: 'internal' },
-    recordsSessionAction: false,
-    daemon: { route: 'session', refFrameEffect: 'preserve' },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    platformExecution: {
-      kind: 'device-runtime',
-      uses: [...runtimeCommandRuntimePlanUses, gestureViewportRuntimeUse],
-    },
-  },
-  {
-    name: 'clipboard',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/system/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    // R55 retires this command's capability bucket and its `dispatch` leaf together: admission is
-    // whichever action-selected fact (`readClipboard`/`writeClipboard`) the parsed subcommand
-    // names, and the only execution is that one bound operation (ADR 0019 §9).
-    recordsSessionAction: true,
-    recordingEffect: clipboardRecordingEffect,
-    daemon: {
-      route: 'session',
-      refFrameEffect: 'preserve',
-    },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: clipboardRuntimePlanUses },
-  },
-  {
-    name: 'keyboard',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/system/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    // R46 retires this command's capability bucket and its `dispatch` leaf together: admission is
-    // whichever action-selected fact (`keyboardStatus`/`keyboardDismiss`/`keyboardEnter`) the
-    // parsed action names, and the only execution is that one bound operation (ADR 0019 §9).
-    recordsSessionAction: true,
-    recordingEffect: keyboardRecordingEffect,
-    daemon: {
-      route: 'session',
-      refFrameEffect: keyboardRefFrameEffect,
-      androidBlockingDialogGuard: true,
-    },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: keyboardRuntimePlanUses },
-  },
-  {
-    name: 'install',
-    ...DEPLOY_APP_COMMAND_DESCRIPTOR,
-  },
-  {
-    name: 'reinstall',
-    ...DEPLOY_APP_COMMAND_DESCRIPTOR,
-  },
-  {
-    name: 'install_source',
-    deviceClaimPolicy: 'transient-exclusive',
-    ...(ownerFilesEnabled
-      ? { ownerFiles: ['src/daemon/handlers/session-app-source-deployment.ts'] as const }
-      : {}),
-    catalog: { group: 'internal', key: 'installSource' },
-    recordsSessionAction: true,
-    recordingEffect: 'mutates-app',
-    daemon: { route: 'session', refFrameEffect: 'may-invalidate' },
-    platformExecution: { kind: 'device-runtime', use: readyMaterializeAndDeployAppUse },
-    timeoutPolicy: INSTALL_TIMEOUT_POLICY,
-    batchable: false,
-  },
-  {
-    name: 'release_materialized_paths',
-    deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled
-      ? { ownerFiles: ['src/daemon/handlers/session-app-source-deployment.ts'] as const }
-      : {}),
-    catalog: { group: 'internal', key: 'releaseMaterializedPaths' },
-    recordsSessionAction: false,
-    daemon: {
-      route: 'session',
-      refFrameEffect: 'preserve',
-      ...REQUEST_EXECUTION_EXEMPT,
-    },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'push',
-    deviceClaimPolicy: 'transient-exclusive',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/management/push.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    recordsSessionAction: true,
-    recordingEffect: 'mutates-app',
-    daemon: { route: 'session', refFrameEffect: 'may-invalidate' },
-    platformExecution: { kind: 'device-runtime', use: readySendPushNotificationUse },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-  },
-  {
-    name: 'trigger-app-event',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/management/push.ts'] as const } : {}),
-    catalog: { group: 'public', key: 'triggerAppEvent' },
-    frameworkTier: 'extended',
-    // R57 retires this command's capability bucket and its `dispatch` leaf together: admission is
-    // the owner's `triggerAppEvent` fact, and the only execution is that one bound operation. The
-    // event name, payload, and URL template stay daemon policy (ADR 0019 §2 — a facet input names
-    // no command, request, or CLI flag), so the owner receives a URL to open.
-    recordsSessionAction: true,
-    recordingEffect: 'mutates-app',
-    daemon: { route: 'session', refFrameEffect: 'may-invalidate' },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: [appEventRuntimeUse] },
-  },
-  {
-    name: 'open',
-    deviceClaimPolicy: 'acquire-session',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/management/app.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'core',
-    recordsSessionAction: true,
-    recordingEffect: 'mutates-app',
-    daemon: {
-      route: 'session',
-      refFrameEffect: 'may-invalidate',
-      allowSessionlessDefaultDevice: allowAnyDeviceSessionless,
-      saveScriptFlagOwner: true,
-    },
-    // --timeout is a startup budget: it reaches the Simulator boot wait (#2324).
-    timeoutPolicy: { ...DEFAULT_TIMEOUT_POLICY, budget: { source: 'flag', envelope: 'margin' } },
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: openApplicationRuntimePlanUses },
-  },
-  {
-    name: 'prepare',
-    deviceClaimPolicy: 'transient-exclusive',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/management/prepare.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    recordsSessionAction: false,
-    daemon: { route: 'session', refFrameEffect: 'preserve' },
-    // Runner warm-up builds are the longest fixed envelope; --timeout is the
-    // daemon-side boot + runner budget, so the envelope keeps a margin over it.
-    timeoutPolicy: {
-      budget: { source: 'flag', envelope: 'margin' },
-      envelopeMs: PREPARE_REQUEST_TIMEOUT_MS,
-      onTimeout: 'reset-daemon',
-    },
-    batchable: false,
-    mcpExposed: false,
-    platformExecution: { kind: 'device-runtime', use: prepareAppleRunnerRuntimeUse },
-  },
-  {
-    name: 'batch',
-    deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/batch/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    recordsSessionAction: false,
-    daemon: { route: 'session', refFrameEffect: 'delegated' },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    // Wave 6 residue: every step runs as its own daemon request under its own descriptor, which
-    // is what `refFrameEffect: 'delegated'` already says. `batch` itself reaches no device.
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'close',
-    deviceClaimPolicy: 'release-session',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/management/app.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'core',
-    recordsSessionAction: true,
-    recordingEffect: 'mutates-app',
-    daemon: {
-      route: 'session',
-      refFrameEffect: 'may-invalidate',
-      allowInvalidRecording: true,
-      saveScriptFlagOwner: true,
-      sessionlessLeaseAdmissionExemption: resolvePlainCloseLeaseAdmissionExemption,
-    },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: closeApplicationRuntimePlanUses },
-  },
-
+  ...SESSION_OPERATION_COMMAND_DESCRIPTORS,
   // -- snapshot (route: snapshot) --
   {
     name: 'snapshot',
+    carriesScreenGeometry: true,
     deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/capture/snapshot.ts'] as const } : {}),
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/command-surface/src/capture/snapshot.ts'] as const }
+      : {}),
     catalog: { group: 'public' },
-    frameworkTier: 'core',
+    frameworkTier: 'loop',
     recordsSessionAction: true,
     recordingEffect: 'observes-app',
-    daemon: { route: 'snapshot', refFrameEffect: 'preserve' },
+    daemon: {
+      route: 'snapshot',
+      refFrameEffect: 'preserve',
+      appLease: 'allowed',
+      sessionObservation: (req) => req.flags?.snapshotObserveOnly === true,
+    },
     // First Apple snapshot on a device can sit behind runner startup; --timeout
     // widens the envelope, and a timeout must not tear down the daemon.
     timeoutPolicy: { ...PRESERVE_DAEMON_TIMEOUT_POLICY, budget: { source: 'flag' } },
     batchable: true,
+    compositeResource: 'none',
     platformExecution: {
       kind: 'device-runtime',
       uses: snapshotRuntimePlanUses,
@@ -1077,7 +475,9 @@ export const RAW_COMMAND_DESCRIPTORS = [
   {
     name: 'diff',
     deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/capture/diff.ts'] as const } : {}),
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/command-surface/src/capture/diff.ts'] as const }
+      : {}),
     catalog: { group: 'public' },
     frameworkTier: 'extended',
     recordsSessionAction: true,
@@ -1085,6 +485,7 @@ export const RAW_COMMAND_DESCRIPTORS = [
     daemon: { route: 'snapshot', refFrameEffect: 'preserve' },
     timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
     batchable: true,
+    compositeResource: 'none',
     platformExecution: {
       kind: 'device-runtime',
       uses: snapshotRuntimePlanUses,
@@ -1092,129 +493,28 @@ export const RAW_COMMAND_DESCRIPTORS = [
     },
   },
   {
-    name: 'wait',
+    name: 'audit',
+    carriesScreenGeometry: true,
     deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/capture/wait.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'core',
-    recordsSessionAction: true,
-    recordingEffect: 'observes-app',
-    // #1349: a wait's landmark may legitimately be absent when the step
-    // starts, so identity verification runs inside its polling resolution.
-    targetIdentityVerification: 'post-resolution',
-    daemon: { route: 'snapshot', refFrameEffect: 'preserve' },
-    // The wait budget travels as a positional, not a flag; parse it the same
-    // way the daemon will so the request envelope extends past it (#1075).
-    timeoutPolicy: {
-      ...PRESERVE_DAEMON_TIMEOUT_POLICY,
-      budget: { source: 'positional-parser', parser: resolveWaitBudgetMs },
-    },
-    batchable: true,
-    // A duration wait declares no operation and never binds (`waitObservesDevice`); every
-    // observing shape uses the wait-specific capture plan so its conditional native observations
-    // cannot affect capture-only or element-text selector commands.
-    //
-    // ACCEPTED BEHAVIOUR CHANGE (#1875, ruled rather than assumed): binding the family plan means
-    // wait asks the owner whether it can observe a device with no app attached, and the families
-    // answer differently. On iOS `appBundleId` is the XCUITest attach target, so with none set
-    // local Apple refuses `captureSnapshotWithoutActiveApp` and wait now fails immediately naming
-    // `open`, where it used to poll to its deadline. It could never have succeeded: the runner's
-    // own process foregrounds and displaces the app under test, then answers about its own blank
-    // screen — so `wait stable` and `wait @ref` stopped returning a success that was describing
-    // the runner, not the app. Android captures the real launcher in that state, its facts say
-    // so, and wait proceeds unchanged. Same plan, opposite outcomes, chosen by the owner.
-    platformExecution: { kind: 'device-runtime', uses: waitSelectorCaptureRuntimePlanUses },
-  },
-  {
-    name: 'alert',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/capture/alert.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'core',
-    // R59 retires this command's capability bucket and its Apple `supportsAlertSurface` closure
-    // together: admission is the owner's own alert facts, and the only execution is the one bound
-    // leg the parsed subcommand names. The poll and retry windows moved to the owners with it —
-    // how long a transient sheet takes to appear is family mechanics, not request policy.
-    recordsSessionAction: true,
-    recordingEffect: alertRecordingEffect,
-    daemon: {
-      route: 'snapshot',
-      refFrameEffect: alertRefFrameEffect,
-    },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: alertRuntimePlanUses },
-  },
-  {
-    name: 'settings',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/capture/settings.ts'] as const } : {}),
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/command-surface/src/capture/snapshot.ts'] as const }
+      : {}),
     catalog: { group: 'public' },
     frameworkTier: 'extended',
-    // R58 retires this command's capability bucket, its `dispatch` leaf, and its HarmonyOS
-    // overlay membership together: admission is the owner's `setSetting` fact, and the only
-    // execution is that one bound operation. The macOS setting-name gate stays daemon-side —
-    // it keys on the requested setting, which is not a device fact.
-    recordsSessionAction: true,
-    recordingEffect: 'mutates-app',
-    daemon: { route: 'snapshot', refFrameEffect: 'may-invalidate' },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: [settingsRuntimeUse] },
+    recordsSessionAction: false,
+    daemon: { route: 'snapshot', refFrameEffect: 'preserve', appLease: 'allowed' },
+    timeoutPolicy: PRESERVE_DAEMON_TIMEOUT_POLICY,
+    batchable: false,
+    platformExecution: { kind: 'device-runtime', uses: auditRuntimePlanUses },
   },
-
-  // -- specialized routes --
-  {
-    name: 'react-native',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/react-native/index.ts'] as const } : {}),
-    catalog: { group: 'public', key: 'reactNative' },
-    frameworkTier: 'extended',
-    // R61 retires this command's capability bucket: admission is the owner's own `tapPoint` fact,
-    // which is the one device operation the command executes. The overlay analysis and its
-    // verification capture are daemon policy over an already-migrated snapshot route.
-    recordsSessionAction: true,
-    recordingEffect: 'mutates-app',
-    daemon: { route: 'reactNative', refFrameEffect: 'may-invalidate' },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: [tapPointUse] },
-  },
-  {
-    name: 'record',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/recording/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    recordsSessionAction: true,
-    recordingEffect: 'observes-app',
-    daemon: {
-      route: 'recordTrace',
-      refFrameEffect: 'preserve',
-      allowInvalidRecording: true,
-      allowSessionlessDefaultDevice: isRecordingStartRequest,
-    },
-    platformExecution: { kind: 'device-runtime', uses: screenRecordingRuntimePlanUses },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-  },
-  {
-    name: 'trace',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/recording/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    recordsSessionAction: true,
-    recordingEffect: 'observes-app',
-    daemon: { route: 'recordTrace', refFrameEffect: 'preserve' },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
+  ...DEVICE_OPERATION_COMMAND_DESCRIPTORS.captureAndSystem,
   {
     name: 'find',
+    carriesScreenGeometry: true,
     deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/interaction/index.ts'] as const } : {}),
+    ...(ownerFilesEnabled
+      ? { ownerFiles: ['packages/command-surface/src/interaction/index.ts'] as const }
+      : {}),
     catalog: { group: 'public' },
     frameworkTier: 'core',
     recordsSessionAction: true,
@@ -1222,9 +522,11 @@ export const RAW_COMMAND_DESCRIPTORS = [
     daemon: {
       route: 'find',
       refFrameEffect: 'may-invalidate',
+      appLease: 'allowed',
     },
     timeoutPolicy: PRESERVE_DAEMON_TIMEOUT_POLICY,
     batchable: true,
+    compositeResource: 'none',
     platformExecution: {
       kind: 'device-runtime',
       uses: findRuntimePlanUses,
@@ -1232,488 +534,8 @@ export const RAW_COMMAND_DESCRIPTORS = [
     },
   },
 
-  // -- interaction (route: interaction) --
-  // Interaction commands resolve their target through the same platform accessibility
-  // capture as snapshot, so a hung capture is their dominant timeout mode. Resetting the
-  // daemon here destroyed every app session the daemon owned while the app itself was
-  // still healthy (#1105): keep the daemon (and sessions) alive like snapshot/wait/find,
-  // and rely on request cancellation + the per-request runner recycle budget to abort the
-  // stuck Apple runner work.
-  {
-    name: 'click',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/interaction/index.ts'] as const } : {}),
-    targetIdentityVerification: 'pre-dispatch',
-    catalog: { group: 'public' },
-    frameworkTier: 'core',
-    recordsSessionAction: true,
-    recordingEffect: 'mutates-app',
-    daemon: {
-      route: 'interaction',
-      refFrameEffect: 'may-invalidate',
-      androidBlockingDialogGuard: true,
-    },
-    timeoutPolicy: postActionObservationTimeoutPolicy('click', PRESERVE_DAEMON_TIMEOUT_POLICY),
-    postActionObservation: postActionObservation('click'),
-    responseDataTransform: TOUCH_INTERACTION_RESPONSE_DATA_TRANSFORM,
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: clickRuntimeUses },
-  },
-  {
-    name: 'fill',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/interaction/index.ts'] as const } : {}),
-    ...TARGETED_TOUCH_INTERACTION_TRAITS,
-    frameworkTier: 'core',
-    timeoutPolicy: postActionObservationTimeoutPolicy('fill', PRESERVE_DAEMON_TIMEOUT_POLICY),
-    postActionObservation: postActionObservation('fill'),
-    responseDataTransform: FILL_INTERACTION_RESPONSE_DATA_TRANSFORM,
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: fillRuntimeUses },
-  },
-  {
-    name: 'longpress',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/interaction/index.ts'] as const } : {}),
-    ...TARGETED_TOUCH_INTERACTION_TRAITS,
-    catalog: { group: 'public', key: 'longPress' },
-    frameworkTier: 'extended',
-    timeoutPolicy: {
-      ...SETTLE_FLAG_PRESERVE_DAEMON_TIMEOUT_POLICY,
-      // Android's cold path may inspect/install the helper, hand off a running
-      // snapshot helper, hold for 120 seconds, then use 15 seconds of helper
-      // completion overhead. Keep that complete route inside the envelope.
-      envelopeMs: 210_000,
-    },
-    postActionObservation: postActionObservation('longpress'),
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: longPressRuntimeUses },
-  },
-  {
-    name: 'hover',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/interaction/index.ts'] as const } : {}),
-    targetIdentityVerification: 'pre-dispatch',
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    recordsSessionAction: true,
-    recordingEffect: 'mutates-app',
-    daemon: {
-      route: 'interaction',
-      refFrameEffect: 'may-invalidate',
-    },
-    timeoutPolicy: postActionObservationTimeoutPolicy('hover', PRESERVE_DAEMON_TIMEOUT_POLICY),
-    postActionObservation: postActionObservation('hover'),
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: hoverRuntimeUses },
-  },
-  {
-    name: 'press',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/interaction/index.ts'] as const } : {}),
-    ...TARGETED_TOUCH_INTERACTION_TRAITS,
-    frameworkTier: 'core',
-    timeoutPolicy: postActionObservationTimeoutPolicy('press', PRESERVE_DAEMON_TIMEOUT_POLICY),
-    postActionObservation: postActionObservation('press'),
-    responseDataTransform: TOUCH_INTERACTION_RESPONSE_DATA_TRANSFORM,
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: pressRuntimeUses },
-  },
-  {
-    name: 'type',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/interaction/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'core',
-    recordsSessionAction: true,
-    recordingEffect: 'mutates-app',
-    daemon: {
-      route: 'interaction',
-      refFrameEffect: 'may-invalidate',
-      androidBlockingDialogGuard: true,
-    },
-    timeoutPolicy: postActionObservationTimeoutPolicy('type', PRESERVE_DAEMON_TIMEOUT_POLICY),
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: [typeTextRuntimeUse] },
-  },
-  {
-    name: 'get',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/interaction/index.ts'] as const } : {}),
-    targetIdentityVerification: 'pre-dispatch',
-    catalog: { group: 'public' },
-    frameworkTier: 'core',
-    recordsSessionAction: true,
-    recordingEffect: 'observes-app',
-    daemon: { route: 'interaction', refFrameEffect: 'preserve' },
-    timeoutPolicy: postActionObservationTimeoutPolicy('get', PRESERVE_DAEMON_TIMEOUT_POLICY),
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: selectorTextCaptureRuntimePlanUses },
-  },
-  {
-    name: 'is',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/interaction/index.ts'] as const } : {}),
-    targetIdentityVerification: 'pre-dispatch',
-    catalog: { group: 'public' },
-    frameworkTier: 'core',
-    recordsSessionAction: true,
-    recordingEffect: 'observes-app',
-    daemon: { route: 'interaction', refFrameEffect: 'preserve' },
-    timeoutPolicy: postActionObservationTimeoutPolicy('is', PRESERVE_DAEMON_TIMEOUT_POLICY),
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: selectorCaptureRuntimePlanUses },
-  },
-
-  // -- generic (route: generic) --
-  {
-    name: 'back',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/system/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'core',
-    // R42 retires this command's capability bucket and its `dispatch` leaf together: admission is
-    // the owner's `back` fact, and the only execution is the bound operation — the postActionObservation
-    // timeout trait it kept is admission-independent, like `type` kept its dialog guard.
-    ...GENERIC_MUTATING_COMMAND_TRAITS,
-    timeoutPolicy: postActionObservationTimeoutPolicy('back', DEFAULT_TIMEOUT_POLICY),
-    postActionObservation: postActionObservation('back'),
-    platformExecution: { kind: 'device-runtime', uses: [backRuntimeUse] },
-  },
-  {
-    name: 'gesture',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/interaction/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    recordsSessionAction: true,
-    recordingEffect: 'mutates-app',
-    targetIdentityVerification: 'pre-dispatch',
-    daemon: {
-      route: 'interaction',
-      refFrameEffect: 'may-invalidate',
-      androidBlockingDialogGuard: true,
-    },
-    // R52 retires this command's capability bucket: admission is the owner's gesture-tier facts,
-    // which the retired `requireGestureSupported` used to decide inside the daemon. The declared
-    // uses are the four tiers one gesture input can select between (ADR 0019 §9).
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: gestureRuntimePlanUses },
-  },
-  {
-    name: 'home',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/system/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    // R43 retires this command's capability bucket and its `dispatch` leaf together: admission is
-    // the owner's `home` fact, and the only execution is the bound operation.
-    ...GENERIC_MUTATING_COMMAND_TRAITS,
-    platformExecution: { kind: 'device-runtime', uses: [homeRuntimeUse] },
-  },
-  {
-    name: 'tv-remote',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/system/index.ts'] as const } : {}),
-    catalog: { group: 'public', key: 'tvRemote' },
-    frameworkTier: 'extended',
-    // R45 retires this command's capability bucket and its `dispatch` leaf together: admission is
-    // the owner's `tvRemote` fact, and the only execution is the bound operation.
-    ...GENERIC_MUTATING_COMMAND_TRAITS,
-    platformExecution: { kind: 'device-runtime', uses: [tvRemoteRuntimeUse] },
-  },
-  {
-    name: 'orientation',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/system/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    // R44 retires this command's capability bucket and its `dispatch` leaf together: admission is
-    // the owner's `setOrientation` fact, and the only execution is the bound operation.
-    ...GENERIC_MUTATING_COMMAND_TRAITS,
-    platformExecution: { kind: 'device-runtime', uses: [orientationRuntimeUse] },
-  },
-  {
-    name: 'scroll',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/daemon/scroll-runtime.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'core',
-    // R53 retires this command's capability bucket and its `dispatch` leaf together: admission is
-    // the owner's `scrollDirection` fact, and the only execution is the bound operation. `scroll`
-    // was the last holder of the legacy `dispatch`/`capability` pair, which retires with it.
-    ...GENERIC_MUTATING_COMMAND_TRAITS,
-    timeoutPolicy: postActionObservationTimeoutPolicy('scroll', DEFAULT_TIMEOUT_POLICY),
-    postActionObservation: postActionObservation('scroll'),
-    platformExecution: { kind: 'device-runtime', uses: scrollRuntimePlanUses },
-  },
-  {
-    name: 'swipe',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/interaction/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'core',
-    recordsSessionAction: true,
-    recordingEffect: 'mutates-app',
-    daemon: {
-      route: 'interaction',
-      refFrameEffect: 'may-invalidate',
-      androidBlockingDialogGuard: true,
-    },
-    // R54 retires this command's capability bucket. A swipe always normalizes to a coordinate
-    // fling, so it declares only the one-contact plan it can select.
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: swipeRuntimePlanUses },
-  },
-  {
-    name: 'focus',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/interaction/index.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    // R40 retires this command's capability bucket and its `dispatch` leaf together: admission is
-    // the owner's `focusPoint` fact, and the only execution is the bound operation.
-    ...GENERIC_MUTATING_COMMAND_TRAITS,
-    platformExecution: { kind: 'device-runtime', uses: [focusRuntimeUse] },
-  },
-  {
-    name: 'screenshot',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled
-      ? {
-          ownerFiles: [
-            'src/commands/capture/screenshot.ts',
-            'src/daemon/screenshot-runtime.ts',
-          ] as const,
-        }
-      : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'core',
-    recordsSessionAction: true,
-    recordingEffect: 'observes-app',
-    daemon: { route: 'generic', refFrameEffect: 'preserve' },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: screenshotRuntimePlanUses },
-  },
-  {
-    name: 'viewport',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/management/viewport.ts'] as const } : {}),
-    catalog: { group: 'public' },
-    frameworkTier: 'extended',
-    recordsSessionAction: true,
-    recordingEffect: 'mutates-app',
-    daemon: { route: 'generic', refFrameEffect: 'may-invalidate' },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    platformExecution: { kind: 'device-runtime', uses: [viewportRuntimeUse] },
-  },
-  // -- capability/batch-only commands (no daemon route) --
-  {
-    name: 'app-switcher',
-    deviceClaimPolicy: 'require-owner',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/system/index.ts'] as const } : {}),
-    catalog: { group: 'public', key: 'appSwitcher' },
-    frameworkTier: 'extended',
-    // R56 retires this command's capability bucket, its `dispatch` leaf, and its HarmonyOS
-    // overlay membership together: admission is the owner's `appSwitcher` fact, and the only
-    // execution is that one bound operation (ADR 0019 §9).
-    recordsSessionAction: true,
-    recordingEffect: 'mutates-app',
-    // ADR 0014: app-switcher previously reached the generic daemon leaf via the
-    // registry's generic fallback with no daemon facet, so it could not be
-    // classified. Add the facet (route unchanged) so its device mutation is
-    // covered by the completeness gate; this is the escape hatch the ADR calls
-    // out, not a new specialized route.
-    daemon: { route: 'generic', refFrameEffect: 'may-invalidate' },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-    platformExecution: { kind: 'device-runtime', uses: [appSwitcherRuntimeUse] },
-  },
-  {
-    name: 'install-from-source',
-    deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/management/install.ts'] as const } : {}),
-    catalog: { group: 'public', key: 'installFromSource' },
-    frameworkTier: 'extended',
-    recordsSessionAction: true,
-    recordingEffect: 'mutates-app',
-    platformExecution: { kind: 'device-runtime', use: readyMaterializeAndDeployAppUse },
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: true,
-  },
-
-  // -- local client-backed CLI/MCP commands (no daemon route/capability) --
-  {
-    name: 'debug',
-    deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/debugging/index.ts'] as const } : {}),
-    catalog: { group: 'local-cli' },
-    recordsSessionAction: false,
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    // Wave 6 residue: this route reads local diagnostics files and has no daemon route, no
-    // platform import, and no injected dispatch — it was `legacy` only because the discriminator
-    // pass had nothing better to say about it.
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'daemon',
-    deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/cli/commands/daemon.ts'] as const } : {}),
-    catalog: { group: 'local-cli' },
-    recordsSessionAction: false,
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    mcpExposed: false,
-    // `stop --clean` reconciles owner-scoped Apple runner resources through the neutral
-    // daemon-owner cleanup service. It is host execution, not a request-bound device operation.
-    platformExecution: HOST_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'device',
-    deviceClaimPolicy: 'observe',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/cli/commands/device.ts'] as const } : {}),
-    catalog: { group: 'local-cli' },
-    recordsSessionAction: false,
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    mcpExposed: false,
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'metro',
-    deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/metro/index.ts'] as const } : {}),
-    catalog: { group: 'local-cli' },
-    recordsSessionAction: false,
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'session',
-    deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/commands/management/session.ts'] as const } : {}),
-    catalog: { group: 'local-cli' },
-    recordsSessionAction: false,
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'cdp',
-    deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/cli/commands/agent-cdp.ts'] as const } : {}),
-    catalog: { group: 'local-cli' },
-    recordsSessionAction: false,
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    mcpExposed: false,
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'auth',
-    deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/cli/commands/auth.ts'] as const } : {}),
-    catalog: { group: 'local-cli' },
-    recordsSessionAction: false,
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    mcpExposed: false,
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'connect',
-    deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/cli/commands/connection.ts'] as const } : {}),
-    catalog: { group: 'local-cli' },
-    recordsSessionAction: false,
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    mcpExposed: false,
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'connection',
-    deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/cli/commands/connection.ts'] as const } : {}),
-    catalog: { group: 'local-cli' },
-    recordsSessionAction: false,
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    mcpExposed: false,
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'disconnect',
-    deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/cli/commands/connection.ts'] as const } : {}),
-    catalog: { group: 'local-cli' },
-    recordsSessionAction: false,
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    mcpExposed: false,
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'mcp',
-    deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/bin.ts'] as const } : {}),
-    catalog: { group: 'local-cli' },
-    recordsSessionAction: false,
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    mcpExposed: false,
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'proxy',
-    deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/cli/commands/proxy.ts'] as const } : {}),
-    catalog: { group: 'local-cli' },
-    recordsSessionAction: false,
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    mcpExposed: false,
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'takeover',
-    deviceClaimPolicy: 'observe',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/cli/commands/takeover.ts'] as const } : {}),
-    catalog: { group: 'local-cli' },
-    recordsSessionAction: false,
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    mcpExposed: false,
-    platformExecution: { kind: 'inventory', use: inventoryUse },
-  },
-  {
-    name: 'react-devtools',
-    deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/cli/commands/react-devtools.ts'] as const } : {}),
-    catalog: { group: 'local-cli', key: 'reactDevtools' },
-    recordsSessionAction: false,
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    mcpExposed: false,
-    // Wave 6 residue: `react-devtools start` on a Limrun Android instance dispatches internal
-    // `runtime port-reverse` through the CLI-injected dispatch seam. `runtime` is itself fully
-    // migrated (`device-runtime`, R31), so the dispatched execution is accounted for under its
-    // own descriptor rather than hidden behind this one — this route owns no unmigrated platform
-    // execution of its own. The CLI-route dominance gate
-    // (`__tests__/platform-execution-cli-route.test.ts`) still rejects a `none` route whose
-    // CLI-injected dispatch target is still `legacy`.
-    platformExecution: NO_PLATFORM_EXECUTION,
-  },
-  {
-    name: 'web',
-    deviceClaimPolicy: 'none',
-    ...(ownerFilesEnabled ? { ownerFiles: ['src/cli/commands/web.ts'] as const } : {}),
-    catalog: { group: 'local-cli' },
-    recordsSessionAction: false,
-    timeoutPolicy: DEFAULT_TIMEOUT_POLICY,
-    batchable: false,
-    mcpExposed: false,
-    // setup/doctor mutate and inspect the managed browser installed on this host through the
-    // neutral managed-web-backend service. Live web sessions remain device-runtime owned.
-    platformExecution: HOST_PLATFORM_EXECUTION,
-  },
+  ...DEVICE_OPERATION_COMMAND_DESCRIPTORS.interactionAndHardware,
+  ...LOCAL_CLI_COMMAND_DESCRIPTORS,
 ] as const satisfies readonly RawCommandDescriptor[];
 
 /**
@@ -1727,6 +549,15 @@ export type CommandOwnerFileClaimsAreComplete = AssertTrue<
   'ownerFiles' extends keyof (typeof RAW_COMMAND_DESCRIPTORS)[number] ? true : false
 >;
 
+type CompositeResourceClaimsAreComplete = AssertTrue<
+  'compositeResource' extends keyof Extract<
+    (typeof RAW_COMMAND_DESCRIPTORS)[number],
+    { batchable: true } | { recordsSessionAction: true }
+  >
+    ? true
+    : false
+>;
+
 const CLI_CATALOG_GROUPS = new Set<CommandCatalogGroup>(['public', 'local-cli']);
 
 const CLI_COMMAND_NAMES = new Set<string>(
@@ -1736,13 +567,61 @@ const CLI_COMMAND_NAMES = new Set<string>(
 );
 
 /**
- * The additive single source of truth (ADR-0008, Phase 1 step 1). Proven
- * byte-equal to the live hand tables by `__tests__/parity.test.ts`.
+ * {@link RAW_COMMAND_DESCRIPTORS} normalized: `mcpExposed` and `platformExecution`
+ * resolved, `ownerFiles` kept out of the runtime shape. The raw array is the root every
+ * projection folds over, directly or through this normalized copy — `CLI_COMMAND_NAMES`
+ * and the MCP exposure list here, `COMMAND_OWNER_FILES` in `owner-files.ts`, the catalog
+ * records, the daemon registry and batch allowlist in their own modules, and the
+ * {@link COMMAND_DESCRIPTOR_BY_NAME}, {@link TIMEOUT_POLICY_BY_COMMAND},
+ * {@link DEVICE_CLAIM_POLICY_BY_COMMAND} and {@link RESPONSE_DATA_TRANSFORM_BY_COMMAND}
+ * maps below. Those four are keyed by `name`, so a duplicated entry collapses into one
+ * rather than conflicting.
  *
- * The `as const` on {@link RAW_COMMAND_DESCRIPTORS} flows through this `.map`,
- * so each entry keeps its literal `name`. That is what makes the {@link Command}
- * union below a precise set of command-name literals rather than `string`.
+ * None of those has an independent table left to be byte-equal against: each consumer
+ * list became a projection of this array and its hand-authored source went away with it —
+ * `47abc8c416` (#907) daemon routes, `96bc7b190c` (#908) capability matrix (retired
+ * outright by `ea1d6b8c55` #2089), `607883d66c` (#909) batch allowlist, `8ef4e73408`
+ * (#1137) MCP exposure. The test that proved those equivalences is now an invariants-only
+ * guard at `src/__tests__/command-descriptor-parity.test.ts` (`2ec4e91b11` #2348).
+ *
+ * Two kinds of check replace that gate. Required traits are typed: `as const satisfies
+ * readonly RawCommandDescriptor[]` on the raw array, `satisfies readonly
+ * CommandDescriptor[]` here, and {@link CommandOwnerFileClaimsAreComplete} for owner
+ * claims. Classifications are pinned as literal command-name lists, so reclassifying or
+ * renaming a command they name means editing that list in the same diff: the device-claim
+ * deviating set in
+ * `packages/command-registry/src/__tests__/registry-device-claim-policy.test.ts`; the timeout
+ * envelopes and budgets in `src/__tests__/command-descriptor-timeout-policy.test.ts` (a
+ * declared trait since `b25ef7b024` #1084); and the `targetIdentityVerification` and
+ * `'core'` tier sets, plus the tier-iff-public rule, in
+ * `src/__tests__/command-descriptor-parity.test.ts`. A duplicated entry is caught by the
+ * list comparisons in `packages/command-registry/src/__tests__/owner-files.test.ts` and
+ * that parity test.
+ *
+ * The `as const` on {@link RAW_COMMAND_DESCRIPTORS} flows through this `.map`, so each
+ * entry keeps its literal `name`. That is what makes the {@link Command} union below a
+ * precise set of command-name literals rather than `string`.
  */
+type StandaloneCommandProjection = Readonly<{
+  command: string;
+  arguments: 'original-required';
+  session: 'same-session';
+}>;
+
+function standaloneCommandProjection(
+  descriptor: RawCommandDescriptor,
+): StandaloneCommandProjection | undefined {
+  const publicCommand =
+    descriptor.catalog.group === 'internal'
+      ? descriptor.catalog.servesPublicCommand
+      : descriptor.catalog.group === 'public'
+        ? descriptor.name
+        : undefined;
+  return publicCommand
+    ? { command: publicCommand, arguments: 'original-required', session: 'same-session' }
+    : undefined;
+}
+
 export const commandDescriptors = RAW_COMMAND_DESCRIPTORS.map((descriptor) => {
   const platformExecution = readDeclaredPlatformExecution(descriptor);
   if (descriptor.name === 'record') assertRecordRuntimeExecution(platformExecution);
@@ -1751,6 +630,7 @@ export const commandDescriptors = RAW_COMMAND_DESCRIPTORS.map((descriptor) => {
       ...descriptor,
       mcpExposed: resolveMcpExposure(descriptor),
       platformExecution,
+      standaloneCommandProjection: standaloneCommandProjection(descriptor),
     };
   }
 
@@ -1759,14 +639,38 @@ export const commandDescriptors = RAW_COMMAND_DESCRIPTORS.map((descriptor) => {
     ...runtimeDescriptor,
     mcpExposed: resolveMcpExposure(descriptor),
     platformExecution,
+    standaloneCommandProjection: standaloneCommandProjection(descriptor),
   };
-}) satisfies readonly CommandDescriptor[];
+}) satisfies CompositeResourceClaimsAreComplete extends true ? readonly CommandDescriptor[] : never;
 
 /** The literal union of every registered command name. */
 export type Command = (typeof commandDescriptors)[number]['name'];
 
+type Equal<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+
 /**
- * @internal Introspection helper used by parity tests.
+ * Compile-time literalness of {@link Command}. The `as const` on {@link RAW_COMMAND_DESCRIPTORS}
+ * keeps each descriptor's literal `name` through the composition and the `.map` above; an array
+ * that lost it would widen this union to `string`, and nothing downstream would say so:
+ * `COMMAND_DEFAULTS` below stops rejecting an unknown key, and the `command: Command`
+ * parameters in `src/cli/command-explain.ts` and `owner-files.ts` would stop excluding a name no
+ * descriptor declares. That silence is why this is a type guard and not a value comparison.
+ */
+export type CommandUnionStaysLiteral = AssertTrue<Equal<Equal<Command, string>, false>>;
+/** The CLI view is narrowed from the same literals, so it cannot hide a widened root union. */
+export type CliCommandUnionStaysLiteral = AssertTrue<
+  Equal<Equal<DescriptorCliCommandName, string>, false>
+>;
+
+/**
+ * @internal Command names for one catalog group, sorted.
+ *
+ * Consumed only by `src/__tests__/command-descriptor-parity.test.ts`, which compares
+ * these names against the `PUBLIC_COMMANDS` / `INTERNAL_COMMANDS` records `catalog.ts`
+ * builds from {@link listDescriptorCatalogEntries}: a duplicated descriptor or a
+ * colliding `catalog.key` drops a name from one side of that comparison. Production code
+ * reads those records; this flat list is the second side the test checks them against,
+ * which is why the helper stays exported.
  */
 export function listDescriptorCatalogCommandNames<Group extends CommandCatalogGroup>(
   group: Group,
@@ -1818,9 +722,57 @@ export function listRuntimeFactCommands(): string[] {
     .sort();
 }
 
-const COMMAND_DESCRIPTOR_BY_NAME: ReadonlyMap<string, CommandDescriptor> = new Map(
-  commandDescriptors.map((descriptor) => [descriptor.name, descriptor]),
+const COMMAND_DESCRIPTOR_BY_NAME: ReadonlyMap<
+  string,
+  CommandDescriptor & { standaloneCommandProjection: StandaloneCommandProjection | undefined }
+> = new Map(commandDescriptors.map((descriptor) => [descriptor.name, descriptor]));
+
+const DAEMON_COMMAND_BY_SERVED_PUBLIC_COMMAND: ReadonlyMap<string, string> = new Map(
+  (commandDescriptors as readonly CommandDescriptor[]).flatMap(({ name, catalog }) =>
+    catalog.group === 'internal' && catalog.servesPublicCommand
+      ? [[catalog.servesPublicCommand, name] as const]
+      : [],
+  ),
 );
+
+/**
+ * The name the daemon runs a command under: the internal command that declares it serves this public
+ * command (`install-from-source` runs as `install_source`), or else the name itself. Daemon traits
+ * are declared under this name.
+ */
+export function resolveDaemonCommandName(command: string): string {
+  return DAEMON_COMMAND_BY_SERVED_PUBLIC_COMMAND.get(command) ?? command;
+}
+
+/**
+ * Whether the daemon admits this command's request against the lease it names (ADR 0007). A name
+ * outside the registry, or a command exempt from lease admission, never meets lease admission.
+ */
+export function commandMeetsLeaseAdmission(command: string): boolean {
+  const daemon = COMMAND_DESCRIPTOR_BY_NAME.get(command)?.daemon;
+  return daemon !== undefined && daemon.leaseAdmissionExempt !== true;
+}
+
+/**
+ * Whether a request for this command moves installed first-party plugins to this core's release
+ * before its route loads them. A name outside the registry never does.
+ */
+export function commandSyncsPlugins(command: string): boolean {
+  const descriptor = COMMAND_DESCRIPTOR_BY_NAME.get(command);
+  return descriptor !== undefined && descriptor.pluginSync !== false;
+}
+
+export function resolveCommandCompositeResourceTrait(
+  command: string,
+): CompositeResourceTrait | undefined {
+  return COMMAND_DESCRIPTOR_BY_NAME.get(command)?.compositeResource;
+}
+
+export function resolveCommandStandaloneProjection(
+  command: string,
+): StandaloneCommandProjection | undefined {
+  return COMMAND_DESCRIPTOR_BY_NAME.get(command)?.standaloneCommandProjection;
+}
 
 function isCliCommandName(command: string): command is DescriptorCliCommandName {
   return CLI_COMMAND_NAMES.has(command);
@@ -1849,7 +801,10 @@ function readCatalogKey(descriptor: {
 }
 
 const TIMEOUT_POLICY_BY_COMMAND: ReadonlyMap<string, CommandTimeoutPolicy> = new Map(
-  commandDescriptors.map((descriptor) => [descriptor.name, descriptor.timeoutPolicy]),
+  Array.from(COMMAND_DESCRIPTOR_BY_NAME.values(), (descriptor) => [
+    descriptor.name,
+    descriptor.timeoutPolicy,
+  ]),
 );
 
 const DEVICE_CLAIM_POLICY_BY_COMMAND: ReadonlyMap<string, DeviceClaimPolicy> = new Map(
@@ -1909,6 +864,11 @@ export function resolveCommandResponseDataTransform(
   return RESPONSE_DATA_TRANSFORM_BY_COMMAND.get(command);
 }
 
+/** Whether a command carries screen geometry (see `carriesScreenGeometry`). */
+export function commandCarriesScreenGeometry(command: string): boolean {
+  return COMMAND_DESCRIPTOR_BY_NAME.get(command)?.carriesScreenGeometry === true;
+}
+
 export function resolveCommandRecordsSessionAction(command: string | undefined): boolean {
   if (command === undefined) return false;
   return COMMAND_DESCRIPTOR_BY_NAME.get(command)?.recordsSessionAction ?? false;
@@ -1916,10 +876,13 @@ export function resolveCommandRecordsSessionAction(command: string | undefined):
 
 /**
  * The declared {@link CommandFrameworkTier} for a public command, or
- * `undefined` for a command that never declares one (every non-public
- * command, by construction — see the parity test). Framework adapters
- * (`agent-device/ai-sdk`, `@agent-device/eve`) read this to build their
- * default tool set instead of hand-listing tool names.
+ * `undefined` for a command that never declares one. A tier is declared iff
+ * `catalog.group === 'public'`; that rule is a runtime pin, not a type rule —
+ * `src/__tests__/command-descriptor-parity.test.ts` asserts it and the exact
+ * `'loop'` and `'core'` tool sets, so a new public command cannot join a framework adapter's
+ * default set silently. Framework adapters (`agent-device/ai-sdk`,
+ * `@agent-device/eve`) read this to build their default tool set instead of
+ * hand-listing tool names.
  */
 export function resolveCommandFrameworkTier(
   command: string | undefined,
@@ -1949,7 +912,38 @@ export function resolveCommandRecordingEffect(req: DispatchedCommand): Recording
 }
 
 /**
- * @internal Introspection helper used by parity tests.
+ * Whether a failed request for this command can have reached the device, from its declared
+ * recording effect: a read (`observes-app`) cannot have changed the app, a mutation may have, and
+ * any other command gets no verdict. The daemon's request seam and the client's transport failures
+ * both start from this; the client, which has no request ledger, adds one rule for a sent
+ * delegating composite ({@link isDelegatingCompositeCommand}).
+ */
+export function resolveCommandDispatchDisclosure(
+  req: DispatchedCommand,
+): DispatchDisclosure | undefined {
+  const effect = resolveCommandRecordingEffect(req);
+  if (effect === undefined) return undefined;
+  return effect === 'observes-app' ? 'no' : 'unknown';
+}
+
+/**
+ * Whether the command is a delegating composite (`batch`, `replay`, `test`) whose nested requests
+ * act. The daemon needs no verdict for it: its request ledger and each nested request disclose
+ * themselves. A caller with no ledger, such as the client after a send, cannot tell, so it
+ * assumes the nested requests may have acted.
+ */
+export function isDelegatingCompositeCommand(req: DispatchedCommand): boolean {
+  const refFrame = COMMAND_DESCRIPTOR_BY_NAME.get(req.command)?.daemon?.refFrameEffect;
+  return (typeof refFrame === 'function' ? refFrame(req) : refFrame) === 'delegated';
+}
+
+/**
+ * @internal The commands that declare a {@link CommandResponseDataTransform}, with it.
+ *
+ * Consumed only by `packages/command-surface/src/__tests__/command-surface-metadata.test.ts`, which
+ * checks every transform field against that command's declared input schema. The
+ * production projection of the same map is
+ * {@link listCommandResponseDataTransformFieldNames}.
  */
 export function listCommandResponseDataTransforms(): Array<{
   command: string;
@@ -1969,4 +963,29 @@ export function listCommandResponseDataTransformFieldNames(): string[] {
       ),
     ),
   ].sort();
+}
+
+// The flag values a command applies when the caller omits them — the single source for both the
+// CLI parser and the daemon request scope. It lives in the registry (not a command facet, not a
+// new module) because the registry is already in both callers' eager closure and declares every
+// other command default here as a literal (see the `defaultValue` descriptors above).
+const COMMAND_DEFAULTS: Partial<Record<DescriptorCliCommandName, Partial<CommandFlags>>> = {
+  apps: { appsFilter: 'user-installed' },
+};
+
+export function applyCommandDefaults(
+  command: string | null,
+  flags: Record<string, unknown>,
+): boolean {
+  if (!command || !isCliCommandName(command)) return false;
+  const defaults = COMMAND_DEFAULTS[command];
+  if (!defaults) return false;
+  let changed = false;
+  for (const key of Object.keys(defaults) as Array<keyof CommandFlags>) {
+    if (flags[key] === undefined) {
+      flags[key] = defaults[key];
+      changed = true;
+    }
+  }
+  return changed;
 }

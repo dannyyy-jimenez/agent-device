@@ -1,7 +1,8 @@
 import type { ReplaySuiteResult } from '@agent-device/contracts/replay';
 import type { RequestProgressEvent } from '@agent-device/contracts/progress';
+import { AppError } from '@agent-device/kernel/errors';
 import { createCustomReplayTestReporter } from './custom.ts';
-import { createDefaultReplayTestReporter } from './default.ts';
+import { createDefaultReplayTestReporter, readCommandProgressWriter } from './default.ts';
 import { getReplayTestExitCode } from './format.ts';
 import { createJunitReplayTestReporter } from './junit.ts';
 import { toReplayTestReporterProgressEvent } from './progress.ts';
@@ -11,6 +12,7 @@ import type {
   ReplayTestReporterContext,
   ReplayTestReporterProgressEvent,
 } from './types.ts';
+import { escapeTerminalText } from '@agent-device/kernel/redaction';
 
 type ReplayTestReporterLiveHook = 'onSuiteStart' | 'onTestStart' | 'onTestStep' | 'onTestResult';
 
@@ -65,6 +67,30 @@ export function runReplayTestReporterProgress(
   }
 }
 
+/**
+ * A command progress line during the run, such as an upload. The built-in default reporter writes it on its own row;
+ * without one it goes to stderr escaped, as it does for every other command. A failure to write it is reported and
+ * never fails the run.
+ */
+export function runReplayTestCommandProgress(
+  reporters: ReplayTestReporter[],
+  message: string,
+  context: ReplayTestReporterContext,
+): void {
+  const writer = reporters.map(readCommandProgressWriter).find((found) => found !== undefined);
+  try {
+    if (writer) writer(message, context);
+    else context.stderr.write(escapeTerminalText(`${message}\n`));
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    try {
+      context.stderr.write(escapeTerminalText(`Command progress failed: ${reason}\n`));
+    } catch {
+      // A stderr that cannot be written has nowhere left to report to.
+    }
+  }
+}
+
 function invokeReplayTestReporterLiveHook(
   reporter: ReplayTestReporter,
   event: ReplayTestReporterProgressEvent,
@@ -89,7 +115,9 @@ function reportReplayTestReporterHookError(
   error: unknown,
 ): void {
   const message = error instanceof Error ? error.message : String(error);
-  context.stderr.write(`Reporter ${reporter.name} ${String(hookName)} failed: ${message}\n`);
+  context.stderr.write(
+    escapeTerminalText(`Reporter ${reporter.name} ${String(hookName)} failed: ${message}\n`),
+  );
 }
 
 export function getReplayTestReporterExitCode(
@@ -99,7 +127,14 @@ export function getReplayTestReporterExitCode(
   let exitCode = getReplayTestExitCode(suite);
   for (const reporter of reporters) {
     const reporterExitCode = reporter.getExitCode?.(suite);
-    if (reporterExitCode !== undefined) exitCode = Math.max(exitCode, reporterExitCode);
+    if (reporterExitCode === undefined) continue;
+    if (!Number.isInteger(reporterExitCode) || reporterExitCode < 0 || reporterExitCode > 255) {
+      throw new AppError(
+        'INVALID_ARGS',
+        `Test reporter ${reporter.name} getExitCode must return an integer from 0 to 255 or undefined.`,
+      );
+    }
+    exitCode = Math.max(exitCode, reporterExitCode);
   }
   return exitCode;
 }

@@ -1,8 +1,20 @@
-import { isIosFamily, type DeviceInfo } from '@agent-device/kernel/device';
+import { createUnavailablePlatformRuntimeFacts } from '@agent-device/contracts/platform-runtime-unavailable';
+import {
+  providerRuntimeOwner,
+  type RuntimeFacts,
+  unavailableFact,
+  PLATFORM_RUNTIME_REASONS,
+} from '@agent-device/contracts/platform-runtime';
+import { invalidRuntimeContract } from '@agent-device/contracts/runtime-contract-error';
+import {
+  deviceShape,
+  isHandheldAppleSimulator,
+  isIosFamily,
+  type DeviceInfo,
+} from '@agent-device/kernel/device';
 import { applicationLifecycleOperationFacts } from '@agent-device/contracts/application-lifecycle-runtime';
 import { elementTextRuntimeOperationFacts } from '@agent-device/contracts/element-text-runtime';
 import type { PlatformRuntimeOperations } from '@agent-device/contracts/platform-runtime-operations';
-import type { RuntimeFacts } from '@agent-device/contracts/platform-runtime';
 import { screenshotRuntimeOperationFacts } from '@agent-device/contracts/screenshot-runtime';
 import { selectorObservationRuntimeOperationFacts } from '@agent-device/contracts/selector-observation-runtime';
 import { snapshotRuntimeOperationFacts } from '@agent-device/contracts/snapshot-runtime';
@@ -10,95 +22,65 @@ import { viewportRuntimeOperationFacts } from '@agent-device/contracts/viewport-
 import { audioProbeRuntimeOperationFacts } from '@agent-device/contracts/audio-probe-runtime';
 import { perfRuntimeOperationFacts } from '@agent-device/contracts/perf-runtime';
 import type { LimrunPlatformRuntimeOwnerOptions } from './app-log-runtime.ts';
-import { isSupportedLimrunAppLogDevice } from './device.ts';
+import { isSupportedLimrunRuntimeDevice } from './runtime-device.ts';
 import {
   limrunAppDeploymentFacts,
   type LimrunAppDeploymentRuntimeOptions,
 } from './deployment-runtime.ts';
 import {
-  limrunInteractionOperationFacts,
-  limrunKeyboardOperationFacts,
-  limrunAppEventOperationFacts,
-  limrunSettingsOperationFacts,
-  limrunAlertOperationFacts,
-  limrunAppSwitcherOperationFacts,
-  limrunClipboardOperationFacts,
-  limrunNavigationOperationFacts,
+  limrunAndroidSettingsFacts,
+  limrunAppleSettingsFacts,
+  LIMRUN_FOLD_UNAVAILABLE,
+  LIMRUN_TELEPHONY_UNAVAILABLE,
 } from './interaction-operations.ts';
 
 const available = Object.freeze({ available: true } as const);
-const customSnapshotUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Custom snapshot actions are available only for Limrun iOS simulator sessions.',
-} as const);
-const viewportUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Limrun does not expose viewport resizing.',
-} as const);
-/**
- * A point read needs a local tool (adb uiautomator, the XCUITest runner). Limrun's transport
- * carries none of them, so the owner reports no live read and `get` answers from the captured
- * tree; provider ownership never borrows the local family read.
- */
-const elementTextUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Limrun-owned devices read element text from the captured tree only.',
-} as const);
-const recordingUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Limrun does not expose an exact-owner screen-recording runtime.',
-} as const);
-const headlessUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Headless boot is unavailable for provider-owned devices.',
-} as const);
+const customSnapshotUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Custom snapshot actions are available only for Limrun iOS simulator sessions.',
+);
+const viewportUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Limrun does not expose viewport resizing.',
+);
+const elementTextUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Read element text from the captured snapshot.',
+);
+const headlessUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Headless boot is unavailable for provider-owned devices.',
+);
 /** Also read outside this module's own facts assembly: the owner's `inspectFacts` reports this
  * for every operation when the request names a device with no matching live session at all. */
-export const liveSessionUnavailable = Object.freeze({
-  available: false,
-  reason: 'owner-capability-missing',
-  hint: 'Limrun requires a matching live provider session for this device.',
-} as const);
-const prepareUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Apple runner preparation is unavailable for Limrun-owned devices.',
-} as const);
-const iosAppStateUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Limrun iOS appstate is session-owned; no sessionless provider foreground probe is exposed.',
-} as const);
-const openTargetUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Limrun open requires a Limrun-owned iOS simulator or Android emulator.',
-} as const);
-const closeTargetUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Limrun close requires a Limrun-owned iOS simulator or Android emulator.',
-} as const);
-const runtimeHintsUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Runtime hints are not applied to provider-owned devices.',
-} as const);
-const portReverseUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Limrun port reverse requires an active Android Limrun session.',
-} as const);
-const audioProbeUnavailable = Object.freeze({
-  available: false,
-  reason: 'unsupported-provider-mode',
-  hint: 'Limrun does not expose the audio probe.',
-} as const);
+export const liveSessionUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.ownerCapabilityMissing.reason,
+  'Limrun requires a matching live provider session for this device.',
+);
+const prepareUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Apple runner preparation is unavailable for Limrun-owned devices.',
+);
+const openTargetUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Limrun open requires a Limrun-owned iOS simulator or Android emulator.',
+);
+const closeTargetUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Limrun close requires a Limrun-owned iOS simulator or Android emulator.',
+);
+const runtimeHintsUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Runtime hints are not applied to provider-owned devices.',
+);
+const portReverseUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Limrun port reverse requires an active Android Limrun session.',
+);
+const audioProbeUnavailable = unavailableFact(
+  PLATFORM_RUNTIME_REASONS.unsupportedProviderMode.reason,
+  'Limrun does not expose the audio probe.',
+);
 
 /** Also read outside this module's own facts assembly: the owner's `bind` needs the same
  * deployment options its facts do. */
@@ -118,17 +100,24 @@ export function limrunLifecycleFacts(device: DeviceInfo, live: boolean) {
     resolveOpenTarget: openTarget,
     prepareApplicationOpen: openTarget,
     openApplication: openTarget,
-    applyRuntimeHints: runtimeHintsUnavailable,
-    clearRuntimeHints: runtimeHintsUnavailable,
+    applyRuntimeHints:
+      isHandheldAppleSimulator(device) && openTarget.available
+        ? available
+        : runtimeHintsUnavailable,
+    clearRuntimeHints:
+      isHandheldAppleSimulator(device) && openTarget.available
+        ? available
+        : runtimeHintsUnavailable,
     closeApplication: closeTarget,
     finalizeApplicationClose: closeTarget,
-    prepareAppleRunner: prepareUnavailable,
+    prepareAppleRunner:
+      isIosFamily(device) && openTarget.available ? available : prepareUnavailable,
     configureProviderPortReverse: portReverse,
   });
 }
 
 function limrunOpenTargetFact(device: DeviceInfo, live: boolean) {
-  return isSupportedLimrunAppLogDevice(device)
+  return isSupportedLimrunRuntimeDevice(device)
     ? live
       ? available
       : liveSessionUnavailable
@@ -136,7 +125,7 @@ function limrunOpenTargetFact(device: DeviceInfo, live: boolean) {
 }
 
 function limrunCloseTargetFact(device: DeviceInfo, live: boolean) {
-  return isSupportedLimrunAppLogDevice(device)
+  return isSupportedLimrunRuntimeDevice(device)
     ? live
       ? available
       : liveSessionUnavailable
@@ -154,63 +143,55 @@ export function limrunAppLogFacts(
 ): RuntimeFacts<PlatformRuntimeOperations> {
   const deployment = limrunAppDeploymentFacts(deploymentOptions(options), device);
   const isAndroid = device.platform === 'android';
-  const customSnapshotFact =
-    isIosFamily(device) && device.kind === 'simulator' ? available : customSnapshotUnavailable;
+  const runner = options.getIosRunner(device);
+  if (!isAndroid && !runner) throw invalidRuntimeContract('Limrun iOS session has no Apple runner');
+  const interactionFacts = isAndroid
+    ? options.androidInteractionFacts(device, available)
+    : runner!.facts;
   return Object.freeze({
-    device: {
-      family: device.platform,
-      ...(device.appleOs === undefined ? {} : { appleOs: device.appleOs }),
-      kind: device.kind,
-      ...(device.target === undefined ? {} : { target: device.target }),
-      ...(device.iosPhysicalDeviceBackend === undefined
-        ? {}
-        : { iosPhysicalDeviceBackend: device.iosPhysicalDeviceBackend }),
-      providerMode: 'provider-runtime',
-    },
+    device: { ...deviceShape(device), providerMode: 'provider-runtime' },
     operations: {
+      ...limrunUnavailableFacts(options, device).operations,
       appLogInspect: available,
       appLogDoctor: available,
       appLogStart: available,
       appLogReattach: available,
       appLogCleanup: available,
       ...deployment,
-      appState: isAndroid ? available : iosAppStateUnavailable,
+      ...(isAndroid ? { appState: available } : {}),
       networkDump: available,
-      screenRecordingStart: recordingUnavailable,
-      screenRecordingReattach: recordingUnavailable,
-      screenRecordingCleanup: recordingUnavailable,
-      ...snapshotRuntimeOperationFacts({
-        capture: available,
-        customActions: customSnapshotFact,
-        withoutActiveApp: available,
-      }),
+      screenRecordingStart: available,
+      screenRecordingReattach: available,
+      screenRecordingCleanup: available,
+      ...(isAndroid
+        ? {
+            ...snapshotRuntimeOperationFacts({
+              capture: available,
+              customActions: customSnapshotUnavailable,
+              withoutActiveApp: available,
+            }),
+            ...selectorObservationRuntimeOperationFacts({
+              findText: customSnapshotUnavailable,
+              querySelector: customSnapshotUnavailable,
+            }),
+            ...elementTextRuntimeOperationFacts({ readTextAtPoint: available }),
+          }
+        : {}),
       ...screenshotRuntimeOperationFacts({ capture: available }),
-      // Provider ownership is authoritative: no native text reading is exposed, so text waits
-      // on a Limrun-owned device poll the canonical tree rather than borrowing Apple's.
-      ...selectorObservationRuntimeOperationFacts({
-        findText: customSnapshotUnavailable,
-        findSelector: customSnapshotUnavailable,
-      }),
       ...viewportRuntimeOperationFacts({ setViewport: viewportUnavailable }),
-      // Focus rides the same provider interactor the captures do, and a live-session Limrun
-      // device always has one, so it is available wherever a capture is.
-      ...limrunInteractionOperationFacts(device),
-      ...elementTextRuntimeOperationFacts({ readTextAtPoint: elementTextUnavailable }),
-      ...limrunNavigationOperationFacts(device),
-      ...limrunKeyboardOperationFacts(device),
-      ...limrunClipboardOperationFacts(device),
-      ...limrunAppSwitcherOperationFacts(device),
-      ...limrunAppEventOperationFacts(device),
-      ...limrunSettingsOperationFacts(device),
-      ...limrunAlertOperationFacts(device),
+      ...limrunLifecycleFacts(device, true),
+      ...interactionFacts,
+      setFoldPose: LIMRUN_FOLD_UNAVAILABLE,
+      sendTelephonyEvent: LIMRUN_TELEPHONY_UNAVAILABLE,
+      ...(isAndroid ? limrunAndroidSettingsFacts() : limrunAppleSettingsFacts(interactionFacts)),
       ...audioProbeRuntimeOperationFacts({
         capture: audioProbeUnavailable,
         query: audioProbeUnavailable,
       }),
       ...perfRuntimeOperationFacts({
-        frames: elementTextUnavailable,
-        memorySample: elementTextUnavailable,
-        memorySnapshot: elementTextUnavailable,
+        frames: isAndroid ? available : elementTextUnavailable,
+        memorySample: isAndroid ? available : elementTextUnavailable,
+        memorySnapshot: isAndroid ? available : elementTextUnavailable,
         nativeCapture: elementTextUnavailable,
         profileReport: elementTextUnavailable,
       }),
@@ -218,12 +199,7 @@ export function limrunAppLogFacts(
       bootTarget: available,
       bootTargetHeadless: headlessUnavailable,
       listApps: available,
-      shutdownTarget: {
-        available: false,
-        reason: 'unsupported-provider-mode',
-        hint: 'Limrun owns the target lifecycle for provider-owned devices.',
-      },
-      ...limrunLifecycleFacts(device, true),
+      shutdownTarget: available,
     },
   });
 }
@@ -232,50 +208,69 @@ export function limrunAppLogRecoveryFacts(
   options: LimrunPlatformRuntimeOwnerOptions,
   device: DeviceInfo,
 ): RuntimeFacts<PlatformRuntimeOperations> {
-  const normalFacts = limrunAppLogFacts(options, device);
-  return Object.freeze({
-    device: normalFacts.device,
+  const facts = limrunUnavailableFacts(options, device);
+  return {
+    device: facts.device,
+    operations: { ...facts.operations, appLogReattach: available, appLogCleanup: available },
+  };
+}
+
+/** A taken lease can finish cleanup, but cannot admit new application work. */
+export function limrunReleaseFacts(
+  options: LimrunPlatformRuntimeOwnerOptions,
+  device: DeviceInfo,
+): RuntimeFacts<PlatformRuntimeOperations> {
+  const facts = limrunAppLogRecoveryFacts(options, device);
+  return {
+    ...facts,
     operations: {
-      ...normalFacts.operations,
-      appLogInspect: liveSessionUnavailable,
-      appLogDoctor: liveSessionUnavailable,
-      appLogStart: liveSessionUnavailable,
-      appLogReattach: available,
-      appLogCleanup: available,
-      appState: liveSessionUnavailable,
-      networkDump: liveSessionUnavailable,
-      screenRecordingStart: liveSessionUnavailable,
-      screenRecordingReattach: liveSessionUnavailable,
-      screenRecordingCleanup: liveSessionUnavailable,
-      ...snapshotRuntimeOperationFacts({
-        capture: liveSessionUnavailable,
-        customActions: liveSessionUnavailable,
-        withoutActiveApp: liveSessionUnavailable,
-      }),
-      ...screenshotRuntimeOperationFacts({ capture: liveSessionUnavailable }),
-      ...selectorObservationRuntimeOperationFacts({
-        findText: liveSessionUnavailable,
-        findSelector: liveSessionUnavailable,
-      }),
-      ...viewportRuntimeOperationFacts({ setViewport: liveSessionUnavailable }),
-      ...limrunInteractionOperationFacts(device, liveSessionUnavailable),
-      ...limrunNavigationOperationFacts(device, liveSessionUnavailable),
-      ...limrunKeyboardOperationFacts(device, liveSessionUnavailable),
-      ...limrunClipboardOperationFacts(device, liveSessionUnavailable),
-      ...limrunAppSwitcherOperationFacts(device, liveSessionUnavailable),
-      ...limrunAppEventOperationFacts(device, liveSessionUnavailable),
-      ...limrunSettingsOperationFacts(device, liveSessionUnavailable),
-      ...limrunAlertOperationFacts(device, liveSessionUnavailable),
-      ensureReady: liveSessionUnavailable,
-      bootTarget: liveSessionUnavailable,
-      bootTargetHeadless: liveSessionUnavailable,
-      listApps: liveSessionUnavailable,
-      deployApp: liveSessionUnavailable,
-      materializeAppSource: liveSessionUnavailable,
-      deployMaterializedApp: liveSessionUnavailable,
-      sendPushNotification: liveSessionUnavailable,
-      shutdownTarget: liveSessionUnavailable,
-      ...limrunLifecycleFacts(device, false),
+      ...facts.operations,
+      resolveOpenTarget: available,
+      closeApplication: available,
+      finalizeApplicationClose: available,
+      clearRuntimeHints: isHandheldAppleSimulator(device) ? available : runtimeHintsUnavailable,
+      shutdownTarget: available,
     },
+  };
+}
+
+export function limrunUnavailableFacts(
+  options: LimrunPlatformRuntimeOwnerOptions,
+  device: DeviceInfo,
+) {
+  const owner = providerRuntimeOwner('limrun', options.runtimeInstance);
+  return createUnavailablePlatformRuntimeFacts(device, owner, {
+    appLog: liveSessionUnavailable,
+    appState: liveSessionUnavailable,
+    appDeployment: liveSessionUnavailable,
+    network: liveSessionUnavailable,
+    screenshot: liveSessionUnavailable,
+    viewport: liveSessionUnavailable,
+    focus: liveSessionUnavailable,
+    gesture: liveSessionUnavailable,
+    scroll: liveSessionUnavailable,
+    typeText: liveSessionUnavailable,
+    touch: liveSessionUnavailable,
+    elementText: liveSessionUnavailable,
+    back: liveSessionUnavailable,
+    orientation: liveSessionUnavailable,
+    tvRemote: liveSessionUnavailable,
+    keyboard: liveSessionUnavailable,
+    clipboard: liveSessionUnavailable,
+    systemButton: liveSessionUnavailable,
+    fold: LIMRUN_FOLD_UNAVAILABLE,
+    telephony: LIMRUN_TELEPHONY_UNAVAILABLE,
+    triggerAppEvent: liveSessionUnavailable,
+    settings: liveSessionUnavailable,
+    readAlert: liveSessionUnavailable,
+    awaitAlert: liveSessionUnavailable,
+    acceptAlert: liveSessionUnavailable,
+    dismissAlert: liveSessionUnavailable,
+    audioProbeCapture: liveSessionUnavailable,
+    audioProbeQuery: liveSessionUnavailable,
+    perf: liveSessionUnavailable,
+    readiness: liveSessionUnavailable,
+    shutdown: liveSessionUnavailable,
+    lifecycle: limrunLifecycleFacts(device, false),
   });
 }

@@ -1,3 +1,4 @@
+import { makeCaptureSessionBinding, makeCaptureFixtureStore } from './session-binding.fixtures.ts';
 import path from 'node:path';
 import { vi, type Mock } from 'vitest';
 import {
@@ -12,9 +13,9 @@ import { createDurableResourceEnvelope } from '../durable-resource-envelope.ts';
 import { mkdtempForTestSync } from '../tmp-dir.fixtures.ts';
 import type {
   DurableCaptureCleanupOutcome,
-  DurableCaptureResourceDefinition,
+  DurableCaptureFailedFinishPolicy,
+  DurableCaptureRecordDefinition,
   DurableCaptureSessionResource,
-  DurableCaptureSessionStore,
 } from './definition.ts';
 import { createDurableCaptureResourceStore, type DurableCaptureResourceStore } from './store.ts';
 
@@ -26,6 +27,9 @@ import { createDurableCaptureResourceStore, type DurableCaptureResourceStore } f
 export const TEST_CAPTURE_KIND = 'test-capture';
 
 export type TestCaptureCompletion = Readonly<{ outputPath: string; completedAt: number }>;
+
+/** Where this test kind stores its completion so a later caller of the same record can be answered. */
+export const TEST_CAPTURE_COMPLETION_METADATA_KEY = 'completion';
 
 export type TestCaptureHandle = AsyncDisposable &
   Readonly<{
@@ -47,24 +51,32 @@ export const testCaptureStore = createDurableCaptureResourceStore({
 
 export function createTestCaptureDefinition(
   store: DurableCaptureResourceStore<typeof TEST_CAPTURE_KIND> = testCaptureStore,
-): DurableCaptureResourceDefinition<
-  typeof TEST_CAPTURE_KIND,
-  TestCaptureHandle,
-  TestCaptureCompletion,
-  TestCaptureSession
-> {
+  failedFinishPolicy: DurableCaptureFailedFinishPolicy = 'dispose-on-failed-finish',
+): DurableCaptureRecordDefinition<typeof TEST_CAPTURE_KIND, TestCaptureCompletion> {
   return {
     resourceKind: TEST_CAPTURE_KIND,
     displayName: 'test capture',
     store,
-    sessionSlot: {
-      read: (session) => session.capture,
-      replace: (session, capture) => ({ ...session, capture }),
-    },
+    failedFinishPolicy,
     completionMetadata: (completion) => ({
-      outputPath: completion.outputPath,
-      completedAt: completion.completedAt,
+      [TEST_CAPTURE_COMPLETION_METADATA_KEY]: {
+        outputPath: completion.outputPath,
+        completedAt: completion.completedAt,
+      },
     }),
+    completionFromMetadata: (metadata) => {
+      const stored = metadata?.[TEST_CAPTURE_COMPLETION_METADATA_KEY];
+      if (
+        typeof stored !== 'object' ||
+        stored === null ||
+        Array.isArray(stored) ||
+        typeof (stored as Record<string, unknown>).outputPath !== 'string' ||
+        typeof (stored as Record<string, unknown>).completedAt !== 'number'
+      ) {
+        return undefined;
+      }
+      return stored as unknown as TestCaptureCompletion;
+    },
     messages: {
       noActive: 'no test capture active',
       cleanupPendingHint: 'Keep the test capture manifest for exact-owner recovery.',
@@ -84,20 +96,20 @@ export function makeDurableCaptureContext(
 ) {
   const sessionsDir = mkdtempForTestSync('durable-capture-resource-');
   const sessionName = 'session';
-  const sessions = new Map<string, TestCaptureSession>();
   const session: TestCaptureSession = { name: sessionName };
-  sessions.set(sessionName, session);
   const resolveSessionDir = (name: string): string => path.join(sessionsDir, name);
-  const sessionStore: DurableCaptureSessionStore<TestCaptureSession> = {
-    set: (name, next) => void sessions.set(name, next),
-    resolveSessionDir,
-  };
+  const sessionStore = makeCaptureFixtureStore<TestCaptureSession>(resolveSessionDir);
+  sessionStore.set(sessionName, session);
   const reportUndurableCleanup: Mock<
     (device: DeviceInfo, outcome: DurableCaptureCleanupOutcome) => void
   > = vi.fn();
   return {
     reportUndurableCleanup,
-    sessions,
+    binding: makeCaptureSessionBinding(sessionStore, sessionName, {
+      read: (session) => session.capture,
+      replace: (session, capture) => ({ ...session, capture }),
+    }),
+    sessions: sessionStore,
     sessionsDir,
     resolveSessionDir,
     session,

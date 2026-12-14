@@ -43,6 +43,14 @@ export type ZonePolicy = {
  * R1 kernel-sink retired 2026-07-30 (#1490 W0): the kernel moved to
  * packages/kernel, where package resolution and R11 package-boundaries enforce
  * the sink property physically — a package cannot import root src at all.
+ *
+ * `R2 commands-floor` states that commands sits at a floor and is read from above, keeping
+ * `core`/`daemon` below it. It used to carry a second row placing `cli-schema` above commands
+ * (#2543: commands may not import the schema layer that renders its facets), but #2679 folded
+ * `cli-schema` into `commands/schema/`, putting both sides of that direction in the same zone —
+ * a same-zone edge this table can never see, since `checkLayeringRules` only evaluates edges
+ * that cross zones. `commands-schema-boundary.ts` enforces that direction now, as a
+ * folder-scoped rule instead of a zone-policy row.
  */
 export const ZONE_POLICIES: readonly ZonePolicy[] = [
   {

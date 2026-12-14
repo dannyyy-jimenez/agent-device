@@ -19,11 +19,16 @@ describe('@agent-device/maestro facade', () => {
     expect(exports).not.toContain('rankMaestroFailureCandidates');
   });
 
-  test('publishes no implementation subpaths and declares pure modules', () => {
+  test('keeps the plugin and helper off the engine entry and declares pure modules', () => {
     const manifest = JSON.parse(
       fs.readFileSync(path.join(import.meta.dirname, '../package.json'), 'utf8'),
-    ) as { exports: Record<string, unknown>; sideEffects?: boolean };
-    expect(Object.keys(manifest.exports)).toEqual(['.']);
+    ) as {
+      exports: Record<string, unknown>;
+      publishConfig: { exports: Record<string, unknown> };
+      sideEffects?: boolean;
+    };
+    expect(Object.keys(manifest.exports)).toEqual(['.', './run-script-http', './agent-device']);
+    expect(Object.keys(manifest.publishConfig.exports)).toEqual(['./agent-device']);
     expect(manifest.sideEffects).toBe(false);
   });
 });

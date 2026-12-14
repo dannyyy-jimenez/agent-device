@@ -1,16 +1,19 @@
+import { selector, createContractClock, createContractDevice } from './runtime-harness.ts';
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import type { InteractionGuarantee } from '@agent-device/contracts/interaction-guarantees';
 import type { Point } from '@agent-device/kernel/snapshot';
-import { selector } from '../../../src/commands/interaction/runtime/selector-read-utils.ts';
-import { assertRpcOk } from '../provider-scenarios/assertions.ts';
+import { INTERACTION_ERROR_REASONS } from '@agent-device/selectors/interaction-error';
+import { assertRpcError, assertRpcOk } from '../provider-scenarios/assertions.ts';
 import { PARALLEL_PROVIDER_SCENARIO_TIMEOUT_MS } from '../provider-scenarios/test-timeouts.ts';
 import { scenarioName, scenarioNames } from './coverage-manifest.ts';
 import { RUNTIME_SELECTOR_COVERAGE } from './runtime-selector.coverage.ts';
 import {
   closedDrawerSnapshot,
+  continueButtonAtRect,
   continueButtonSnapshot,
   coveredButtonSnapshot,
+  keyboardCoveredTabBarSnapshot,
   drawerWithVisibleTwinSnapshot,
   equivalentWrapperChainSnapshot,
   edgeGrazingDrawerSnapshot,
@@ -18,8 +21,8 @@ import {
   nonHittableButtonSnapshot,
   RUNNER_CONTINUE_NODES,
   settledWelcomeSnapshot,
+  viewportOnlySnapshot,
 } from './fixtures.ts';
-import { createContractDevice } from './runtime-harness.ts';
 import { runnerSnapshotEntry, runnerTapEntry, withIosContractDaemon } from './daemon-harness.ts';
 
 // ADR 0011 Layer 3, runtime-selector path: daemon tree capture, selector
@@ -123,7 +126,37 @@ test(scenario('occlusion'), async () => {
 
   await assert.rejects(
     () => device.interactions.click(selector('label="Save draft"'), { session: 'default' }),
-    /covered by another visible element/,
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /covered by another visible element/);
+      const details = (error as { details?: Record<string, unknown> }).details;
+      assert.equal(details?.reason, INTERACTION_ERROR_REASONS.targetCovered.reason);
+      assert.equal(details?.dispatched, 'no');
+      return true;
+    },
+  );
+  assert.deepEqual(taps, []);
+});
+
+test(scenario('keyboardOcclusion'), async () => {
+  const taps: Point[] = [];
+  const device = createContractDevice(keyboardCoveredTabBarSnapshot(), {
+    tap: async (_context, point) => {
+      taps.push(point);
+    },
+  });
+
+  await assert.rejects(
+    () => device.interactions.click(selector('label="Form"'), { session: 'default' }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /behind the visible keyboard/);
+      const details = (error as { details?: Record<string, unknown> }).details;
+      assert.equal(details?.reason, 'tap_keyboard_occludes_target');
+      assert.ok(typeof details?.hint === 'string');
+      assert.deepEqual(details?.keyboardFrame, { x: 0, y: 583, width: 402, height: 291 });
+      return true;
+    },
   );
   assert.deepEqual(taps, []);
 });
@@ -173,6 +206,122 @@ test(scenario('nonHittable'), async () => {
   assert.match(result.hint ?? '', /hittable: false/);
 });
 
+// #3471 targetStability: the session's last action animated the UI, so the rect this press resolved
+// may be a position the target has already left. The gate re-observes past the window: two agreeing
+// observations are the resting position it taps, and two disagreeing ones are a refusal.
+test(scenarioNames(RUNTIME_SELECTOR_COVERAGE, 'targetStability')[0]!, async () => {
+  const taps: Point[] = [];
+  let captures = 0;
+  const resting = continueButtonAtRect(10, 20);
+  const device = createContractDevice(continueButtonAtRect(240, 20), {
+    // A slide-in the resolution capture caught mid-flight, at rest by the gate's re-observations.
+    captureSnapshot: async () => ({
+      snapshot: captures++ === 0 ? continueButtonAtRect(240, 20) : resting,
+    }),
+    tap: async (_context, point) => {
+      taps.push(point);
+    },
+    clock: createContractClock(),
+    sessionState: {
+      movingTargetBaseline: { finishedAt: 0, tree: { nodes: viewportOnlySnapshot().nodes } },
+    },
+  });
+
+  const result = await device.interactions.press(selector('label=Continue'), {
+    session: 'default',
+  });
+
+  assert.equal(result.kind, 'selector');
+  // Tapped at the resting centre (10+50, 20+20), not the mid-flight one it resolved.
+  assert.deepEqual(taps, [{ x: 60, y: 40 }]);
+  assert.equal(captures, 3, 'one resolution capture plus the gate two re-observations');
+});
+
+// The wiring, through the real daemon route rather than an injected session record: press A must
+// LEAVE the tree it acted through on the session (#3471) and press B must be screened against it.
+// Deleting either half of that — the writer in `dispatchRuntimeInteraction` or the carrier in
+// `toRuntimeSessionRecord` — leaves B idle, so it taps the vacated point and this fails.
+//
+// Flake surface: this route installs no runtime clock (production never does), so the 500 ms window
+// runs on the wall clock and B must reach its gate read inside it. A host loaded enough to starve
+// this process past the window sends B idle, and B taps — the same `Unexpected provider call:
+// ios.runner.tap` a wiring regression gives. Re-run it unloaded before reading it as one.
+test(
+  scenarioNames(RUNTIME_SELECTOR_COVERAGE, 'targetStability')[1]!,
+  async () => {
+    // The shared runner tree with the Continue button's frame translated to `y`.
+    const runnerNodesAtY = (y: number) =>
+      RUNNER_CONTINUE_NODES.map((node) =>
+        node.index === 1 ? { ...node, rect: { ...node.rect, y } } : node,
+      );
+    await withIosContractDaemon(
+      [
+        // A resolves and taps at y=300; B resolves at 360 and its two re-observations disagree.
+        runnerSnapshotEntry(runnerNodesAtY(300)),
+        runnerTapEntry({ x: 200, y: 322 }),
+        runnerSnapshotEntry(runnerNodesAtY(360)),
+        runnerSnapshotEntry(runnerNodesAtY(420)),
+        runnerSnapshotEntry(runnerNodesAtY(480)),
+      ],
+      async (daemon, transcript) => {
+        assertRpcOk(await daemon.callCommand('press', ['label=Continue']));
+        const refusal = await daemon.callCommand('press', ['label=Continue']);
+        const data = assertRpcError(
+          refusal,
+          500,
+          'COMMAND_FAILED',
+          /label=Continue had no confirmed resting position when the transition window ran out/,
+        );
+        const details = data.details as Record<string, unknown>;
+        assert.equal(details.reason, INTERACTION_ERROR_REASONS.targetStillMoving.reason);
+        assert.equal(details.dispatched, 'no');
+        assert.deepEqual(details.rect, { x: 100, y: 360, width: 200, height: 44 });
+        assert.deepEqual(details.movedToRect, { x: 100, y: 480, width: 200, height: 44 });
+        // A: one capture. B: its resolution plus the gate's two. Any other count is the harness's
+        // `assertComplete` failing, which is what makes the unused deletion above visible.
+        assert.equal(
+          transcript.calls.filter((call) => call.command === 'ios.runner.snapshot').length,
+          4,
+        );
+        assert.equal(
+          transcript.calls.filter((call) => call.command === 'ios.runner.tap').length,
+          1,
+        );
+      },
+    );
+  },
+  PARALLEL_PROVIDER_SCENARIO_TIMEOUT_MS,
+);
+
+// The cost contract, as a scenario: the gate reads a tree the session already holds, so a press
+// whose target the previous action left in place spends the one capture it always spent.
+test(scenarioNames(RUNTIME_SELECTOR_COVERAGE, 'targetStability')[2]!, async () => {
+  const taps: Point[] = [];
+  let captures = 0;
+  const resting = continueButtonAtRect(10, 20);
+  const device = createContractDevice(resting, {
+    captureSnapshot: async () => {
+      captures += 1;
+      return { snapshot: resting };
+    },
+    tap: async (_context, point) => {
+      taps.push(point);
+    },
+    clock: createContractClock(),
+    sessionState: {
+      movingTargetBaseline: { finishedAt: 0, tree: { nodes: resting.nodes } },
+    },
+  });
+
+  const result = await device.interactions.press(selector('label=Continue'), {
+    session: 'default',
+  });
+
+  assert.equal(result.kind, 'selector');
+  assert.deepEqual(taps, [{ x: 60, y: 40 }]);
+  assert.equal(captures, 1, 'a stationary target must not pay for a re-observation');
+});
+
 test(scenario('verifyEvidence'), async () => {
   const device = createContractDevice(continueButtonSnapshot(), {
     tap: async () => ({ ok: true }),
@@ -198,6 +347,7 @@ test(scenario('settleObservation'), async () => {
     // the (already stable) post-action tree.
     captureSnapshot: async () => ({ snapshot: captures++ === 0 ? before : after }),
     tap: async () => ({ ok: true }),
+    clock: createContractClock(),
   });
 
   const result = await device.interactions.press(selector('label=Continue'), {
@@ -235,6 +385,21 @@ test(scenario('errorTaxonomy'), async () => {
     },
   );
 });
+
+test(
+  scenarioNames(RUNTIME_SELECTOR_COVERAGE, 'errorTaxonomy')[1]!,
+  async () => {
+    await withIosContractDaemon(
+      [runnerSnapshotEntry(RUNNER_CONTINUE_NODES), runnerSnapshotEntry(RUNNER_CONTINUE_NODES)],
+      async (daemon) => {
+        const press = await daemon.callCommand('press', ['label=Missing']);
+        const error = assertRpcError(press, 500, 'COMMAND_FAILED', /Selector did not match/);
+        assert.equal((error.details as Record<string, unknown>)?.dispatched, 'no');
+      },
+    );
+  },
+  PARALLEL_PROVIDER_SCENARIO_TIMEOUT_MS,
+);
 
 test(scenario('responseIdentity'), async () => {
   const device = createContractDevice(continueButtonSnapshot(), {

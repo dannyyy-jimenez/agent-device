@@ -1,15 +1,56 @@
+import fs, { type Stats } from 'node:fs';
+
 export {
   isAtomicPublishTemporaryPath,
   publishDurableFileSync,
   publishFileSync,
   type DurableFilePublishMode,
-} from './internal/atomic-file.ts';
+} from './internal/atomic-publish.ts';
 export {
+  admitPrivateRoot,
+  type PrivateRootAdmission,
+  prepareScriptDestination,
+  publishScriptFileSync,
+  type ScriptDestinationOptions,
+} from './internal/script-destination.ts';
+export { scriptAncestryReason } from './internal/script-destination-refusal.ts';
+export { resolveScriptDestination } from './internal/entry-name.ts';
+export {
+  assertScriptTargetVacant,
   lstatIfPresent,
   NOT_REGULAR_FILE_HINT,
   openVerifiedFileForAppend,
   openVerifiedFileForRead,
   openVerifiedFileForTruncate,
 } from './internal/verified-file.ts';
-export { expandUserHomePath, resolveUserPath } from './internal/path-resolution.ts';
-export { acquireProcessLock, type ProcessLockOwner } from './internal/process-lock.ts';
+export {
+  acquireProcessLock,
+  acquireProcessLockAcquisition,
+  tryAcquireProcessLock,
+  inspectProcessLock,
+  readProcessLock,
+  withProcessLock,
+  withProcessGuardSync,
+  type ProcessLockAcquisition,
+  type ProcessLockAttempt,
+  type ProcessLockInspection,
+  type ProcessLockReading,
+  type ProcessLockOwner,
+  type ProcessLockRelease,
+  PROCESS_LOCK_REASONS,
+} from './internal/process-lock.ts';
+
+/**
+ * Identifies the file at a path by device, inode, size and nanosecond ctime, so any replacement or
+ * write changes it. Undefined when nothing is there.
+ */
+export function readFileIdentity(filePath: string): string | undefined {
+  const stat = fs.statSync(filePath, { bigint: true, throwIfNoEntry: false });
+  return stat && `${stat.dev}:${stat.ino}:${stat.size}:${stat.ctimeNs}`;
+}
+
+/** Identifies the current output at a path. Directory identity stays stable as entries change. */
+export function outputFileIdentity(stat: Stats): string {
+  const inode = `${stat.dev}:${stat.ino}`;
+  return stat.isDirectory() ? inode : `${inode}:${stat.size}:${stat.mtimeMs}`;
+}

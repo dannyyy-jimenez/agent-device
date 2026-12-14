@@ -1,6 +1,6 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import { fillAndroid, typeAndroid } from '../text-input.ts';
+import { ANDROID_TEST_IME_OPEN_HINT, fillAndroid, typeAndroid } from '../text-input.ts';
 import { assertRejectsAppError } from './test-utils/app-error.ts';
 import {
   ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT,
@@ -11,7 +11,7 @@ import { withFakeAdb } from './test-utils/fake-adb.ts';
 // The fake adb provider installs through the production withAndroidAdbProvider
 // scope, so `calls` records device-scoped args without a leading `-s <serial>`.
 
-function isShellInput(args: string[], subcommand: 'tap' | 'text'): boolean {
+function isShellInput(args: readonly string[], subcommand: 'tap' | 'text'): boolean {
   return args[0] === 'shell' && args[1] === 'input' && args[2] === subcommand;
 }
 
@@ -98,6 +98,94 @@ test('typeAndroid leaves safe text unquoted', async () => {
     async ({ calls, device }) => {
       await typeAndroid(device, 'hello');
       assert.deepEqual(shellInputTextCalls(calls), [['shell', 'input', 'text', 'hello']]);
+    },
+  );
+});
+
+test('typeAndroid sends KEYCODE_DEL keyevents for backspace sequences', async () => {
+  await withFakeAdb(
+    (args) => {
+      if (args.includes('KEYCODE_DEL')) return undefined;
+      return { stderr: `unexpected args: ${args.join(' ')}`, exitCode: 1 };
+    },
+    async ({ calls, device }) => {
+      await typeAndroid(device, '\b\b\b');
+      assert.equal(
+        calls.some((args) => args.includes('KEYCODE_MOVE_END')),
+        false,
+      );
+      const delCalls = calls.filter(
+        (args) => args[0] === 'shell' && args[1] === 'input' && args[2] === 'keyevent',
+      );
+      assert.equal(delCalls.length, 1);
+      assert.deepEqual(delCalls[0], [
+        'shell',
+        'input',
+        'keyevent',
+        'KEYCODE_DEL',
+        'KEYCODE_DEL',
+        'KEYCODE_DEL',
+      ]);
+    },
+  );
+});
+
+test('typeAndroid respects delayMs when dispatching backspace keyevents', async () => {
+  const timestamps: number[] = [];
+  await withFakeAdb(
+    (args) => {
+      if (args.includes('KEYCODE_DEL')) {
+        timestamps.push(Date.now());
+        return undefined;
+      }
+      return { stderr: `unexpected args: ${args.join(' ')}`, exitCode: 1 };
+    },
+    async ({ calls, device }) => {
+      await typeAndroid(device, '\b\b\b', 20);
+      assert.equal(
+        calls.some((args) => args.includes('KEYCODE_MOVE_END')),
+        false,
+      );
+      const delCalls = calls.filter(
+        (args) => args[0] === 'shell' && args[1] === 'input' && args[2] === 'keyevent',
+      );
+      assert.equal(delCalls.length, 3);
+      for (const call of delCalls) {
+        assert.deepEqual(call, ['shell', 'input', 'keyevent', 'KEYCODE_DEL']);
+      }
+      assert.equal(timestamps.length, 3);
+      assert.ok(
+        timestamps[1]! - timestamps[0]! >= 15,
+        `expected >= 15ms spacing, got ${timestamps[1]! - timestamps[0]!}`,
+      );
+      assert.ok(
+        timestamps[2]! - timestamps[1]! >= 15,
+        `expected >= 15ms spacing, got ${timestamps[2]! - timestamps[1]!}`,
+      );
+    },
+  );
+});
+
+test('fillAndroid rejects backspace-only text without clearing field', async () => {
+  await withFakeAdb(
+    () => undefined,
+    async ({ calls, device }) => {
+      await assert.rejects(
+        async () => await fillAndroid(device, 100, 200, '\b\b'),
+        (error: unknown) => {
+          assert.equal((error as any).code, 'COMMAND_FAILED');
+          return true;
+        },
+      );
+      assert.equal(
+        calls.some(
+          (args) =>
+            args.includes('KEYCODE_DEL') ||
+            args.includes('KEYCODE_MOVE_END') ||
+            (args[1] === 'input' && args[2] === 'text'),
+        ),
+        false,
+      );
     },
   );
 });
@@ -226,186 +314,19 @@ test('typeAndroid reports clear error when unicode input is unsupported', async 
       return { stderr: `unexpected args: ${args.join(' ')}`, exitCode: 1 };
     },
     async ({ device }) => {
+      // #2997: consumers route recovery on the typed reason; the hint stays the
+      // direct-interaction `open --test-ime` route and the replay boundary rewrites it.
       await assertRejectsAppError(() => typeAndroid(device, '很'), {
         code: 'COMMAND_FAILED',
         message: /provider-native text injection/i,
+        reason: 'android_shell_text_unsupported',
+        hint: ANDROID_TEST_IME_OPEN_HINT,
       });
     },
   );
 });
 
-test('fillAndroid keeps delayed typing in typed-input mode', async () => {
-  let state = '';
-  await withFakeAdb(
-    (args) => {
-      const helperResponse = snapshotHelperResponse(args, () => state);
-      if (helperResponse !== undefined) return helperResponse;
-      if (isShellInput(args, 'tap')) return undefined;
-      if (isShellKeyevent(args, 'KEYCODE_MOVE_END')) return undefined;
-      if (isShellKeyevent(args, 'KEYCODE_DEL')) {
-        state = '';
-        return undefined;
-      }
-      if (isShellInput(args, 'text')) {
-        state += args[3] ?? '';
-        return undefined;
-      }
-      return { stderr: `unexpected args: ${args.join(' ')}`, exitCode: 1 };
-    },
-    async ({ calls, device }) => {
-      await fillAndroid(device, 10, 10, 'go', 1);
-      assert.equal(shellInputTextCalls(calls).length, 2);
-      assert.equal(
-        calls.some((args) => args.join(' ').startsWith('shell cmd clipboard set text')),
-        false,
-      );
-      assert.equal(
-        calls.some((args) => args.includes('KEYCODE_PASTE')),
-        false,
-      );
-    },
-    {
-      provider: { snapshotHelperArtifact: ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT },
-    },
-  );
-}, 15_000);
-
-test('fillAndroid tolerates delayed React Native text verification', async () => {
-  // The first hierarchy dump reports a stale truncated value (React Native
-  // committing late); the later stability dumps report the real text.
-  let state = '';
-  let dumpCount = 0;
-  await withFakeAdb(
-    (args) => {
-      const helperResponse = snapshotHelperResponse(args, () => {
-        dumpCount += 1;
-        return dumpCount === 1 ? 'sent the updat' : state;
-      });
-      if (helperResponse !== undefined) return helperResponse;
-      if (isShellInput(args, 'tap')) return undefined;
-      if (isShellKeyevent(args, 'KEYCODE_MOVE_END')) return undefined;
-      if (isShellKeyevent(args, 'KEYCODE_DEL')) {
-        state = '';
-        return undefined;
-      }
-      if (isShellInput(args, 'text')) {
-        state += (args[3] ?? '').replaceAll('%s', ' ');
-        return undefined;
-      }
-      return { stderr: `unexpected args: ${args.join(' ')}`, exitCode: 1 };
-    },
-    async ({ device }) => {
-      await fillAndroid(device, 10, 10, 'sent the update');
-    },
-    {
-      provider: { snapshotHelperArtifact: ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT },
-    },
-  );
-}, 10_000);
-
-test('typeAndroid reports clear error when unicode input is unsupported', async () => {
-  await withFakeAdb(
-    (args) => {
-      if (args.join(' ').startsWith('shell cmd clipboard set text')) {
-        return 'No shell command implementation.';
-      }
-      if (isShellInput(args, 'text')) {
-        return {
-          stderr: "Exception occurred while executing 'text':\njava.lang.NullPointerException\n",
-          exitCode: 255,
-        };
-      }
-      return { stderr: `unexpected args: ${args.join(' ')}`, exitCode: 1 };
-    },
-    async ({ device }) => {
-      await assertRejectsAppError(() => typeAndroid(device, '很'), {
-        code: 'COMMAND_FAILED',
-        message: /provider-native text injection/i,
-      });
-    },
-  );
-});
-
-test('fillAndroid tolerates delayed React Native text verification', async () => {
-  // The first hierarchy dump reports a stale truncated value (React Native
-  // committing late); the later stability dumps report the real text.
-  let state = '';
-  let dumpCount = 0;
-  await withFakeAdb(
-    (args) => {
-      const helperResponse = snapshotHelperResponse(args, () => {
-        dumpCount += 1;
-        return dumpCount === 1 ? 'sent the updat' : state;
-      });
-      if (helperResponse !== undefined) return helperResponse;
-      if (isShellInput(args, 'tap')) return undefined;
-      if (isShellKeyevent(args, 'KEYCODE_MOVE_END')) return undefined;
-      if (isShellKeyevent(args, 'KEYCODE_DEL')) {
-        state = '';
-        return undefined;
-      }
-      if (isShellInput(args, 'text')) {
-        state += (args[3] ?? '').replaceAll('%s', ' ');
-        return undefined;
-      }
-      return { stderr: `unexpected args: ${args.join(' ')}`, exitCode: 1 };
-    },
-    async ({ device }) => {
-      await fillAndroid(device, 10, 10, 'sent the update');
-    },
-    {
-      provider: { snapshotHelperArtifact: ANDROID_SNAPSHOT_HELPER_FIXTURE_ARTIFACT },
-    },
-  );
-}, 10_000);
-
-test('typeAndroid reports clear error when unicode input is unsupported', async () => {
-  await withFakeAdb(
-    (args) => {
-      if (args.join(' ').startsWith('shell cmd clipboard set text')) {
-        return 'No shell command implementation.';
-      }
-      if (isShellInput(args, 'text')) {
-        return {
-          stderr: "Exception occurred while executing 'text':\njava.lang.NullPointerException\n",
-          exitCode: 255,
-        };
-      }
-      return { stderr: `unexpected args: ${args.join(' ')}`, exitCode: 1 };
-    },
-    async ({ device }) => {
-      await assertRejectsAppError(() => typeAndroid(device, '很'), {
-        code: 'COMMAND_FAILED',
-        message: /provider-native text injection/i,
-      });
-    },
-  );
-});
-
-test('typeAndroid reports clear error when unicode input is unsupported', async () => {
-  await withFakeAdb(
-    (args) => {
-      if (args.join(' ').startsWith('shell cmd clipboard set text')) {
-        return 'No shell command implementation.';
-      }
-      if (isShellInput(args, 'text')) {
-        return {
-          stderr: "Exception occurred while executing 'text':\njava.lang.NullPointerException\n",
-          exitCode: 255,
-        };
-      }
-      return { stderr: `unexpected args: ${args.join(' ')}`, exitCode: 1 };
-    },
-    async ({ device }) => {
-      await assertRejectsAppError(() => typeAndroid(device, '很'), {
-        code: 'COMMAND_FAILED',
-        message: /provider-native text injection/i,
-      });
-    },
-  );
-});
-
-function shellInputTextCalls(calls: string[][]): string[][] {
+function shellInputTextCalls(calls: (readonly string[])[]): (readonly string[])[] {
   return calls.filter((args) => isShellInput(args, 'text'));
 }
 

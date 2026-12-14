@@ -1,7 +1,8 @@
 import path from 'node:path';
 import { isDeepLinkTarget } from '@agent-device/contracts/command';
 import type { SessionRuntimeHints } from '@agent-device/kernel/contracts';
-import type { SnapshotNode, SnapshotState } from '@agent-device/kernel/snapshot';
+import type { SnapshotNode } from '@agent-device/kernel/snapshot';
+import type { SnapshotState } from '@agent-device/contracts/snapshot-model';
 import { executeMaestroPlan } from './engine.ts';
 import {
   isMaestroControlCommandDescriptor,
@@ -24,9 +25,11 @@ import {
   evaluateMaestroReplayResume,
   resolveMaestroReplayStartIndex,
 } from './replay-plan.ts';
+import { maestroProgramNeedsDevice, type MaestroDeviceNeedOptions } from './replay-plan-steps.ts';
 import type { MaestroReplayPlan } from './replay-plan-types.ts';
-import { matchesMaestroTypedSelector } from './runtime-target-policy.ts';
+import { compileMaestroSelector, matchesMaestroTypedSelector } from './runtime-target-policy.ts';
 import { rankMaestroCandidates } from './runtime-target-ranking.ts';
+import { isUnsafeMaestroRegexError } from './selector-regex.ts';
 
 const flowProgram = Symbol('maestroFlowProgram');
 const failureCommand = Symbol('maestroFailureCommand');
@@ -59,6 +62,8 @@ export type MaestroFailedAction = MaestroActionEvent & {
   readonly runtimeMetrics?: MaestroCompletedActionEvent['runtimeMetrics'];
   readonly error: unknown;
   readonly artifactPaths: readonly string[];
+  /** Warnings accumulated before this failure, including skipped `optional` steps. */
+  readonly warnings: readonly string[];
   readonly isControl: boolean;
   readonly redactions: readonly { name: string; value: string }[];
   readonly resume:
@@ -89,6 +94,8 @@ export type MaestroExecutionOptions = {
   readonly planDigest?: string;
   readonly signal?: AbortSignal;
   readonly observer?: MaestroExecutionObserver;
+  /** Forwarded to `MaestroEngineOptions.trustedScripts` — see its doc there. */
+  readonly trustedScripts?: boolean;
   /**
    * #1802: how a `runFlow` include's text is obtained. Required — the engine
    * owns no filesystem, so a run against a remote daemon reads the caller's
@@ -122,6 +129,14 @@ export function inspectMaestroFlow(source: string, sourcePath: string): MaestroF
   };
 }
 
+/** Whether a run of the flow, as the request selects it, can reach a device. */
+export function maestroFlowNeedsDevice(
+  flow: MaestroFlow,
+  options: MaestroDeviceNeedOptions,
+): boolean {
+  return maestroProgramNeedsDevice(flow[flowProgram], options);
+}
+
 export async function executeMaestroFlow(
   flow: MaestroFlow,
   port: MaestroRuntimePort,
@@ -129,8 +144,10 @@ export async function executeMaestroFlow(
 ): Promise<MaestroExecutionOutcome> {
   let failed: MaestroFailedAction | undefined;
   try {
-    const loader = createMaestroProgramLoader(path.dirname(flow.sourcePath), options.readSource);
+    const baseDir = path.dirname(flow.sourcePath);
+    const loader = createMaestroProgramLoader(baseDir, options.readSource);
     const plan = await compileMaestroReplayPlan(flow[flowProgram], {
+      baseDir,
       defaults: options.defaults,
       env: options.env,
       platform: options.platform,
@@ -151,6 +168,7 @@ export async function executeMaestroFlow(
       loadProgram: loader,
       signal: options.signal,
       startIndex,
+      trustedScripts: options.trustedScripts,
       observer: createObserver(plan, options.observer, (event) => {
         failed = event;
       }),
@@ -182,10 +200,20 @@ export function collectMaestroFailureSuggestions(
   const query = suggestionQuery(failure[failureCommand]);
   const platform = failure[failurePlan].platform;
   if (!query || (platform !== 'android' && platform !== 'ios')) return [];
-  return rankMaestroCandidates(snapshot, query.selector, platform).ranked.map((node) => ({
-    node,
-    basis: suggestionBasis(query.selector, node),
-  }));
+  try {
+    const textSelector =
+      query.selector.id === undefined && query.selector.text !== undefined
+        ? compileMaestroSelector({ text: query.selector.text })
+        : undefined;
+    return rankMaestroCandidates(snapshot, query.selector, platform).ranked.map((node) => ({
+      node,
+      basis: suggestionBasis(query.selector, textSelector, node),
+    }));
+  } catch (error) {
+    // The step already failed on this selector. The report keeps that failure and lists no suggestions.
+    if (isUnsafeMaestroRegexError(error)) return [];
+    throw error;
+  }
 }
 
 function createObserver(
@@ -212,6 +240,7 @@ function createObserver(
         durationMs: event.durationMs,
         error: event.error,
         artifactPaths: event.artifactPaths,
+        warnings: [...event.warnings],
         isControl: isMaestroControlCommandDescriptor(event.command),
         redactions:
           event.command.kind === 'inputText' && event.command.text.length > 0
@@ -291,15 +320,13 @@ function suggestionQuery(command: MaestroEngineEvent['command']): SuggestionQuer
 
 function suggestionBasis(
   selector: SuggestionQuery['selector'],
+  textSelector: ReturnType<typeof compileMaestroSelector> | undefined,
   node: SnapshotNode,
 ): 'id' | 'label' | 'other' {
   if (selector.id !== undefined) return 'id';
   if (
-    selector.text !== undefined &&
-    matchesMaestroTypedSelector(
-      { ...node, label: undefined, value: undefined },
-      { text: selector.text },
-    )
+    textSelector &&
+    matchesMaestroTypedSelector({ ...node, label: undefined, value: undefined }, textSelector)
   ) {
     return 'id';
   }

@@ -1,21 +1,17 @@
 import { expect, test, vi } from 'vitest';
-import type { OpenApplicationInput } from '@agent-device/contracts/application-lifecycle-runtime';
 import type { Interactor } from '@agent-device/contracts/interactor-types';
 import type { PlatformRuntimeHost } from '@agent-device/contracts/platform-runtime-operations';
 import type { DeviceInfo } from '@agent-device/kernel/device';
+
 import { bindAppleApplicationLifecycle } from './lifecycle.ts';
 import { platformRuntimeHostFixture } from './runtime.fixtures.ts';
-
-const device: DeviceInfo = {
-  platform: 'apple',
-  appleOs: 'ios',
-  id: 'ios-device',
-  name: 'iPhone',
-  kind: 'device',
-  target: 'mobile',
-  booted: true,
-  iosPhysicalDeviceBackend: 'coredevice',
-};
+import {
+  coldSimulatorLifecycleHost,
+  device,
+  openInput,
+  simulator,
+  simulatorHost,
+} from './lifecycle.fixtures.ts';
 
 test.each(['coredevice', 'xctest'] as const)(
   'retains a physical iOS runner through relaunch and resets its target with the %s backend',
@@ -244,6 +240,101 @@ test('discards a retained physical iOS runner when relaunch fails and preserves 
   expect(notifyRunnerAppRelaunched).not.toHaveBeenCalled();
 });
 
+test.each([true, false])(
+  'close finalization delegates the runner release to the runner module with retain=%s (#2552)',
+  async (retainRunner) => {
+    const signal = new AbortController().signal;
+    const baseHost = platformRuntimeHostFixture();
+    const releaseRunnerOnClose = vi.fn(async () => {});
+    const dismissCloseAlerts = vi.fn(async () => {});
+    const host = {
+      ...baseHost,
+      appleApplications: {
+        ...baseHost.appleApplications,
+        releaseRunnerOnClose,
+        dismissCloseAlerts,
+      },
+    } as unknown as PlatformRuntimeHost;
+    const lifecycle = bindAppleApplicationLifecycle({ host, device, signal });
+
+    await lifecycle.finalizeApplicationClose({ surface: 'app', retainRunner, stateDir: '/tmp' });
+
+    expect(releaseRunnerOnClose).toHaveBeenCalledWith(device.id, { retain: retainRunner });
+    expect(dismissCloseAlerts).toHaveBeenCalled();
+  },
+);
+
+test('close finalization awaits the runner release before it dismisses alerts, and a failed release dismisses none (#2615)', async () => {
+  const signal = new AbortController().signal;
+  const baseHost = platformRuntimeHostFixture();
+  const events: string[] = [];
+  const releaseFailure = new Error('runner artifact cleanup failed');
+  const releaseRunnerOnClose = vi.fn(async () => {
+    events.push('release');
+    await Promise.resolve();
+    events.push('released');
+  });
+  const dismissCloseAlerts = vi.fn(async () => {
+    events.push('alerts');
+  });
+  const hostWith = (release: typeof releaseRunnerOnClose) =>
+    ({
+      ...baseHost,
+      appleApplications: {
+        ...baseHost.appleApplications,
+        releaseRunnerOnClose: release,
+        dismissCloseAlerts,
+      },
+    }) as unknown as PlatformRuntimeHost;
+
+  await bindAppleApplicationLifecycle({
+    host: hostWith(releaseRunnerOnClose),
+    device,
+    signal,
+  }).finalizeApplicationClose({ surface: 'app', retainRunner: true, stateDir: '/tmp' });
+  expect(events).toEqual(['release', 'released', 'alerts']);
+
+  events.length = 0;
+  const failingRelease = vi.fn(async () => {
+    events.push('release');
+    throw releaseFailure;
+  });
+  await expect(
+    bindAppleApplicationLifecycle({
+      host: hostWith(failingRelease),
+      device,
+      signal,
+    }).finalizeApplicationClose({ surface: 'app', retainRunner: false, stateDir: '/tmp' }),
+  ).rejects.toBe(releaseFailure);
+  expect(events).toEqual(['release']);
+});
+
+test('daemon-shutdown finalization dismisses alerts and defers the runner release to the gateway (#2552)', async () => {
+  const signal = new AbortController().signal;
+  const baseHost = platformRuntimeHostFixture();
+  const releaseRunnerOnClose = vi.fn(async () => {});
+  const dismissCloseAlerts = vi.fn(async () => {});
+  const host = {
+    ...baseHost,
+    appleApplications: {
+      ...baseHost.appleApplications,
+      releaseRunnerOnClose,
+      dismissCloseAlerts,
+    },
+  } as unknown as PlatformRuntimeHost;
+  const lifecycle = bindAppleApplicationLifecycle({ host, device, signal });
+
+  await lifecycle.finalizeApplicationClose({
+    surface: 'app',
+    retainRunner: true,
+    stateDir: '/tmp',
+    daemonShutdown: true,
+  });
+
+  expect(releaseRunnerOnClose).not.toHaveBeenCalled();
+  expect(dismissCloseAlerts).toHaveBeenCalled();
+});
+
 test('prepare shares one startup budget across the Simulator boot and the runner preparation', async () => {
   vi.useFakeTimers();
   try {
@@ -264,7 +355,7 @@ test('prepare shares one startup budget across the Simulator boot and the runner
     // The boot wait gets what the boot left; the runner gets what the boot wait left.
     expect(calls.find((call) => call.args.includes('bootstatus'))?.timeoutMs).toBe(90_000);
     expect(prepareRunner).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ id: simulator.id }),
+      { ...simulator, booted: true },
       { timeoutMs: 50_000, execution: {} },
       expect.anything(),
     );
@@ -291,7 +382,6 @@ test('open forwards its startup deadline to the Simulator boot wait', async () =
       target: 'com.example.app',
       hasExistingSession: false,
       surface: 'app',
-      deviceHub: false,
       prewarmRunnerOnColdBoot: false,
       execution: { startupDeadlineAtMs: startedAtMs + 45_000 },
     });
@@ -301,111 +391,6 @@ test('open forwards its startup deadline to the Simulator boot wait', async () =
     vi.useRealTimers();
   }
 });
-
-/** A Shutdown Simulator host whose boot and bootstatus calls run the given hooks before succeeding. */
-function coldSimulatorLifecycleHost(hooks: { onBoot?: () => void; onBootstatus?: () => void }) {
-  const calls: Array<{ args: string[]; timeoutMs?: number }> = [];
-  let state = 'Shutdown';
-  const run: PlatformRuntimeHost['appleTools']['run'] = vi.fn(async (request) => {
-    calls.push({ args: [...request.args], timeoutMs: request.timeoutMs });
-    if (request.args.includes('list')) {
-      return {
-        stdout: JSON.stringify({ devices: { ios: [{ udid: simulator.id, state }] } }),
-        stderr: '',
-        exitCode: 0,
-      };
-    }
-    if (request.args.includes('boot')) {
-      hooks.onBoot?.();
-      state = 'Booted';
-    }
-    if (request.args.includes('bootstatus')) hooks.onBootstatus?.();
-    return { stdout: '', stderr: '', exitCode: 0 };
-  });
-  const prepareRunner = vi.fn(async () => ({ runner: {}, connectMs: 0, healthCheckMs: 0 }));
-  const base = platformRuntimeHostFixture();
-  const host = {
-    ...base,
-    appleTools: { isXcrunAvailable: async () => true, run },
-    appleApplications: { ...base.appleApplications, prepareRunner },
-  } as unknown as PlatformRuntimeHost;
-  return { host, calls, prepareRunner };
-}
-
-function openInput(): OpenApplicationInput {
-  return {
-    target: 'com.example.app',
-    positionals: ['com.example.app'],
-    appBundleId: 'com.example.app',
-    surface: 'app',
-    hasExistingSession: true,
-    relaunch: true,
-    prewarmRunnerBeforeOpen: false,
-    enableTestIme: false,
-    stateDir: '/tmp/agent-device-lifecycle-test',
-    runtimeHints: {},
-    execution: {},
-  };
-}
-
-const simulator: DeviceInfo = {
-  platform: 'apple',
-  appleOs: 'ios',
-  id: 'ios-simulator',
-  name: 'iPhone 17 Pro',
-  kind: 'simulator',
-  target: 'mobile',
-  booted: true,
-};
-
-function simulatorHost(overrides: {
-  prewarmRunnerSession?: () => Promise<void>;
-  hasLiveRunnerSession?: () => Promise<boolean>;
-  events: string[];
-}) {
-  const interactor = {
-    close: vi.fn(async () => {
-      overrides.events.push('close');
-    }),
-    open: vi.fn(async () => {
-      overrides.events.push('open');
-    }),
-  } as unknown as Interactor;
-  const baseHost = platformRuntimeHostFixture();
-  const prewarmRunnerSession = vi.fn(
-    overrides.prewarmRunnerSession ??
-      (async () => {
-        overrides.events.push('prewarm');
-      }),
-  );
-  const notifyRunnerAppRelaunched = vi.fn(async () => {
-    overrides.events.push('reset');
-  });
-  const hasLiveRunnerSession = vi.fn(overrides.hasLiveRunnerSession ?? (async () => false));
-  const releaseSpeculativeRunner = vi.fn(async () => {
-    overrides.events.push('release');
-    return true;
-  });
-  const host = {
-    ...baseHost,
-    clock: { ...baseHost.clock, sleep: async () => {} },
-    localInteractors: { resolve: async () => interactor },
-    appleApplications: {
-      ...baseHost.appleApplications,
-      prewarmRunnerSession,
-      notifyRunnerAppRelaunched,
-      hasLiveRunnerSession,
-      releaseSpeculativeRunner,
-    },
-  } as unknown as PlatformRuntimeHost;
-  return {
-    host,
-    prewarmRunnerSession,
-    notifyRunnerAppRelaunched,
-    hasLiveRunnerSession,
-    releaseSpeculativeRunner,
-  };
-}
 
 test('a Simulator open whose plan is observation-only starts no runner, releases a speculative one, and reports demand none', async () => {
   const events: string[] = [];
@@ -419,7 +404,7 @@ test('a Simulator open whose plan is observation-only starts no runner, releases
 
   const outcome = await lifecycle.openApplication({
     ...openInput(),
-    execution: { plannedOperations: ['captureSnapshot', 'findText', 'captureScreenshot'] },
+    execution: { plannedOperations: ['captureSnapshot', 'captureScreenshot'] },
   });
 
   expect(outcome.timing.runnerDemand).toBe('none');
@@ -428,7 +413,7 @@ test('a Simulator open whose plan is observation-only starts no runner, releases
   expect(notifyRunnerAppRelaunched).not.toHaveBeenCalled();
   // The release goes to the runner owner before the app opens and is never awaited by the open.
   expect(releaseSpeculativeRunner).toHaveBeenCalledExactlyOnceWith(simulator, {
-    plannedOperations: ['captureSnapshot', 'findText', 'captureScreenshot'],
+    plannedOperations: ['captureSnapshot', 'captureScreenshot'],
   });
   expect(events).toEqual(['release', 'open']);
 });
@@ -549,7 +534,7 @@ test('a Simulator open lets the launched app become observable instead of sleepi
   });
   const awaitObservable = vi.fn(async () => {
     events.push('observe');
-    return 'observable' as const;
+    return { observation: 'observable' } as const;
   });
   const signal = new AbortController().signal;
   const lifecycle = bindAppleApplicationLifecycle({
@@ -579,7 +564,9 @@ test('a Simulator whose bridge cannot answer keeps the fixed settle', async () =
     host: { ...host, clock: { ...host.clock, sleep } } as unknown as PlatformRuntimeHost,
     device: simulator,
     signal: new AbortController().signal,
-    observation: { awaitObservable: async () => 'unobservable' as const },
+    observation: {
+      awaitObservable: async () => ({ observation: 'unobservable', proof: 'launch-transition' }),
+    },
   });
 
   const outcome = await lifecycle.openApplication({
@@ -594,7 +581,7 @@ test('a Simulator whose bridge cannot answer keeps the fixed settle', async () =
 test('a tvOS Simulator relaunch keeps the awaited prewarm and asks for no observation', async () => {
   const events: string[] = [];
   const { host, prewarmRunnerSession, notifyRunnerAppRelaunched } = simulatorHost({ events });
-  const awaitObservable = vi.fn(async () => 'observable' as const);
+  const awaitObservable = vi.fn(async () => ({ observation: 'observable' }) as const);
   const tvos = { ...simulator, appleOs: 'tvos', target: 'tv' } as const satisfies DeviceInfo;
   const lifecycle = bindAppleApplicationLifecycle({
     host,

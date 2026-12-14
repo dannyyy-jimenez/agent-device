@@ -1,3 +1,4 @@
+import { emitDiagnostic, withDiagnosticTimer } from '@agent-device/host-kit/diagnostics';
 import {
   type ApplicationLifecycleRuntimeOperations,
   type AppleRunnerSessionPrewarmOptions,
@@ -7,7 +8,6 @@ import {
   type OpenApplicationOutcome,
   type PrepareAppleRunnerInput,
   type PrepareAppleRunnerResult,
-  hasRuntimeTransportHintValues,
 } from '@agent-device/contracts/application-lifecycle-runtime';
 import type { PlatformRuntimeHost } from '@agent-device/contracts/platform-runtime-operations';
 import {
@@ -15,8 +15,9 @@ import {
   invokeApplicationClose,
   invokeApplicationOpen,
 } from '@agent-device/contracts/application-lifecycle-interaction';
-import { isDeepLinkTarget } from '@agent-device/contracts/command';
-import { ensureAppleReady } from './readiness/runtime.ts';
+import { isDeepLinkTarget, isWebUrl } from '@agent-device/contracts/command';
+import { hasSimulatorBridge } from './snapshot-observability.ts';
+import { ensureAppleReady, type AppleReadinessOptions } from './readiness/runtime.ts';
 import {
   resolveRunnerPrewarmPolicy,
   settleAppleOpen,
@@ -24,10 +25,23 @@ import {
   releaseSpeculativeRunner,
 } from './open-policy.ts';
 import type { LaunchObservationPort } from './snapshot-observability.ts';
-import { isApplePlatform, isIosFamily, type DeviceInfo } from '@agent-device/kernel/device';
+import type { LaunchConfirmationAttempt, LaunchConfirmationTarget } from './launch-confirmation.ts';
+import {
+  isApplePlatform,
+  isHandheldAppleSimulator,
+  isIosFamily,
+  type DeviceInfo,
+} from '@agent-device/kernel/device';
 import { AppError } from '@agent-device/kernel/errors';
 
 const POST_CLOSE_SETTLE_MS = 300;
+
+let launchConfirmationModule: Promise<typeof import('./launch-confirmation.ts')> | undefined;
+const loadLaunchConfirmation = () =>
+  (launchConfirmationModule ??= import('./launch-confirmation.ts'));
+let expoDevClientLaunchModule: Promise<typeof import('./expo-dev-client-launch.ts')> | undefined;
+const loadExpoDevClientLaunch = () =>
+  (expoDevClientLaunchModule ??= import('./expo-dev-client-launch.ts'));
 
 /** The Apple package receives only the lazy tools and readiness ports it owns. */
 type AppleLifecycleHost = Pick<
@@ -49,41 +63,95 @@ type AppleLifecycleParams = Readonly<{
   observation?: LaunchObservationPort;
 }>;
 
-/** Apple owns its lifecycle ordering; the root host exposes only lazy runner/tool ports. */
+type AppleLifecycleServices = Pick<
+  PlatformRuntimeHost,
+  'appleApplications' | 'clock' | 'localInteractors'
+> & {
+  ensureReady(
+    device: DeviceInfo,
+    signal: AbortSignal,
+    options?: AppleReadinessOptions,
+  ): Promise<DeviceInfo>;
+  shutdownTarget: PlatformRuntimeHost['deviceShutdown']['apple']['shutdownTarget'];
+  resolveDevClientLaunchUrl(
+    device: DeviceInfo,
+    input: OpenApplicationInput,
+  ): Promise<string | undefined>;
+  runnerFreeObservation: boolean;
+};
+
+/** Local host tools supply the same lifecycle sequencing used by forwarded Apple runners. */
 export function bindAppleApplicationLifecycle(
   params: AppleLifecycleParams,
 ): ApplicationLifecycleRuntimeOperations {
-  const binding = bindLocalApplicationLifecycleInteractor({
-    device: params.device,
-    signal: params.signal,
-    resolveInteractor: params.host.localInteractors.resolve,
+  return bindAppleApplicationLifecycleWithServices({
+    ...params,
+    host: {
+      ...params.host,
+      ensureReady: (device, signal, options) =>
+        ensureAppleReady(params.host, device, signal, options),
+      shutdownTarget: (...args) => params.host.deviceShutdown.apple.shutdownTarget(...args),
+      resolveDevClientLaunchUrl: async (device, input) =>
+        await (await loadExpoDevClientLaunch()).resolveExpoDevClientLaunchUrl(device, input),
+      runnerFreeObservation: hasSimulatorBridge(params.device),
+    },
   });
+}
+
+/** Apple owns open, prewarm, relaunch and close ordering independently of host access. */
+export function bindAppleApplicationLifecycleWithServices(
+  params: Omit<AppleLifecycleParams, 'host'> & { host: AppleLifecycleServices },
+): ApplicationLifecycleRuntimeOperations {
+  const bindInteractor = (device: DeviceInfo) =>
+    bindLocalApplicationLifecycleInteractor({
+      device,
+      signal: params.signal,
+      resolveInteractor: params.host.localInteractors.resolve,
+    });
+  let device = params.device;
+  let binding = bindInteractor(device);
+  const adoptReadiedDevice = (readied: DeviceInfo) => {
+    device = readied;
+    binding = bindInteractor(readied);
+  };
   return Object.freeze({
     resolveOpenTarget: async (input) =>
-      await params.host.appleApplications.resolveOpenTarget(params.device, input),
+      await params.host.appleApplications.resolveOpenTarget(device, input),
     prepareApplicationOpen: async (input) => {
-      await ensureAppleReady(params.host, params.device, params.signal, {
+      const readied = await params.host.ensureReady(device, params.signal, {
         deadlineAtMs: input.execution.startupDeadlineAtMs,
         onColdBootStart: input.prewarmRunnerOnColdBoot
           ? () => {
               void params.host.appleApplications
-                .prewarmRunnerCache(params.device, input.execution, params.signal)
+                .prewarmRunnerCache(device, input.execution, params.signal)
                 .catch(() => {});
             }
           : undefined,
+        // #4791: this is the boot step `open` owns, so its answer is what the session records as boot
+        // ownership. Readiness always answers it, whether or not the caller asked.
+        onSimulatorBoot: input.onBootPerformance,
       });
+      adoptReadiedDevice(readied);
     },
     openApplication: async (input) =>
       await openAppleApplication(params.host, binding, input, params.observation),
     applyRuntimeHints: async (input) =>
-      await params.host.appleApplications.applyRuntimeHints(params.device, input),
+      await params.host.appleApplications.applyRuntimeHints(device, input),
     clearRuntimeHints: async (input) =>
-      await params.host.appleApplications.clearRuntimeHints(params.device, input),
-    closeApplication: async (input) => await closeAppleApplication(params.host, binding, input),
+      await params.host.appleApplications.clearRuntimeHints(device, input),
+    closeApplication: async (input) => {
+      if (input.ensureReady) {
+        adoptReadiedDevice(await params.host.ensureReady(device, params.signal));
+      }
+      await closeAppleApplication(params.host, binding, input);
+    },
     finalizeApplicationClose: async (input) =>
-      await finalizeAppleApplicationClose(params.host, params.device, params.signal, input),
-    prepareAppleRunner: async (input) =>
-      await prepareAppleRunner(params.host, params.device, params.signal, input),
+      await finalizeAppleApplicationClose(params.host, device, params.signal, input),
+    prepareAppleRunner: async (input) => {
+      const result = await prepareAppleRunner(params.host, device, params.signal, input);
+      adoptReadiedDevice(result.readied);
+      return result.prepared;
+    },
     configureProviderPortReverse: unavailable,
   });
 }
@@ -91,7 +159,7 @@ export function bindAppleApplicationLifecycle(
 type BoundAppleInteractor = ReturnType<typeof bindLocalApplicationLifecycleInteractor>;
 
 async function openAppleApplication(
-  host: AppleLifecycleHost,
+  host: AppleLifecycleServices,
   binding: BoundAppleInteractor,
   input: OpenApplicationInput,
   observation: LaunchObservationPort | undefined,
@@ -99,7 +167,7 @@ async function openAppleApplication(
   const timing: MutableOpenTiming = {};
   const localIosSimulator = isIosSimulator(binding.device);
   const runner = createRunnerPrewarm(host, binding, input, timing);
-  const policy = resolveRunnerPrewarmPolicy(binding.device, input, localIosSimulator);
+  const policy = resolveRunnerPrewarmPolicy(binding.device, input, host.runnerFreeObservation);
   if (policy.runnerDemand) timing.runnerDemand = policy.runnerDemand;
   releaseSpeculativeRunner(host, binding, input, policy);
   const { shouldPrewarmRunner } = policy;
@@ -118,10 +186,21 @@ async function openAppleApplication(
       retainRunnerForRelaunch,
       timing,
     );
-    await applyAppleOpenRuntimeHints(input, timing);
+    const devClientLaunchUrl = await applyAppleOpenRuntimeHints(
+      host,
+      binding,
+      input,
+      localIosSimulator,
+      timing,
+    );
+    const launch = openLaunchPlan(
+      binding.device,
+      devClientLaunchUrl ? { ...input, runtimeLaunchUrl: devClientLaunchUrl } : input,
+      localIosSimulator,
+    );
     await prewarmAppleRunnerBeforeOpen(runner, shouldPrewarmRunner, input.prewarmRunnerBeforeOpen);
     const runnerTargetPredatesOpen = runner.wasAwaited();
-    await dispatchAppleOpen(binding, input, localIosSimulator, timing);
+    await dispatchAppleOpen(binding, input, launch, localIosSimulator, timing);
     await finishAppleRunnerPrewarm(runner, shouldPrewarmRunner, policy.awaitPrewarmAfterOpen);
     await notifyAppleRunnerRelaunch(
       host,
@@ -131,8 +210,23 @@ async function openAppleApplication(
       runnerTargetPredatesOpen,
       retainRunnerForRelaunch,
     );
-    await settleAppleOpen(host, binding, input, localIosSimulator, observation, timing);
-    return { appBundleId: input.appBundleId, timing };
+    const launchConfirmationReport = await settleAppleOpen(
+      host,
+      binding,
+      input,
+      localIosSimulator,
+      {
+        observation,
+        answerConfirmation: confirmationAnswer(binding, input, launch),
+        redispatchLaunchUrl: confirmationRedispatch(binding, input, launch),
+      },
+      timing,
+    );
+    return {
+      appBundleId: input.appBundleId,
+      timing,
+      ...(launchConfirmationReport ?? {}),
+    };
   } catch (error) {
     if (retainRunnerForRelaunch) {
       await host.appleApplications.stopRunnerSession(binding.device.id).catch(() => {});
@@ -142,7 +236,7 @@ async function openAppleApplication(
 }
 
 async function closeAppleApplicationForRelaunch(
-  host: AppleLifecycleHost,
+  host: AppleLifecycleServices,
   binding: BoundAppleInteractor,
   input: OpenApplicationInput,
   localIosSimulator: boolean,
@@ -164,18 +258,23 @@ async function closeAppleApplicationForRelaunch(
 }
 
 async function applyAppleOpenRuntimeHints(
+  host: AppleLifecycleServices,
+  binding: BoundAppleInteractor,
   input: OpenApplicationInput,
+  localIosSimulator: boolean,
   timing: MutableOpenTiming,
-): Promise<void> {
-  if (!hasRuntimeTransportHintValues(input.runtimeHints)) return;
-  if (!input.applyRuntimeHints) {
-    throw new AppError('COMMAND_FAILED', 'Runtime hint operation was not admitted for this open.', {
-      reason: 'runtime-hints-operation-missing',
-    });
-  }
+): Promise<string | undefined> {
+  const runtimeHints = input.runtimeHints;
+  if (!runtimeHints) return undefined;
   const startedAtMs = Date.now();
-  await input.applyRuntimeHints({ appId: input.appBundleId, values: input.runtimeHints });
+  const devClientLaunchUrl = localIosSimulator
+    ? await host.resolveDevClientLaunchUrl(binding.device, input)
+    : undefined;
+  if (!devClientLaunchUrl) {
+    await runtimeHints.apply({ appId: input.appBundleId, values: runtimeHints.values });
+  }
   timing.runtimeHintsDurationMs = elapsed(startedAtMs);
+  return devClientLaunchUrl;
 }
 
 async function prewarmAppleRunnerBeforeOpen(
@@ -191,10 +290,10 @@ async function prewarmAppleRunnerBeforeOpen(
 async function dispatchAppleOpen(
   binding: BoundAppleInteractor,
   input: OpenApplicationInput,
+  launch: AppleLaunchPlan,
   localIosSimulator: boolean,
   timing: MutableOpenTiming,
 ): Promise<void> {
-  const launch = openLaunchPlan(input, localIosSimulator);
   const startedAtMs = Date.now();
   await invokeApplicationOpen({
     device: binding.device,
@@ -220,21 +319,71 @@ async function dispatchAppleLaunchUrl(
     timing.launchUrlDurationMs = 0;
     return;
   }
+  const startedAtMs = Date.now();
+  await openLaunchUrl(binding, input, followUpUrl);
+  timing.launchUrlDurationMs = elapsed(startedAtMs);
+}
+
+/** Hands one URL to the device on its own, whatever the open's launch sequencing was. */
+async function openLaunchUrl(
+  binding: BoundAppleInteractor,
+  input: OpenApplicationInput,
+  url: string,
+): Promise<void> {
   const execution = {
     ...input.execution,
     clearAppState: undefined,
     launchConsole: undefined,
     launchArgs: undefined,
   };
-  const startedAtMs = Date.now();
   await invokeApplicationOpen({
     device: binding.device,
     interactor: await binding.resolveInteractor(execution, input.appBundleId),
-    positionals: [followUpUrl],
+    positionals: [url],
     appBundleId: input.appBundleId,
     execution,
   });
-  timing.launchUrlDurationMs = elapsed(startedAtMs);
+}
+
+/**
+ * How the settle answers a launch confirmation, present only when the launch handed SpringBoard a
+ * custom-scheme URL it may hold for the session app. The settle spends it on any launch the host AX
+ * bridge cannot read as up: a system surface over the app, or a target discovery that never
+ * answered.
+ */
+function confirmationAnswer(
+  binding: BoundAppleInteractor,
+  input: OpenApplicationInput,
+  { confirmation }: AppleLaunchPlan,
+): (() => Promise<LaunchConfirmationAttempt>) | undefined {
+  if (!confirmation) return undefined;
+  return async () => {
+    const { answerSimulatorLaunchConfirmation } = await loadLaunchConfirmation();
+    return await answerSimulatorLaunchConfirmation(
+      binding.device,
+      confirmation,
+      binding.resolveInteractor(input.execution, confirmation.appBundleId),
+      binding.signal,
+      input.execution.requestDeadlineAtMs,
+    );
+  };
+}
+
+/**
+ * Hands a confirmable launch URL to the device again. Only the settle calls it, and only once the
+ * bridge proves no process is running: an accept that died with the runner session that raised it
+ * leaves SpringBoard holding an URL whose answer is gone, and the device drops an URL it never
+ * delivered. Both are answered by the same `simctl openurl` the open already used.
+ */
+function confirmationRedispatch(
+  binding: BoundAppleInteractor,
+  input: OpenApplicationInput,
+  { confirmation }: AppleLaunchPlan,
+): (() => Promise<void>) | undefined {
+  if (!confirmation) return undefined;
+  return async () => {
+    await openLaunchUrl(binding, input, confirmation.url);
+  };
 }
 
 async function finishAppleRunnerPrewarm(
@@ -248,7 +397,7 @@ async function finishAppleRunnerPrewarm(
 }
 
 async function notifyAppleRunnerRelaunch(
-  host: AppleLifecycleHost,
+  host: AppleLifecycleServices,
   binding: BoundAppleInteractor,
   input: OpenApplicationInput,
   localIosSimulator: boolean,
@@ -302,13 +451,10 @@ function shouldRetainRunnerForRelaunch(
 }
 
 async function closeAppleApplication(
-  host: AppleLifecycleHost,
+  host: AppleLifecycleServices,
   binding: BoundAppleInteractor,
   input: CloseApplicationInput,
 ): Promise<void> {
-  if (input.ensureReady) {
-    await ensureAppleReady(host, binding.device, binding.signal);
-  }
   if (isApplePlatform(binding.device.platform) && !isIosSimulator(binding.device)) {
     await host.appleApplications.stopRunnerSession(binding.device.id);
   }
@@ -321,39 +467,61 @@ async function closeAppleApplication(
 }
 
 async function finalizeAppleApplicationClose(
-  host: AppleLifecycleHost,
+  host: AppleLifecycleServices,
   device: DeviceInfo,
   signal: AbortSignal,
   input: CloseApplicationFinalizationInput,
 ) {
   if (input.daemonShutdown) {
     await host.appleApplications.dismissCloseAlerts(device, input).catch(() => {});
-  } else if (input.retainRunner) {
-    host.appleApplications.scheduleRunnerIdleStop(device.id);
-    await host.appleApplications.dismissCloseAlerts(device, input).catch(() => {});
   } else {
-    await host.appleApplications.stopRunnerSession(device.id);
+    // The runner module owns the retain-vs-stop decision: it keeps warm reuse for an idle runner and
+    // stops one whose last exchange reported main-thread work still draining, so `close` never pools
+    // a stalled process back out to the next `open` (#2552). Awaited so the lease is released first.
+    await host.appleApplications.releaseRunnerOnClose(device.id, { retain: input.retainRunner });
     await host.appleApplications.dismissCloseAlerts(device, input).catch(() => {});
   }
   const shutdown =
     input.shutdownTarget && isIosSimulator(device)
-      ? await host.deviceShutdown.apple.shutdownTarget(device, signal)
+      ? await host.shutdownTarget(device, signal)
       : undefined;
   return shutdown === undefined ? {} : { shutdown };
 }
 
 async function prepareAppleRunner(
-  host: AppleLifecycleHost,
+  host: AppleLifecycleServices,
   device: DeviceInfo,
   signal: AbortSignal,
   input: PrepareAppleRunnerInput,
-): Promise<PrepareAppleRunnerResult> {
+): Promise<Readonly<{ readied: DeviceInfo; prepared: PrepareAppleRunnerResult }>> {
   // One budget covers the boot and the runner: a cold Simulator's boot spends part of it, and
   // the runner preparation gets what is left rather than the full budget again.
   const deadlineAtMs = Date.now() + input.timeoutMs;
-  await ensureAppleReady(host, device, signal, { deadlineAtMs });
-  const timeoutMs = Math.max(1, deadlineAtMs - Date.now());
-  return await host.appleApplications.prepareRunner(device, { ...input, timeoutMs }, signal);
+  const traceStarted = performance.now();
+  return await withDiagnosticTimer(
+    'prepare_apple_runner',
+    async () => {
+      const readied = await host.ensureReady(device, signal, { deadlineAtMs });
+      const timeoutMs = Math.max(1, deadlineAtMs - Date.now());
+      emitDiagnostic({
+        phase: 'prepare_apple_runner',
+        durationMs: performance.now() - traceStarted,
+        data: {
+          event: 'runner_start',
+          timeoutMs: input.timeoutMs,
+          remainingMs: deadlineAtMs - Date.now(),
+        },
+      });
+      const prepared = await host.appleApplications.prepareRunner(
+        readied,
+        { ...input, timeoutMs },
+        signal,
+      );
+      return { readied, prepared };
+    },
+    () => ({ timeoutMs: input.timeoutMs, remainingMs: deadlineAtMs - Date.now() }),
+    'readiness_start',
+  );
 }
 
 type RunnerPrewarm = Readonly<{
@@ -365,7 +533,7 @@ type RunnerPrewarm = Readonly<{
 }>;
 
 function createRunnerPrewarm(
-  host: AppleLifecycleHost,
+  host: AppleLifecycleServices,
   binding: BoundAppleInteractor,
   input: OpenApplicationInput,
   timing: MutableOpenTiming,
@@ -424,15 +592,65 @@ function isUnawaitedPhysicalIosOpen(device: DeviceInfo, input: OpenApplicationIn
   );
 }
 
+/**
+ * How the open dispatches its app and launch URL. `followUpUrl` is how the URL is dispatched;
+ * `confirmation` is whether SpringBoard may hold it, so a direct Simulator launch carries both.
+ * `confirmation`: the custom-scheme launch URL an iOS Simulator hands to SpringBoard for the
+ * session app, which may hold the launch behind an `Open in "<App>"?` confirmation. The app comes
+ * from the caller: a named app with `--launch-url` or a URL positional, or for a bare URL the app
+ * the session was already bound to. It is never resolved from the URL's scheme owner, which is what
+ * the confirmation is checked against.
+ */
+type AppleLaunchPlan = Readonly<{
+  positionals: readonly string[];
+  followUpUrl?: string;
+  confirmation?: LaunchConfirmationTarget;
+}>;
+
 function openLaunchPlan(
+  device: DeviceInfo,
   input: OpenApplicationInput,
   foldLaunchUrl: boolean,
-): Readonly<{ positionals: readonly string[]; followUpUrl?: string }> {
+): AppleLaunchPlan {
   const url = input.runtimeLaunchUrl?.trim();
   const target = input.positionals.length === 1 ? input.positionals[0]?.trim() : undefined;
-  if (!url || !target || isDeepLinkTarget(target)) return { positionals: input.positionals };
-  if (foldLaunchUrl && !isDirectAppLaunch(input)) return { positionals: [target, url] };
-  return { positionals: input.positionals, followUpUrl: url };
+  if (!url || !target || isDeepLinkTarget(target)) {
+    const confirmation = appDirectedUrlConfirmation(device, input);
+    return { positionals: input.positionals, ...(confirmation ? { confirmation } : {}) };
+  }
+  const confirmation = confirmableLaunchUrl(device, input.appBundleId, url);
+  const confirmable = confirmation ? { confirmation } : {};
+  if (foldLaunchUrl && !isDirectAppLaunch(input)) {
+    return { positionals: [target, url], ...confirmable };
+  }
+  return { positionals: input.positionals, followUpUrl: url, ...confirmable };
+}
+
+/** `open <app> <url>`, or `open <url>` on a session already bound to an app. */
+function appDirectedUrlConfirmation(
+  device: DeviceInfo,
+  input: OpenApplicationInput,
+): LaunchConfirmationTarget | undefined {
+  const [first, second, ...rest] = input.positionals.map((positional) => positional.trim());
+  if (!first || rest.length > 0) return undefined;
+  if (second === undefined) {
+    return isDeepLinkTarget(first)
+      ? confirmableLaunchUrl(device, input.boundAppBundleId, first)
+      : undefined;
+  }
+  return !isDeepLinkTarget(first) && isDeepLinkTarget(second)
+    ? confirmableLaunchUrl(device, input.appBundleId, second)
+    : undefined;
+}
+
+function confirmableLaunchUrl(
+  device: DeviceInfo,
+  appBundleId: string | undefined,
+  url: string,
+): LaunchConfirmationTarget | undefined {
+  if (!isHandheldAppleSimulator(device)) return undefined;
+  if (appBundleId === undefined || isWebUrl(url)) return undefined;
+  return { url, appBundleId };
 }
 
 function isDirectAppLaunch(input: OpenApplicationInput): boolean {

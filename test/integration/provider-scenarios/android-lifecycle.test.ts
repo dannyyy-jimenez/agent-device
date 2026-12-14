@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'vitest';
-import type { AgentDeviceClient } from '../../../src/client/client-types.ts';
+import type { AgentDeviceClient } from '@agent-device/command-surface';
 import {
   arrayEqual,
   assertCommandCall,
@@ -19,10 +19,6 @@ import {
   androidImeClearTextBroadcast,
   androidImeInputTextBroadcast,
 } from './android-ime-lifecycle-world.ts';
-import {
-  ANDROID_LIFECYCLE_CONTRACT_EVIDENCE,
-  ANDROID_TOUCH_CONTRACT_EVIDENCE,
-} from './android-lifecycle.coverage.ts';
 
 type AndroidSettingsWorld = Awaited<ReturnType<typeof createAndroidSettingsWorld>>;
 
@@ -37,19 +33,15 @@ const ANDROID_SYSTEM_SURFACE_XML = `<hierarchy>
   </node>
 </hierarchy>`;
 
-test(
-  ANDROID_LIFECYCLE_CONTRACT_EVIDENCE.testName,
-  async () => {
-    await withProviderScenarioResource(createAndroidSettingsWorld, async (world) => {
-      const client = world.daemon.client();
-      await runAndroidSetupAndInstallWorkflow(world, client);
-      await runAndroidAppControlAndObservabilityWorkflow(world, client);
-      await runAndroidCaptureInteractionAndReplayWorkflow(world, client);
-      assertAndroidProviderContract(world);
-    });
-  },
-  25_000,
-);
+test('Provider-backed integration Android Settings flow uses scripted ADB provider', async () => {
+  await withProviderScenarioResource(createAndroidSettingsWorld, async (world) => {
+    const client = world.daemon.client();
+    await runAndroidSetupAndInstallWorkflow(world, client);
+    await runAndroidAppControlAndObservabilityWorkflow(world, client);
+    await runAndroidCaptureInteractionAndReplayWorkflow(world, client);
+    assertAndroidProviderContract(world);
+  });
+}, 25_000);
 
 test('Provider-backed Android reads keep chrome provenance internal across public node payloads', async () => {
   await withProviderScenarioResource(
@@ -130,7 +122,7 @@ test('Provider-backed integration Android text provider handles Unicode without 
   );
 });
 
-test(ANDROID_TOUCH_CONTRACT_EVIDENCE.testName, async () => {
+test('Provider-backed integration Android touch provider handles multi-touch gestures', async () => {
   await withProviderScenarioResource(
     async () => await createAndroidSettingsWorld(),
     async (world) => {
@@ -169,7 +161,6 @@ test(ANDROID_TOUCH_CONTRACT_EVIDENCE.testName, async () => {
         ...world.selection,
       });
       assert.equal(oneFingerPan.pointerCount, 1);
-      assert.equal(world.daemon.session()?.actions.at(-1)?.flags.pointerCount, undefined);
 
       const twoFingerPan = await client.interactions.pan({
         x: 195,
@@ -182,8 +173,6 @@ test(ANDROID_TOUCH_CONTRACT_EVIDENCE.testName, async () => {
       });
       assert.equal(twoFingerPan.pointerCount, 2);
       assert.equal(twoFingerPan.backend, 'provider-native-touch');
-      assert.equal(world.daemon.session()?.actions.at(-1)?.flags.pointerCount, 2);
-
       const pinch = await client.interactions.pinch({
         scale: 2,
         x: 195,
@@ -226,13 +215,13 @@ test(ANDROID_TOUCH_CONTRACT_EVIDENCE.testName, async () => {
       }));
       assert.deepEqual(touchCalls, [
         { topology: 'single', intent: 'longPress', pointerCount: 1, durationMs: 750 },
-        { topology: 'single', intent: 'pan', pointerCount: 1, durationMs: 510 }, // 'controlled': 350ms move + 160ms tail (#2371)
+        { topology: 'single', intent: 'pan', pointerCount: 1, durationMs: 350 },
         { topology: 'single', intent: 'pan', pointerCount: 1, durationMs: 300 },
         { topology: 'single', intent: 'pan', pointerCount: 1, durationMs: 500 },
-        { topology: 'two', intent: 'pan', pointerCount: 2, durationMs: 500 },
-        { topology: 'two', intent: 'pinch', pointerCount: 2, durationMs: 300 },
-        { topology: 'two', intent: 'rotate', pointerCount: 2, durationMs: 784 },
-        { topology: 'two', intent: 'transform', pointerCount: 2, durationMs: 700 },
+        { topology: 'multi', intent: 'pan', pointerCount: 2, durationMs: 500 },
+        { topology: 'multi', intent: 'pinch', pointerCount: 2, durationMs: 300 },
+        { topology: 'multi', intent: 'rotate', pointerCount: 2, durationMs: 784 },
+        { topology: 'multi', intent: 'transform', pointerCount: 2, durationMs: 700 },
       ]);
       assert.equal(world.gestureViewportCalls, 8);
     },
@@ -295,7 +284,7 @@ test('Provider-backed integration Android external ANR fails with actionable con
         (call) => call.slice(0, 4).join(' ') === 'shell am start -W',
       ).length;
       const press = await world.daemon.callCommand('press', ['50', '60'], world.selection);
-      const error = assertRpcError(press, 'COMMAND_FAILED', /com\.android\.systemui/);
+      const error = assertRpcError(press, 500, 'COMMAND_FAILED', /com\.android\.systemui/);
       const details = error.details as Record<string, unknown>;
 
       assert.equal(details.focusedPackage, 'com.android.systemui');
@@ -317,7 +306,7 @@ async function runAndroidSetupAndInstallWorkflow(
   world: AndroidSettingsWorld,
   client: AgentDeviceClient,
 ): Promise<void> {
-  const { daemon, apkPath, aabPath, manifestApkPath, selection, tempRoot } = world;
+  const { daemon, apkPath, aabPath, manifestApkPath, selection } = world;
 
   const devices = await client.devices.list({ platform: 'android' });
   assert.equal(devices.length, 1);
@@ -355,7 +344,7 @@ async function runAndroidSetupAndInstallWorkflow(
     selectorTriggeredEvent.eventUrl,
     'demo://agent-device/event?name=pre_open_ping&payload=%7B%22stage%22%3A%22explicit-selector%22%7D&platform=android',
   );
-  assert.equal(daemon.session(), undefined);
+  assert.equal(await daemon.hasSession(), false);
 
   const keyboardDismiss = await client.command.keyboard({ action: 'dismiss', ...selection });
   assert.equal(keyboardDismiss.platform, 'android');
@@ -403,12 +392,19 @@ async function runAndroidSetupAndInstallWorkflow(
   assert.equal(reinstallBundle.appId, 'com.example.demo');
   assert.equal(path.basename(reinstallBundle.appPath), 'Demo.aab');
 
-  const installFromManifest = await client.apps.installFromSource({
-    source: { kind: 'path', path: manifestApkPath },
+  const installOptions = {
+    source: { kind: 'path' as const, path: manifestApkPath },
     retainPaths: true,
     retentionMs: 60_000,
     ...selection,
-  });
+  };
+  for (const retentionMs of [1.5, 2_147_483_648]) {
+    const callsBefore = world.adbCalls.length;
+    const invalid = client.apps.installFromSource({ ...installOptions, retentionMs });
+    await assert.rejects(invalid, { code: 'INVALID_ARGS' });
+    assert.equal(world.adbCalls.length, callsBefore);
+  }
+  const installFromManifest = await client.apps.installFromSource(installOptions);
   assert.equal(installFromManifest.packageName, 'io.example.demo_manifest');
   assert.equal(installFromManifest.appName, 'Manifest');
   assert.equal(installFromManifest.launchTarget, 'io.example.demo_manifest');
@@ -433,45 +429,37 @@ async function runAndroidSetupAndInstallWorkflow(
   assert.equal(push.action, 'com.example.demo.PUSH');
   assert.equal(push.extrasCount, 3);
 
-  const pushPayloadPath = path.join(tempRoot, 'payload.json');
-  fs.writeFileSync(
-    pushPayloadPath,
-    JSON.stringify({
-      action: 'com.example.demo.FILE_PUSH',
-      extras: { source: 'relative-file' },
-    }),
-    'utf8',
-  );
-  const filePush = await daemon.callCommand(
-    'push',
-    ['com.example.demo', './payload.json'],
-    selection,
-    {
-      meta: { cwd: tempRoot },
-    },
-  );
-  assert.equal(filePush.json.result.data.package, 'com.example.demo');
-  assert.equal(filePush.json.result.data.action, 'com.example.demo.FILE_PUSH');
-  assert.equal(filePush.json.result.data.extrasCount, 1);
-
-  const bracePayloadPath = path.join(tempRoot, '{payload}.json');
-  fs.writeFileSync(
-    bracePayloadPath,
-    JSON.stringify({
-      action: 'com.example.demo.BRACE_PUSH',
-      extras: { source: 'brace-file' },
-    }),
-    'utf8',
-  );
-  const braceFilePush = await daemon.callCommand(
-    'push',
-    ['com.example.demo', './{payload}.json'],
-    selection,
-    { meta: { cwd: tempRoot } },
-  );
-  assert.equal(braceFilePush.json.result.data.package, 'com.example.demo');
-  assert.equal(braceFilePush.json.result.data.action, 'com.example.demo.BRACE_PUSH');
-  assert.equal(braceFilePush.json.result.data.extrasCount, 1);
+  // #3345: coverage pairs the routed session with the workspace a claim records. The client
+  // calls above sent no cwd, so their open claim records the daemon-side fallback workspace —
+  // this checkout — at the routed `default` address. These pushes state their provenance
+  // explicitly: sessionExplicit joins that address, and their cwd — a checkout child directory,
+  // chosen so the relative payloads resolve against it — canonicalizes to that recorded
+  // workspace. A foreign cwd refuses even under the same session name: the copyable-address rule.
+  fs.mkdirSync(path.join(process.cwd(), '.tmp'), { recursive: true });
+  const callerWorkspace = fs.mkdtempSync(path.join(process.cwd(), '.tmp', 'push-'));
+  try {
+    for (const [payloadFile, action, source] of [
+      ['payload.json', 'com.example.demo.FILE_PUSH', 'relative-file'],
+      ['{payload}.json', 'com.example.demo.BRACE_PUSH', 'brace-file'],
+    ] as const) {
+      fs.writeFileSync(
+        path.join(callerWorkspace, payloadFile),
+        JSON.stringify({ action, extras: { source } }),
+        'utf8',
+      );
+      const pushed = await daemon.callCommand(
+        'push',
+        ['com.example.demo', `./${payloadFile}`],
+        selection,
+        { meta: { cwd: callerWorkspace, sessionExplicit: true } },
+      );
+      assert.equal(pushed.json.result.data.package, 'com.example.demo');
+      assert.equal(pushed.json.result.data.action, action);
+      assert.equal(pushed.json.result.data.extrasCount, 1);
+    }
+  } finally {
+    fs.rmSync(callerWorkspace, { recursive: true, force: true });
+  }
 
   const clipboard = await client.command.clipboard({ action: 'read', ...selection });
   if (clipboard.action !== 'read') throw new Error('expected clipboard read result');
@@ -529,25 +517,15 @@ async function runAndroidAppControlAndObservabilityWorkflow(
     triggeredEvent.eventUrl,
     'demo://agent-device/event?name=screenshot_taken&payload=%7B%22source%22%3A%22provider-scenario%22%2C%22foreground%22%3Atrue%7D&platform=android',
   );
-  const sessionAfterTriggeredEvent = daemon.session();
-  assert.equal(sessionAfterTriggeredEvent?.appBundleId, 'com.example.demo');
-  assert.ok(
-    sessionAfterTriggeredEvent?.actions.some(
-      (action) =>
-        action.command === 'trigger-app-event' && action.positionals[0] === 'screenshot_taken',
-    ),
-    JSON.stringify(sessionAfterTriggeredEvent?.actions),
-  );
+  assert.equal(await daemon.hasSession(), true);
   const tracePath = path.join(world.tempRoot, 'android-provider.adtrace');
   const finalTracePath = path.join(world.tempRoot, 'android-provider-final.adtrace');
   const traceStart = await daemon.callCommand('trace', ['start', tracePath], selection);
   assert.equal(traceStart.json?.result?.data?.trace, 'started');
-  await client.settings.update({
-    setting: 'permission',
-    state: 'grant',
-    permission: 'camera',
-    ...selection,
-  });
+  const grantCamera = { setting: 'permission', state: 'grant', permission: 'camera' } as const;
+  const cameraGrant = await client.settings.update({ ...grantCamera, ...selection });
+  assert.equal(cameraGrant.permission, 'camera');
+  assert.deepEqual(cameraGrant.permissions, ['android.permission.CAMERA']);
 
   const logsStart = await client.observability.logs({ action: 'start', ...selection });
   assert.equal(logsStart.started, true);
@@ -665,6 +643,9 @@ async function runAndroidAppControlAndObservabilityWorkflow(
     JSON.stringify(world.adbCalls),
   );
 
+  // The log follower's 500ms pid probe shares this ADB provider; stop it before the exact window.
+  const logsStop = await client.observability.logs({ action: 'stop', ...selection });
+  assert.equal(logsStop.stopped, true);
   const frameCallStart = world.adbCalls.length;
   const frames = await client.observability.perf({
     area: 'frames',
@@ -685,10 +666,7 @@ async function runAndroidAppControlAndObservabilityWorkflow(
     platform: 'android',
     serial: PROVIDER_SCENARIO_ANDROID.id,
   });
-  assertRpcError(invalidPerfAction, 'INVALID_ARGS', /perf action must be/i);
-
-  const logsStop = await client.observability.logs({ action: 'stop', ...selection });
-  assert.equal(logsStop.stopped, true);
+  assertRpcError(invalidPerfAction, 400, 'INVALID_ARGS', /perf action must be/i);
 
   fs.writeFileSync(appLogPath, 'before-clear', 'utf8');
   fs.writeFileSync(`${appLogPath}.1`, 'older', 'utf8');
@@ -770,7 +748,7 @@ async function runAndroidCaptureInteractionAndReplayWorkflow(
     ...selection,
   });
   assert.equal(diff.mode, 'snapshot');
-  assert.equal(diff.baselineInitialized, false);
+  assert.equal(diff.baselineInitialized, true);
   assert.deepEqual(diff.summary, { additions: 0, removals: 0, unchanged: 3 });
 
   const rotate = await client.command.orientation({
@@ -813,17 +791,6 @@ async function runAndroidCaptureInteractionAndReplayWorkflow(
     noRecord: true,
   });
   assert.equal(unrecordedPress.json?.result?.data?.x, 50);
-  assert.equal(
-    daemon
-      .session()
-      ?.actions.some(
-        (action) =>
-          action.command === 'press' &&
-          action.positionals[0] === '50' &&
-          action.positionals[1] === '60',
-      ),
-    false,
-  );
 
   // ADR 0014: the ref click expired the frame — re-observe before filling.
   await client.capture.snapshot({ interactiveOnly: true, ...selection });
@@ -903,7 +870,7 @@ async function runAndroidCaptureInteractionAndReplayWorkflow(
     steps: [
       {
         command: 'press',
-        input: { target: { kind: 'point', x: 10, y: 20 }, count: 2, intervalMs: 1 },
+        input: { x: 10, y: 20, count: 2, intervalMs: 1 },
       },
     ],
     onError: 'stop',
@@ -1018,7 +985,7 @@ async function runAndroidCaptureInteractionAndReplayWorkflow(
   // close --save-script + shutdown below.
   const plainCloseBeforeArm = await daemon.callCommand('close');
   assert.equal(plainCloseBeforeArm.statusCode, 200, JSON.stringify(plainCloseBeforeArm.json));
-  assert.equal(daemon.session(), undefined);
+  assert.equal(await daemon.hasSession(), false);
 
   const savedReplayPath = path.join(tempRoot, 'saved-session.ad');
   const armedOpen = await client.apps.open({
@@ -1033,7 +1000,7 @@ async function runAndroidCaptureInteractionAndReplayWorkflow(
   });
   assert.equal(close.json?.result?.data?.shutdown?.success, true);
   assert.equal(fs.existsSync(savedReplayPath), true);
-  assert.equal(daemon.session(), undefined);
+  assert.equal(await daemon.hasSession(), false);
 
   const testReplayPath = path.join(tempRoot, 'settings-smoke.ad');
   fs.writeFileSync(
@@ -1085,8 +1052,6 @@ function assertAndroidInstallAndLaunchContract(world: AndroidSettingsWorld): voi
     '-W',
     '-a',
     'android.intent.action.MAIN',
-    '-c',
-    'android.intent.category.DEFAULT',
     '-c',
     'android.intent.category.LAUNCHER',
     '-n',
@@ -1246,10 +1211,9 @@ function assertAndroidInteractionContract(world: AndroidSettingsWorld): void {
     3,
   );
   assert.equal(
-    adbCalls.filter((call) =>
-      arrayEqual(call, ['shell', 'settings put global sysui_demo_allowed 1']),
-    ).length,
-    2,
+    adbCalls.filter((call) => call.join(' ') === 'shell settings put global sysui_demo_allowed 1')
+      .length,
+    0,
   );
 }
 

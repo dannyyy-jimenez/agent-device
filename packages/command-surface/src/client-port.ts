@@ -24,6 +24,8 @@ import type {
   FoldCommandOptions,
   AppStateCommandOptions,
   AppSwitcherCommandOptions,
+  SpeakOptions,
+  InjectAudioOptions,
   AppTriggerEventOptions,
   AppUninstallOptions,
   AppUninstallResponse,
@@ -183,6 +185,8 @@ export type AgentDeviceClient = {
     open: (options: AppOpenOptions) => Promise<AppOpenResult>;
     close: (options?: AppCloseOptions) => Promise<AppCloseResult>;
     push: (options: AppPushOptions) => Promise<CommandResult<'push'>>;
+    speak: (options: SpeakOptions) => Promise<CommandResult<'speak'>>;
+    injectAudio: (options: InjectAudioOptions) => Promise<CommandResult<'inject-audio'>>;
     triggerEvent: (options: AppTriggerEventOptions) => Promise<CommandResult<'trigger-app-event'>>;
   };
   materializations: {

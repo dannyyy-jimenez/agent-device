@@ -9,6 +9,8 @@ export type {
   AppListOptions,
   AppOpenOptions,
   AppOpenResult,
+  SpeakOptions,
+  InjectAudioOptions,
   AppPushOptions,
   AppTriggerEventOptions,
   AppUninstallOptions,

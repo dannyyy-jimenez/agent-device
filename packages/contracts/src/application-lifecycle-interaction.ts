@@ -171,6 +171,19 @@ export async function invokeApplicationOpen(
   assertOpenPositionals(positionals);
   const app = positionals[0];
   const url = positionals[1];
+  if (execution.voice) {
+    if (!app || url !== undefined || isDeepLinkTarget(app) || execution.launchConsole)
+      throw new AppError(
+        'INVALID_ARGS',
+        '--voice requires a direct test app launch without --launch-console.',
+      );
+    if (
+      !isIosFamily(device) ||
+      device.kind !== 'simulator' ||
+      (device.appleOs && device.appleOs !== 'ios')
+    )
+      throw new AppError('UNSUPPORTED_OPERATION', '--voice requires a local iOS Simulator.');
+  }
   if (!app) {
     await invokeDeviceOpen(params);
     return;
@@ -263,6 +276,7 @@ async function invokeApplicationTargetOpen(
   return await interactor.open(app, {
     activity: execution.activity,
     appBundleId: params.appBundleId,
+    ...(execution.voice ? { voice: true } : {}),
     launchConsole: execution.launchConsole,
     launchArgs: execution.launchArgs ? [...execution.launchArgs] : undefined,
     terminateRunningApp: params.terminateRunningApp,

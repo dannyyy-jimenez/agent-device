@@ -1020,6 +1020,8 @@ function createStubClient(params: {
         identifiers: { session: 'default' },
       }),
       push: unexpectedCommandCall,
+      speak: unexpectedCommandCall,
+      injectAudio: unexpectedCommandCall,
       triggerEvent: unexpectedCommandCall,
     },
     materializations: {

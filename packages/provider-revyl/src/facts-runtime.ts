@@ -184,6 +184,7 @@ export function revylFacts(device: DeviceInfo): RuntimeFacts<PlatformRuntimeOper
       ...revylUnsupportedOperationFacts(),
       ...revylSettingsOperationFacts(device),
       ...audioProbeRuntimeOperationFacts({
+        microphone: audioProbeUnavailable,
         capture: audioProbeUnavailable,
         query: audioProbeUnavailable,
       }),
@@ -238,6 +239,7 @@ export const revylUnavailableCells = Object.freeze({
   awaitAlert: liveSessionUnavailable,
   acceptAlert: liveSessionUnavailable,
   dismissAlert: liveSessionUnavailable,
+  microphone: liveSessionUnavailable,
   audioProbeCapture: liveSessionUnavailable,
   audioProbeQuery: liveSessionUnavailable,
   perf: liveSessionUnavailable,

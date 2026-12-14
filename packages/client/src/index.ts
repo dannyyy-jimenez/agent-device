@@ -36,11 +36,7 @@ import type {
   SessionSaveScriptResult,
   TransformGestureOptions,
 } from '@agent-device/contracts/client';
-import type {
-  AgentArtifactsResult,
-  CloudArtifact,
-  CloudArtifactsResult,
-} from '@agent-device/contracts/observability';
+import type { AgentArtifactsResult } from '@agent-device/contracts/observability';
 import type { MetroPrepareOptions } from '@agent-device/contracts/remote';
 import {
   isNonDefaultResponseLevel,
@@ -574,7 +570,10 @@ export function createAgentDeviceClient(
       events: async (options = {}) => await executeCommand('events', options),
       network: async (options = {}) =>
         options.action === 'export'
-          ? await exportBrowserStackNetworkLogs(executeCommand, options)
+          ? await exportNetworkLogs(executeCommand, options, {
+              env: host.env,
+              cwd: config.cwd ?? host.cwd,
+            })
           : await executeCommand('network', options),
       audio: async (options = {}) => await executeCommand('audio', options),
     },
@@ -603,112 +602,69 @@ type ExecuteCommand = <T>(
   options?: InternalRequestOptions,
 ) => Promise<T>;
 
-const NETWORK_LOGS_PROVIDER = 'browserstack';
-
-/**
- * Exports the BrowserStack session network-log HAR to a file.
- *
- * The daemon resolves the active lease's provider session id; the HAR itself is fetched here with
- * the BrowserStack credentials from the environment, so they never cross the daemon wire. Only
- * BrowserStack records a session HAR, so a different provider fails with a clear message.
- */
-async function exportBrowserStackNetworkLogs(
+async function exportNetworkLogs(
   executeCommand: ExecuteCommand,
   options: NetworkOptions,
+  host: HostEnvironment,
 ): Promise<NetworkLogsExportResult> {
-  const outPath = requireNetworkExportOutPath(options.out);
-  const target = await resolveNetworkLogsTarget(executeCommand, options);
-  const credentials = requireBrowserStackCredentials();
-  const [{ fetchBrowserStackNetworkLogs }, { readVersion }, fs, path, { resolveUserPath }] =
-    await Promise.all([
-      import('@agent-device/browserstack'),
-      import('@agent-device/host-kit/version'),
-      import('node:fs/promises'),
-      import('node:path'),
-      import('@agent-device/host-kit/path-resolution'),
-    ]);
-  const har = await fetchBrowserStackNetworkLogs(target.providerSessionId, {
-    clientVersion: readVersion(),
-    env: process.env,
-    username: credentials.username,
-    accessKey: credentials.accessKey,
-  });
-  const resolvedPath = resolveUserPath(outPath, { cwd: process.cwd(), env: process.env });
-  await fs.mkdir(path.dirname(resolvedPath), { recursive: true });
-  await fs.writeFile(resolvedPath, `${JSON.stringify(har.har, null, 2)}\n`);
-  return {
-    path: resolvedPath,
-    provider: target.provider,
-    providerSessionId: target.providerSessionId,
-    entryCount: har.entryCount,
-    url: har.url,
-  };
-}
-
-function requireNetworkExportOutPath(out: string | undefined): string {
-  if (out && out.trim().length > 0) return out;
-  throw new AppError('INVALID_ARGS', 'network export requires --out <path>.');
-}
-
-function requireBrowserStackCredentials(): { username: string; accessKey: string } {
-  const username = process.env.BROWSERSTACK_USERNAME;
-  const accessKey = process.env.BROWSERSTACK_ACCESS_KEY;
-  if (username && accessKey) return { username, accessKey };
-  throw new AppError(
-    'INVALID_ARGS',
-    'network export requires BROWSERSTACK_USERNAME and BROWSERSTACK_ACCESS_KEY in the environment.',
-  );
-}
-
-/**
- * Resolves the provider session to export from.
- *
- * A `--provider-session` id is used directly. Otherwise the daemon's artifact listing supplies the
- * active lease's provider session id.
- */
-async function resolveNetworkLogsTarget(
-  executeCommand: ExecuteCommand,
-  options: NetworkOptions,
-): Promise<{ provider: string; providerSessionId: string }> {
-  const provider = options.provider ?? NETWORK_LOGS_PROVIDER;
-  if (provider !== NETWORK_LOGS_PROVIDER) {
-    throw new AppError(
-      'INVALID_ARGS',
-      `network export supports the ${NETWORK_LOGS_PROVIDER} provider only.`,
-      {
-        provider,
-      },
-    );
-  }
-  if (options.providerSessionId) {
-    return { provider, providerSessionId: options.providerSessionId };
-  }
-  const artifacts = await executeCommand<AgentArtifactsResult>('artifacts', {
-    session: options.session,
-    provider,
-  });
-  const providerSessionId = readNetworkLogsSessionId(artifacts);
+  if (!options.out?.trim())
+    throw new AppError('INVALID_ARGS', 'network export requires --out <path>.');
+  let { provider, providerSessionId } = options;
   if (!providerSessionId) {
+    const artifacts = await executeCommand<AgentArtifactsResult>('artifacts', {
+      session: options.session,
+      provider,
+    });
+    if ('cloudArtifacts' in artifacts) {
+      if (provider && artifacts.provider !== provider)
+        throw new AppError('INVALID_ARGS', 'The active session belongs to a different provider.');
+      provider = artifacts.provider;
+      providerSessionId =
+        artifacts.providerSessionId ??
+        artifacts.cloudArtifacts.find((item) => item.metadata?.format === 'har')?.providerSessionId;
+    }
+  }
+  if (!providerSessionId)
     throw new AppError(
       'INVALID_ARGS',
-      'network export needs an active BrowserStack lease or --provider-session <id>.',
+      'network export needs an active cloud lease or --provider-session <id>.',
     );
+  const { primePluginConnections, primedPluginConnection, pluginConnectionNames } =
+    await import('@agent-device/plugins/connection');
+  await primePluginConnections(host.env);
+  if (!provider) {
+    const matches = pluginConnectionNames(host.env).filter(
+      (name) => primedPluginConnection(name, host.env)?.exportNetworkLogs,
+    );
+    if (matches.length !== 1)
+      throw new AppError(
+        'INVALID_ARGS',
+        matches.length
+          ? 'Choose a network export plugin with --provider.'
+          : 'Install a provider plugin supporting network export.',
+      );
+    provider = matches[0]!;
   }
-  return { provider, providerSessionId };
-}
-
-/** Reads the provider session id from a cloud artifacts listing, ignoring daemon artifact results. */
-function readNetworkLogsSessionId(result: AgentArtifactsResult): string | undefined {
-  if (!isCloudArtifactsResult(result)) return undefined;
-  if (result.providerSessionId) return result.providerSessionId;
-  const networkLogs = result.cloudArtifacts.find(
-    (artifact: CloudArtifact) => artifact.metadata?.format === 'har',
-  );
-  return networkLogs?.providerSessionId;
-}
-
-function isCloudArtifactsResult(result: AgentArtifactsResult): result is CloudArtifactsResult {
-  return 'cloudArtifacts' in result;
+  const connection = primedPluginConnection(provider, host.env);
+  if (!connection?.exportNetworkLogs)
+    throw new AppError(
+      'UNSUPPORTED_OPERATION',
+      'The selected provider has no installed network export capability.',
+      { provider },
+    );
+  const { har, entryCount, url } = await connection.exportNetworkLogs({
+    ...host,
+    providerSessionId,
+  });
+  const [fs, path, { resolveUserPath }] = await Promise.all([
+    import('node:fs/promises'),
+    import('node:path'),
+    import('@agent-device/host-kit/path-resolution'),
+  ]);
+  const output = resolveUserPath(options.out, host);
+  await fs.mkdir(path.dirname(output), { recursive: true });
+  await fs.writeFile(output, JSON.stringify(har, null, 2) + '\n', { mode: 0o600 });
+  return { path: output, provider, providerSessionId, entryCount, url };
 }
 
 function translatedGestureInput(

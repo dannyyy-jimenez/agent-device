@@ -728,6 +728,7 @@ class FakeCloudProviderServer extends CloudWebDriverTestServer {
       case 'GET /app-automate/sessions/wd-1.json':
         return cloudWebDriverTestJson({
           automation_session: {
+            build_hashed_id: 'build-9',
             video_url: 'https://provider.example/video.mp4',
             appium_logs_url: 'https://provider.example/appium.log',
             device_logs_url: 'https://provider.example/device.log',

@@ -8,7 +8,7 @@ import {
   createCloudWebDriverCapabilities,
   type CloudWebDriverCapabilityOverrides,
 } from './capabilities.ts';
-const BROWSERSTACK_CAPABILITY_OVERRIDES = { launchArgs: { support: 'supported' } } as const;
+const LAUNCH_ARGUMENT_CAPABILITIES = { launchArgs: { support: 'supported' } } as const;
 import type { WebDriverClient, W3CActionSequence } from './webdriver-client.ts';
 import { createWebDriverInteractor } from './webdriver-interactor.ts';
 import { isWebDriverRequestTimeout } from './webdriver-transport.ts';
@@ -538,7 +538,7 @@ function launchWorld(platform: 'ios' | 'android', overrides?: CloudWebDriverCapa
 // Process arguments are read once at process start, so activating a running app would foreground
 // the old process and drop them without any error. A launch carrying arguments must terminate.
 test('iOS launch arguments terminate the running app and go through mobile: launchApp', async () => {
-  const { interactor, transcript } = launchWorld('ios', BROWSERSTACK_CAPABILITY_OVERRIDES);
+  const { interactor, transcript } = launchWorld('ios', LAUNCH_ARGUMENT_CAPABILITIES);
 
   await interactor.open('com.example.app', { launchArgs: ['-channel', 'qa-IDP-1234'] });
 
@@ -549,7 +549,7 @@ test('iOS launch arguments terminate the running app and go through mobile: laun
 });
 
 test('a launch without arguments still activates rather than relaunching', async () => {
-  const { interactor, transcript } = launchWorld('ios', BROWSERSTACK_CAPABILITY_OVERRIDES);
+  const { interactor, transcript } = launchWorld('ios', LAUNCH_ARGUMENT_CAPABILITIES);
 
   await interactor.open('com.example.app', {});
 
@@ -557,7 +557,7 @@ test('a launch without arguments still activates rather than relaunching', async
 });
 
 test('terminateRunningApp is honoured on its own, without launch arguments', async () => {
-  const { interactor, transcript } = launchWorld('ios', BROWSERSTACK_CAPABILITY_OVERRIDES);
+  const { interactor, transcript } = launchWorld('ios', LAUNCH_ARGUMENT_CAPABILITIES);
 
   await interactor.open('com.example.app', { terminateRunningApp: true });
 
@@ -582,7 +582,7 @@ test('launch arguments are refused on a provider that has not declared the capab
 // Android carries launch arguments as typed intent extras, not process arguments. `stop` is what
 // makes them reach a fresh process; without it the extras would land on the running one.
 test('Android launch arguments become typed intent extras on a force-stopped start', async () => {
-  const { interactor, transcript } = launchWorld('android', BROWSERSTACK_CAPABILITY_OVERRIDES);
+  const { interactor, transcript } = launchWorld('android', LAUNCH_ARGUMENT_CAPABILITIES);
 
   await interactor.open('com.example.app', {
     launchArgs: ['--es', 'otaChannel', 'qa-1234', '--ez', 'fresh', 'true'],
@@ -602,7 +602,7 @@ test('Android launch arguments become typed intent extras on a force-stopped sta
 });
 
 test('an explicit --activity overrides the resolved current activity', async () => {
-  const { interactor, transcript } = launchWorld('android', BROWSERSTACK_CAPABILITY_OVERRIDES);
+  const { interactor, transcript } = launchWorld('android', LAUNCH_ARGUMENT_CAPABILITIES);
 
   await interactor.open('com.example.app', {
     activity: '.Launcher',
@@ -615,7 +615,7 @@ test('an explicit --activity overrides the resolved current activity', async () 
 // Appium validates the extra's type field but not its operands, so a malformed pair would reach the
 // device as a silently missing extra. It has to be refused here.
 test('an unsupported Android launch argument is refused before reaching the device', async () => {
-  const { interactor, transcript } = launchWorld('android', BROWSERSTACK_CAPABILITY_OVERRIDES);
+  const { interactor, transcript } = launchWorld('android', LAUNCH_ARGUMENT_CAPABILITIES);
 
   await assert.rejects(
     interactor.open('com.example.app', { launchArgs: ['--flag', 'value'] }),

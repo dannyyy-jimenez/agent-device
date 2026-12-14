@@ -65,7 +65,7 @@ export const networkCommandMetadata = defineFieldCommandMetadata(
     action: enumField(NETWORK_ACTION_VALUES),
     limit: integerField(),
     include: enumField(NETWORK_INCLUDE_MODES),
-    provider: stringField('export: cloud provider to read the HAR from (default: browserstack).'),
+    provider: stringField('Provider plugin to read the session HAR from.'),
     providerSessionId: stringField('export: provider session id (default: the active lease).'),
     out: stringField('export: file path the HAR is written to.'),
   },

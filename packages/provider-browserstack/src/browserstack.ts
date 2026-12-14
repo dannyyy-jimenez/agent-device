@@ -86,8 +86,6 @@ export async function listBrowserStackCloudArtifacts(
   if (!providerSessionId) return undefined;
   const details = await fetchBrowserStackSessionDetails(providerSessionId, options);
   const artifacts = mapBrowserStackArtifacts(provider, providerSessionId, details);
-  if (!details.build_hashed_id && artifacts.every((item) => item.availability === 'pending'))
-    artifacts.length = 0;
   return cloudArtifactsReadyOrPending({
     provider,
     providerSessionId,
@@ -162,6 +160,7 @@ async function pollBrowserStackNetworkLogs(
   const deadline = Date.now() + (options.networkLogsTimeoutMs ?? NETWORK_LOGS_FINALISE_TIMEOUT_MS);
   for (;;) {
     const response = await fetch(new URL(url), {
+      redirect: 'error',
       headers: {
         'x-agent-device-client': 'agent-device-cli',
         'x-agent-device-version': options.clientVersion,
@@ -370,25 +369,23 @@ function mapBrowserStackArtifacts(
       'provider-session',
       'Public session link',
     ),
-    // Always advertised, never claimed ready: session details do not report whether networkLogs was
-    // captured, and BrowserStack finalises the HAR some time after the session ends. Real
-    // availability is resolved at fetch time by `agent-device network export`, which polls. The URL
-    // needs Basic auth, unlike the pre-signed URLs above.
-    {
-      provider,
-      providerSessionId,
-      kind: 'raw',
-      name: 'Network logs (HAR)',
-      url: browserStackNetworkLogsUrl(String(details.build_hashed_id ?? ''), providerSessionId),
-      contentType: 'application/json',
-      extension: 'har',
-      availability: 'pending',
-      metadata: {
-        format: 'har',
-        requiresAuth: true,
-        exportCommand: 'agent-device network export --out <path>',
-      },
-    },
+    typeof details.build_hashed_id === 'string' && details.build_hashed_id
+      ? {
+          provider,
+          providerSessionId,
+          kind: 'raw',
+          name: 'Network logs (HAR)',
+          url: browserStackNetworkLogsUrl(details.build_hashed_id, providerSessionId),
+          contentType: 'application/json',
+          extension: 'har',
+          availability: 'pending',
+          metadata: {
+            format: 'har',
+            requiresAuth: true,
+            exportCommand: 'agent-device network export --out <path>',
+          },
+        }
+      : undefined,
   ].filter((artifact): artifact is CloudArtifact => artifact !== undefined);
 }
 
@@ -402,7 +399,7 @@ export function browserStackNetworkLogsUrl(
   sessionId: string,
   endpoint: string | URL = BROWSERSTACK_BUILDS_ENDPOINT,
 ): string {
-  return `${String(endpoint).replace(/\/$/, '')}/${buildId}/sessions/${sessionId}/${BROWSERSTACK_NETWORK_LOGS_PATH_SUFFIX}`;
+  return `${String(endpoint).replace(/\/$/, '')}/${encodeURIComponent(buildId)}/sessions/${encodeURIComponent(sessionId)}/${BROWSERSTACK_NETWORK_LOGS_PATH_SUFFIX}`;
 }
 
 function readBrowserStackAppUrl(value: unknown): string | undefined {

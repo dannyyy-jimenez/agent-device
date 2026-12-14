@@ -350,7 +350,7 @@ export const CONNECTION_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     type: 'boolean',
     usageLabel: '--provider-network-logs',
     usageDescription:
-      'BrowserStack: record a HAR for network export. Limrun: capture session network traffic; artifacts and close write it as a HAR file on the daemon host and print its path and any capture failures. Pass --provider-network-hosts with your app API hosts. Captured traffic exits through the daemon host, the HAR holds raw headers and bodies, certificate-pinned hosts and HTTPS hosts without HTTP/2 fail to connect, and DNS-over-HTTPS bypasses the capture',
+      'Capture a session HAR on supported providers for network export. Limrun: capture session network traffic; artifacts and close write it as a HAR file on the daemon host and print its path and any capture failures. Pass --provider-network-hosts with your app API hosts. Captured traffic exits through the daemon host, the HAR holds raw headers and bodies, certificate-pinned hosts and HTTPS hosts without HTTP/2 fail to connect, and DNS-over-HTTPS bypasses the capture',
     projectConfig: false,
     recorded: false,
   },
@@ -372,7 +372,7 @@ export const CONNECTION_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     type: 'boolean',
     usageLabel: '--provider-local',
     usageDescription:
-      'Route hosted cloud provider device traffic through a BrowserStack Local tunnel, so the session reaches hosts an IP allowlist would otherwise reject. Needs a running BrowserStackLocal daemon; start it with --force-local when the allowlisted host resolves publicly, since the tunnel otherwise carries only hosts it cannot resolve',
+      'Route device traffic through a running local tunnel on providers that support it',
   },
   {
     key: 'providerLocalIdentifier',
@@ -382,7 +382,7 @@ export const CONNECTION_FLAG_DEFINITIONS: readonly FlagDefinition[] = [
     type: 'string',
     usageLabel: '--provider-local-identifier <id>',
     usageDescription:
-      'Bind the session to a named local tunnel, matching BrowserStackLocal --local-identifier. Requires --provider-local',
+      'Bind the session to a named local tunnel, matching the tunnel identifier. Requires --provider-local',
   },
   {
     key: 'awsProjectArn',

@@ -57,6 +57,7 @@ export type UnavailablePlatformRuntimeFacts = Readonly<{
   awaitAlert: RuntimeOperationUnavailability;
   acceptAlert: RuntimeOperationUnavailability;
   dismissAlert: RuntimeOperationUnavailability;
+  microphone: RuntimeOperationUnavailability;
   audioProbeCapture: RuntimeOperationUnavailability;
   audioProbeQuery: RuntimeOperationUnavailability;
   perf?: RuntimeOperationUnavailability;
@@ -113,6 +114,7 @@ const UNAVAILABLE_CELLS = {
   awaitAlert: true,
   acceptAlert: true,
   dismissAlert: true,
+  microphone: true,
   audioProbeCapture: true,
   audioProbeQuery: true,
   perf: true,
@@ -264,6 +266,7 @@ export function createUnavailablePlatformRuntimeFacts(
       awaitAlert: frozen.awaitAlert,
       acceptAlert: frozen.acceptAlert,
       dismissAlert: frozen.dismissAlert,
+      injectMicrophone: frozen.microphone,
       audioProbeStart: frozen.audioProbeCapture,
       audioProbeReattach: frozen.audioProbeCapture,
       audioProbeCleanup: frozen.audioProbeCapture,

@@ -44,6 +44,7 @@ import { isIosFamily, isMacOs, type DeviceInfo } from '@agent-device/kernel/devi
 import { audioProbeRuntimeOperationFacts } from '@agent-device/contracts/audio-probe-runtime';
 import { perfRuntimeOperationFacts } from '@agent-device/contracts/perf-runtime';
 import { createHostAudioProbeCaptureOperations } from '@agent-device/capture-kit';
+import { microphoneFact, injectMicrophone } from './audio/microphone.ts';
 import { appleAudioProbeCaptureFact } from './audio/runtime.ts';
 import { createApplePerfOperations } from './perf/runtime.ts';
 import { createAppleAppLogRuntime } from './logs/runtime.ts';
@@ -226,6 +227,7 @@ export function createApplePlatformRuntime(host: PlatformRuntimeHost): PlatformR
         ...appleFoldableFacts(device),
         sendTelephonyEvent: telephonyUnavailable,
         ...audioProbeRuntimeOperationFacts({
+          microphone: microphoneFact(device),
           capture: appleAudioProbeCaptureFact(device),
           query: audioQueryUnavailable,
         }),
@@ -281,6 +283,13 @@ export function createApplePlatformRuntime(host: PlatformRuntimeHost): PlatformR
           },
         }),
       );
+      const microphoneOperations: Partial<Pick<PlatformRuntimeOperations, 'injectMicrophone'>> =
+        facts.operations.injectMicrophone.available
+          ? {
+              injectMicrophone: (input) =>
+                injectMicrophone(request.device, input, request.scope.signal),
+            }
+          : {};
       const operations: DeviceBinding<PlatformRuntimeOperations>['operations'] = {
         ...nativeAuditOperations,
         ...appStateOperations,
@@ -301,6 +310,7 @@ export function createApplePlatformRuntime(host: PlatformRuntimeHost): PlatformR
             signal: request.scope.signal,
           }),
         ),
+        ...microphoneOperations,
         ...whenAdmitted(facts.operations.audioProbeStart, () =>
           createHostAudioProbeCaptureOperations({
             host: host.audioProbe.hostCapture,

@@ -239,6 +239,7 @@ function vegaFacts(device: DeviceInfo): RuntimeFacts<PlatformRuntimeOperations> 
     acceptAlert: alertUnavailable,
     dismissAlert: alertUnavailable,
     keyboard: keyboardUnavailable,
+    microphone: audioProbeUnavailable,
     audioProbeCapture: audioProbeUnavailable,
     audioProbeQuery: audioProbeUnavailable,
     perf: unsupportedPlatformLeaf,

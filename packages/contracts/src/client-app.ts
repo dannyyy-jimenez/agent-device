@@ -80,6 +80,7 @@ export type AppOpenOptions = AgentDeviceRequestOverrides &
     url?: string;
     surface?: SessionSurface;
     activity?: string;
+    voice?: boolean;
     launchConsole?: string;
     launchArgs?: string[];
     relaunch?: boolean;
@@ -208,6 +209,8 @@ export type AppListOptions = AgentDeviceRequestOverrides &
     appsFilter?: AppsFilter;
   };
 
+export type SpeakOptions = DeviceCommandBaseOptions & { text: string };
+export type InjectAudioOptions = DeviceCommandBaseOptions & { audioBase64: string };
 export type AppPushOptions = DeviceCommandBaseOptions & {
   app: string;
   payload: string | JsonObject;

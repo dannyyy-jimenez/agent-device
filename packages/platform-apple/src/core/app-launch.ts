@@ -1,3 +1,4 @@
+import { launchVoiceApp, forgetVoiceApp } from '../audio/voice-launch.ts';
 import path from 'node:path';
 import { isIosFamily, isMacOs, type DeviceInfo } from '@agent-device/kernel/device';
 import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
@@ -61,6 +62,7 @@ export async function openIosApp(
   app: string,
   options?: {
     appBundleId?: string;
+    voice?: boolean;
     launchConsole?: string;
     launchArgs?: string[];
     terminateRunningApp?: boolean;
@@ -152,6 +154,12 @@ export async function openIosApp(
 
   const bundleId = options?.appBundleId ?? (await resolveIosApp(device, app));
   if (device.kind === 'simulator') {
+    if (options?.voice) {
+      await ensureBootedSimulator(device);
+      await launchVoiceApp(device, bundleId, launchArgs ?? []);
+      return;
+    }
+    if (options?.terminateRunningApp) await forgetVoiceApp(device, bundleId);
     await launchIosSimulatorApp(device, bundleId, {
       ...(launchConsole ? { launchConsole } : {}),
       ...(launchArgs ? { launchArgs } : {}),
@@ -272,9 +280,10 @@ async function terminateIosSimulatorApp(device: DeviceInfo, bundleId: string): P
     allowFailure: true,
     timeoutMs: IOS_SIMULATOR_TERMINATE_TIMEOUT_MS,
   });
-  if (result.exitCode === 0) return;
-  const stderr = result.stderr.toLowerCase();
-  if (stderr.includes('found nothing to terminate')) return;
+  if (result.exitCode === 0 || result.stderr.toLowerCase().includes('found nothing to terminate')) {
+    await forgetVoiceApp(device, bundleId);
+    return;
+  }
   throw new AppError(
     'COMMAND_FAILED',
     `xcrun exited with code ${result.exitCode}`,

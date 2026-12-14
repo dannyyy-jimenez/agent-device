@@ -3,6 +3,7 @@ import { handleReleaseMaterializedPathsCommand } from './session-app-source-depl
 import { handleRuntimeCommand } from './session-runtime-command.ts';
 import {
   handleKeyboardCommand,
+  handleVoiceCommand,
   handleAppEventCommand,
 } from '../../execution/handlers/session-selector-dispatch.ts';
 import { handleSessionAppDeploymentCommand } from './session-app-deployment-route.ts';
@@ -202,6 +203,8 @@ const SESSION_COMMAND_HANDLER_IMPLS = {
   release_materialized_paths: async ({ req }) =>
     await handleReleaseMaterializedPathsCommand({ req }),
   push: handleSessionAppDeploymentCommand,
+  speak: handleVoiceCommand,
+  'inject-audio': handleVoiceCommand,
   'trigger-app-event': handleAppEventCommand,
   open: handleSessionOpenCommandGroup,
   replay: handleReplayCommand,

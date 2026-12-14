@@ -185,6 +185,7 @@ export function limrunAppLogFacts(
       sendTelephonyEvent: LIMRUN_TELEPHONY_UNAVAILABLE,
       ...(isAndroid ? limrunAndroidSettingsFacts() : limrunAppleSettingsFacts(interactionFacts)),
       ...audioProbeRuntimeOperationFacts({
+        microphone: audioProbeUnavailable,
         capture: audioProbeUnavailable,
         query: audioProbeUnavailable,
       }),
@@ -266,6 +267,7 @@ export function limrunUnavailableFacts(
     awaitAlert: liveSessionUnavailable,
     acceptAlert: liveSessionUnavailable,
     dismissAlert: liveSessionUnavailable,
+    microphone: liveSessionUnavailable,
     audioProbeCapture: liveSessionUnavailable,
     audioProbeQuery: liveSessionUnavailable,
     perf: liveSessionUnavailable,

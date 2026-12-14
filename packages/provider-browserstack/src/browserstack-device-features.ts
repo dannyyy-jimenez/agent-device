@@ -30,6 +30,7 @@ export type BrowserStackDeviceFeatureFields = Pick<
   | 'providerNoResignApp'
   | 'providerLocal'
   | 'providerLocalIdentifier'
+  | 'providerNetworkLogs'
 >;
 
 type BrowserStackDeviceFeatureSpec = {
@@ -117,6 +118,12 @@ const BROWSERSTACK_DEVICE_FEATURE_ROWS: readonly Omit<BrowserStackDeviceFeatureS
     capability: 'localIdentifier',
     type: 'string',
   },
+  {
+    // Records a HAR with response content. BrowserStack omits content unless this option is set.
+    field: 'providerNetworkLogs',
+    capability: 'networkLogs',
+    type: 'boolean',
+  },
 ];
 
 export const BROWSERSTACK_DEVICE_FEATURE_SPECS: readonly BrowserStackDeviceFeatureSpec[] =
@@ -143,6 +150,9 @@ export function buildBrowserStackDeviceFeatureCapabilities(
     if (value === undefined || value === false || value === '') continue;
     requireSupportedPlatform(spec, platform);
     capabilities[spec.capability] = spec.type === 'negated-boolean' ? false : value;
+  }
+  if (fields.providerNetworkLogs) {
+    capabilities.networkLogsOptions = { captureContent: true };
   }
   return capabilities;
 }
@@ -186,6 +196,7 @@ function assignStringField(
   // Boolean fields never carry a string value; skip them so the string assignment below stays typed.
   if (spec.field === 'providerNoResignApp') return;
   if (spec.field === 'providerLocal') return;
+  if (spec.field === 'providerNetworkLogs') return;
   fields[spec.field] = value;
 }
 
@@ -199,6 +210,7 @@ function assignBooleanField(
   spec: BrowserStackDeviceFeatureSpec,
 ): void {
   if (spec.field === 'providerLocal') fields.providerLocal = true;
+  if (spec.field === 'providerNetworkLogs') fields.providerNetworkLogs = true;
 }
 
 function requireSupportedPlatform(

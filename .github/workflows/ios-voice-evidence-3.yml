@@ -1,0 +1,53 @@
+name: Portable microphone renderer evidence
+on:
+  push:
+    branches: ['checks/ios-voice-evidence-3']
+    paths: ['.github/workflows/ios-voice-evidence-3.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f1a9cd890fe71d651def0fb65bb3e827abe91413
+          persist-credentials: false
+      - name: Portable renderer and protocol
+        run: |
+          cc -std=gnu11 -Wall -Wextra -Werror test/voice/microphone.c -o "$RUNNER_TEMP/voice-test"
+          "$RUNNER_TEMP/voice-test"
+      - name: Verify tone and synthesized Spanish speech through the portable renderer
+        run: |
+          set -eo pipefail
+          cat > render.c <<'CODE'
+          #define SIMEE_APP_SHIM_CORE_ONLY
+          #include "apple/voice/microphone.c"
+          #include <assert.h>
+          int main(void) {
+              audio.count=fread(audio.pcm,2,MAX_FRAMES,stdin);
+              assert(audio.count>0 && audio.count<MAX_FRAMES);
+              float out[480];
+              for (size_t i=0;i<audio.count+4800;i+=480) {
+                  render(&audio,48000,i,out,480,1);
+                  float square=0;int flips=0;
+                  for(int j=0;j<480;j++) {
+                      assert(out[j]==(i+j<audio.count ? audio.pcm[i+j]/32768.f : 0.f));
+                      square+=out[j]*out[j];
+                      if(j && out[j]>0 && out[j-1]<=0) flips++;
+                  }
+                  fprintf(stderr,"0.01 %f %d\n",sqrt(square/480),flips*100);
+                  fwrite(out,sizeof(float),480,stdout);
+              }
+          }
+          CODE
+          cc -std=gnu11 render.c -lm -o "$RUNNER_TEMP/check"
+          python3 test/voice/signal-check.py generate tone.wav
+          python3 -c "import wave,sys; f=wave.open('tone.wav'); sys.stdout.buffer.write(f.readframes(f.getnframes()))" | "$RUNNER_TEMP/check" >/dev/null 2> tone.txt
+          python3 test/voice/signal-check.py tone tone.txt
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq espeak-ng sox
+          espeak-ng -v es-419 -w sample.wav 'Dos cajas de un litro.'
+          sox sample.wav -r 48000 -c 1 -b 16 -e signed-integer -t raw - | "$RUNNER_TEMP/check" >/dev/null 2> speech.txt
+          python3 test/voice/signal-check.py speech speech.txt

@@ -1,0 +1,37 @@
+name: iOS simulator voice evidence
+on:
+  push:
+    branches: ['checks/ios-voice-sdk']
+    paths: ['.github/workflows/ios-voice-sdk.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-15-intel
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 96aee13129451a4887b455e6c0ed6905b3844d08
+          persist-credentials: false
+      - name: Portable renderer and protocol
+        run: |
+          cc -std=gnu11 -Wall -Wextra -Werror test/voice/microphone.c -o "$RUNNER_TEMP/voice-test"
+          "$RUNNER_TEMP/voice-test"
+      - name: Compile helper against simulator SDK
+        run: |
+          xcrun --sdk iphonesimulator clang -target "$(uname -m)-apple-ios15.0-simulator" -O2 -dynamiclib -fblocks -framework CoreAudio -Wl,-U,_AudioDeviceCreateIOProcID,-U,_AudioDeviceDestroyIOProcID -Wl,-U,_AudioDeviceStart,-U,_AudioObjectGetPropertyData apple/voice/microphone.c -o "$RUNNER_TEMP/Microphone.dylib"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+      - run: |
+          npm install -g pnpm@11.17.0
+          pnpm install --frozen-lockfile
+          pnpm rebuild:cli
+      - name: Test microphone input in iOS Simulator
+        run: |
+          xcodebuild -version
+          udid=$(xcrun simctl list devices available -j | python3 -c 'import json,sys;print(next(d["udid"] for k,v in json.load(sys.stdin)["devices"].items() if "iOS-" in k for d in v if d["name"].startswith("iPhone")))')
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          bash -x test/voice/run-simulator.sh "$udid"
